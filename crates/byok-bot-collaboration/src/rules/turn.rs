@@ -1,3 +1,4 @@
+use super::channel::Audience;
 use super::{Quote, Refusal, Refused, Said};
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,8 @@ pub struct Turn {
     /// The position in the thread, from 1. It stays when older turns are removed.
     pub ordinal: u64,
     pub authority: Authority,
+    #[serde(default)]
+    pub audience: Audience,
     pub source: Source,
 }
 
@@ -217,7 +220,13 @@ impl Turn {
     }
 
     /// This turn with one more message, or `None` when the message needs a turn of its own.
-    pub(super) fn join(&self, from: &str, message: &Message, limits: &Coalesce) -> Option<Self> {
+    pub(super) fn join(
+        &self,
+        from: &str,
+        audience: Audience,
+        message: &Message,
+        limits: &Coalesce,
+    ) -> Option<Self> {
         let Source::Owner { sender, messages } = &self.source else {
             return None;
         };
@@ -226,6 +235,7 @@ impl Turn {
         let images: usize = all().map(|m| m.images.len()).sum();
         // Words that weigh nothing do not get weight from the company that they are in.
         if sender != from
+            || self.audience != audience
             || message.authority() != self.authority
             || messages.len() >= limits.max_messages
             || bytes > limits.max_bytes

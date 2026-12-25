@@ -63,7 +63,9 @@ const FRESH: Plan = Plan::Fresh { reset: None };
 fn a_message_says_the_role_and_nothing_else_that_stays_the_same() {
     for role in [Role::Main, Role::Worker] {
         let envelope = envelope("1", "one");
-        let fixed = opening(role).offer(&FRESH, &[], "", &envelope).unwrap();
+        let fixed = opening(role)
+            .offer(&FRESH, &[], None, "", &envelope)
+            .unwrap();
         let fixed = instruction(&fixed).to_owned();
         let resume = Plan::Resume {
             session: "session".into(),
@@ -71,9 +73,9 @@ fn a_message_says_the_role_and_nothing_else_that_stays_the_same() {
         let mut schemas = Vec::new();
         for said in ["first", "second", "third"] {
             let opening = opening(role);
-            let fresh = opening.offer(&FRESH, &[], said, &envelope).unwrap();
+            let fresh = opening.offer(&FRESH, &[], None, said, &envelope).unwrap();
             assert_eq!(instruction(&fresh), format!("{fixed}{said}"));
-            let next = opening.offer(&resume, &[], said, &envelope).unwrap();
+            let next = opening.offer(&resume, &[], None, said, &envelope).unwrap();
             assert_eq!(instruction(&next), format!("{fixed}{said}"));
             assert!(matches!(
                 next.terms().session,
@@ -140,7 +142,8 @@ fn a_new_session_of_an_old_thread_reads_the_newest_turns_that_fit() {
         reply: "é".repeat(size),
     };
     let read = |earlier: &[Earlier]| {
-        let offer = opening(Role::Worker).offer(&FRESH, earlier, "new", &envelope("1", "one"));
+        let offer =
+            opening(Role::Worker).offer(&FRESH, earlier, None, "new", &envelope("1", "one"));
         instruction(&offer.unwrap()).to_owned()
     };
     let few = read(&[turn(1, 1), turn(2, 1)]);
@@ -182,12 +185,13 @@ fn turn(authority: Authority, source: Source) -> Turn {
         root: TurnId::new("turn").unwrap(),
         ordinal: 1,
         authority,
+        audience: Audience::DirectOwner,
         source,
     }
 }
 
 fn answer(role: Role, document: serde_json::Value) -> Result<Asked, Unfit> {
-    let offer = opening(role).offer(&FRESH, &[], "", &envelope("1", "one"));
+    let offer = opening(role).offer(&FRESH, &[], None, "", &envelope("1", "one"));
     let document = Json::parse(&document.to_string()).unwrap();
     let document = ResultDocument::new(document).unwrap();
     read_answer(&owner_turn(), &offer.unwrap(), Some(&document))

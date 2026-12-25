@@ -168,6 +168,7 @@ pub(super) fn report(
         root: root.id().clone(),
         lane: Lane::Foreground,
         authority: reports.authority,
+        audience: root.audience(),
         source: Source::Reports {
             of: reports.turns.clone(),
         },

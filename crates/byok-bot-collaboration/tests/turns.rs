@@ -661,6 +661,7 @@ async fn a_message_that_joins_a_turn_while_it_starts_reaches_the_agent() {
         new: TurnId::new("planned").unwrap(),
         request: "the plan".into(),
         authority: Authority::Owner,
+        audience: Audience::DirectOwner,
     });
     let host = stage.host();
     let bots = Bots::new(host.runs().clone());
@@ -1321,6 +1322,7 @@ async fn a_forwarded_reply_has_the_words_that_the_host_stored() {
         Intent::Forward {
             thread,
             new,
+            audience: Audience::DirectOwner,
             what,
             note,
         }

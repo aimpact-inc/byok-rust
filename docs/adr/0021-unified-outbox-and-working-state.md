@@ -199,4 +199,4 @@
 - 同一 `owner` 的所有 `L1 / L2` Outbox 变更需串行争用 `bot.outbox_head` 行锁；单用户场景下并发极低，`L0` 不触碰该行，吞吐影响可忽略。
 - `owner_seq` 原子移位保留每个主题的最新状态变更，不保留同一主题的完整历史审计流水（若客户端长期离线，直接收到最新终态 `Resolved`，这对跨端收敛恰恰更高效）。
 - 第三方 IM 对已接受消息（`Sent`）不保证物理撤回，前端/适配器需按各平台能力诚实呈现。
-- 实施 `WorkingState` 的回合结果字段时需升级 `bot-turn-outcome` 契约版本号（保持旧回合只读兼容或随 `CONTRACT` 升版切换，具体按 `crates/byok-bot-collaboration/src/content.rs:30` 规范执行）。
+- 实施 `WorkingState` 的回合结果字段时保持 `bot-turn-outcome.v4` 不变，以可选字段 `working_state` 接入 `content/schema.rs`（兼容既有 `byok-wire` v9 与已发布 TS `0.57.0` 设备，`bot_turn::check` 会跳过未知顶层字段；注意不要依赖空白字符串表达清空/重置，以免触发 `no_blank_text`）。超 `4 KiB` UTF-8 或非法的 `working_state` 仍记入 `TurnEnd::refused` 并保留上一份合法状态。

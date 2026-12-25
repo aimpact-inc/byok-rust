@@ -13,9 +13,11 @@ mod out;
 mod route;
 
 pub use crate::rules::channel::{
-    Became, Content, Delivery, Received, Refused, Sender, Shown, Strangers, Unheard, Waits,
+    Attention, Audience, Became, BlockKind, Content, Delivery, DeliveryPolicy, OutputDecision,
+    OutputKind, Received, Refused, Sender, Shown, Strangers, Unheard, Waits, attention,
+    decide_output,
 };
-pub(crate) use out::UNDELIVERED;
+pub(crate) use out::{SUBJECT_INDEX, UNDELIVERED, queue_subject_delivery};
 pub use out::{ended, queue, send_action};
 pub use route::{Allowed, Reply, Token};
 
@@ -55,6 +57,17 @@ pub trait Channel: Send + Sync {
     /// Whether the platform has the delivery with this id. The answer has to be certain, because
     /// one that is not there is sent again.
     async fn find(&self, tenant: &TenantId, channel: &str, delivery: &str) -> Found;
+
+    /// Whether the adapter supports retracting or marking handled an already-accepted message.
+    fn supports_retract(&self, _channel: &str) -> bool {
+        false
+    }
+
+    /// Best-effort retract/update for an already-accepted message. Returns `false` when the
+    /// platform does not support it or retraction failed; message history is preserved either way.
+    async fn retract(&self, _tenant: &TenantId, _channel: &str, _message_id: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -14,6 +14,7 @@ pub mod channel;
 pub mod content;
 pub mod dream;
 mod ids;
+pub mod outbox;
 pub mod routine;
 pub mod rules;
 pub mod store;

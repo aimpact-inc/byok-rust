@@ -13,6 +13,7 @@ pub use answer::{Asked, Proposal as ProposedChange, Proposed, Unfit, read_answer
 use crate::rules::{
     ActionOutcome, ActionReport, Authority, Card, CardEnd, CardEnding, Later, Lifecycle, Message,
     Mode, Plan, Prompt, Proposal, Question, QuestionEnd, QuestionEnding, Said, Source, Turn,
+    WorkingState,
 };
 use crate::{BotId, ThreadId};
 use byok_host::schedule::Schedule;
@@ -109,7 +110,7 @@ pub struct Envelope {
 impl Opening {
     /// See [`Setup::opening`](crate::rules::Setup::opening).
     pub fn digest(&self, envelope: &Envelope) -> Result<String, OfferError> {
-        let first = self.offer(&Plan::Fresh { reset: None }, &[], "", envelope)?;
+        let first = self.offer(&Plan::Fresh { reset: None }, &[], None, "", envelope)?;
         let encoded = Payload::from(first).encode();
         let Ok(Json::Object(offer)) = Json::parse(&encoded) else {
             unreachable!("an offer is an object")
@@ -123,20 +124,26 @@ impl Opening {
         Ok(digest(&parts))
     }
 
-    /// The offer of a turn. A new session gets what happened before in the thread. A session that
-    /// goes on has it already.
+    /// The offer of a turn. A new session gets the thread's `working_state` (if any) before
+    /// `earlier` history; a resumed session gets neither so the prompt prefix stays unchanged (`I12`).
     pub fn offer(
         &self,
         plan: &Plan,
         earlier: &[Earlier],
+        working_state: Option<&WorkingState>,
         message: &str,
         envelope: &Envelope,
     ) -> Result<Offer, OfferError> {
         let (session, instruction) = match plan {
             Plan::Fresh { .. } => {
                 let mut text = String::new();
+                if let Some(state) = working_state {
+                    text.push_str(&state.render());
+                    text.push_str("\n\n");
+                }
                 if !earlier.is_empty() {
-                    text = format!("{}\n\n", history(earlier));
+                    text.push_str(&history(earlier));
+                    text.push_str("\n\n");
                 }
                 text.push_str(message);
                 (SessionSelection::Fresh {}, text)

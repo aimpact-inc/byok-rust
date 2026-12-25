@@ -470,6 +470,7 @@ fn batch_turn(state: &Value, batch: &Value) -> Turn {
         root: id,
         ordinal: 1,
         authority: Authority::Owner,
+        audience: Audience::DirectOwner,
         source: Source::Owner {
             sender: text(&inputs.first().unwrap()["sender"]).to_owned(),
             messages: messages.collect(),
@@ -522,7 +523,8 @@ fn apply(decision: Decision) -> Applied {
             | Row::Reactions(_)
             | Row::Routine(_)
             | Row::OpenRoutines(_)
-            | Row::Receipt(_) => {}
+            | Row::Receipt(_)
+            | Row::WorkingState(_) => {}
         }
     }
     outcome
@@ -962,6 +964,7 @@ fn late_session(case: &Value) -> (String, String) {
                 note: None,
                 asks: Vec::new(),
                 deeds: Vec::new(),
+                working_state: None,
             },
             session: session.as_str().map(str::to_owned),
             used: None,
@@ -1029,6 +1032,7 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
             joinable: None,
             new: turn_id(id),
             sender: "owner".into(),
+            audience: Audience::DirectOwner,
             message: Message {
                 id: id.to_owned(),
                 text: text(&turn["request"]).to_owned(),
@@ -1044,6 +1048,7 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
             new: turn_id(id),
             request: text(&turn["request"]).to_owned(),
             authority: Authority::Owner,
+            audience: Audience::DirectOwner,
         },
         "answer" | "action_result" => return Ok(follow_up(case, &row)),
         "thread_open" | "thread_message" | "continuation" | "forward" => {
@@ -1219,6 +1224,7 @@ fn user_first(case: &Value) -> Result<(String, String), &'static str> {
                 new,
                 request: String::new(),
                 authority: Authority::Owner,
+                audience: Audience::DirectOwner,
             }
         } else {
             let input = json!({ "key": "k", "request": "" });
@@ -1228,6 +1234,7 @@ fn user_first(case: &Value) -> Result<(String, String), &'static str> {
                 joinable: None,
                 new,
                 sender: "owner".into(),
+                audience: Audience::DirectOwner,
                 message: message(&input, 0),
                 coalesce: None,
             }
@@ -1347,6 +1354,7 @@ fn send_one(
         joinable: joinable.as_ref(),
         new: turn_id(text(&input["id"])),
         sender: text(&input["sender"]).to_owned(),
+        audience: Audience::DirectOwner,
         message: message(input, now),
         coalesce: policy,
     };
@@ -1502,6 +1510,7 @@ fn seal_at_boundary(case: &Value) -> (String, String) {
                 new: turn_id("event"),
                 request: String::new(),
                 authority: Authority::Owner,
+                audience: Audience::DirectOwner,
             };
             row = apply(decide(command, 1300).unwrap()).thread.unwrap();
         }
@@ -2254,6 +2263,7 @@ fn ask(case: &Value) -> (String, String) {
                 note: None,
                 asks,
                 deeds: Vec::new(),
+                working_state: None,
             },
             session: None,
             used: None,
@@ -2308,6 +2318,7 @@ fn end_with(
                 note: None,
                 asks: Vec::new(),
                 deeds,
+                working_state: None,
             },
             session: None,
             used: None,
@@ -2414,6 +2425,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         root: turn_id(text(&turn["root"])),
         ordinal: 1,
         authority: serde_json::from_value(turn["authority"].clone()).unwrap(),
+        audience: Audience::DirectOwner,
         source: match text(&turn["source"]) {
             _ if by_said.is_some() => Ok(who_said(by_said.unwrap())),
             "user" => serde_json::from_value(json!({ "from": "owner", "sender": "owner",
@@ -2706,6 +2718,7 @@ fn note(case: &Value) -> Result<(String, String), &'static str> {
             note: None,
             asks: Vec::new(),
             deeds: Vec::new(),
+            working_state: None,
         }
     } else {
         Outcome::Failed(Failure::Declined)
@@ -2890,6 +2903,7 @@ fn owner_forward(case: &Value) -> Result<(String, String), &'static str> {
         bot: &bot(Standing::Active),
         thread: &to,
         new: turn_id("new"),
+        audience: Audience::DirectOwner,
         what,
         note,
     };

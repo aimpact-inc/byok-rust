@@ -3,6 +3,7 @@
 //! The first turn of a request is its root. Every turn that work of the root causes is charged
 //! to it, so a Bot cannot escape a limit by starting more turns.
 
+use super::channel::Audience;
 use super::{Refusal, Reports};
 use crate::{ThreadId, TurnId};
 use byok_kernel::RunId;
@@ -17,6 +18,8 @@ pub struct Root {
     /// The work came to the main thread, which hears how other threads end their part of it. It has
     /// no part in what the owner says to another thread, or in what a routine does.
     pub(super) of_main: bool,
+    #[serde(default)]
+    audience: Audience,
     spent: Spent,
     /// When a device took each run that has not ended. A run counts from then on, not while it
     /// waits for its device.
@@ -65,10 +68,11 @@ pub struct Usage {
 }
 
 impl Root {
-    pub(super) fn new(id: TurnId, of_main: bool) -> Self {
+    pub(super) fn new_with_audience(id: TurnId, of_main: bool, audience: Audience) -> Self {
         Self {
             id,
             of_main,
+            audience,
             spent: Spent::default(),
             running: BTreeMap::new(),
             limits: Limits::default(),
@@ -82,6 +86,10 @@ impl Root {
 
     pub fn id(&self) -> &TurnId {
         &self.id
+    }
+
+    pub fn audience(&self) -> Audience {
+        self.audience
     }
 
     /// What the main thread has not heard yet. See [`super::Command::Report`].

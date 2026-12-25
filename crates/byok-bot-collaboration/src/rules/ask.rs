@@ -2,6 +2,7 @@
 //! back to the Bot.
 
 use super::card::Step;
+use super::channel::Audience;
 use super::thread::New;
 use super::{
     Action, Answers, Authority, Bot, Card, Deed, Kind, Lane, Proposal, Question, Reach, Refusal,
@@ -41,7 +42,7 @@ impl Ask {
     }
 
     /// The owner has to say something.
-    pub(super) fn is_pending(&self) -> bool {
+    pub fn is_pending(&self) -> bool {
         match self {
             Self::Question { .. } => true,
             Self::Card { step, .. } => matches!(step, Step::Pending { .. }),
@@ -60,6 +61,8 @@ pub struct About {
     pub of_main: bool,
     /// Of the turn that asked.
     pub authority: Authority,
+    #[serde(default)]
+    pub audience: Audience,
     /// Only this person can answer.
     pub owner: PersonId,
 }
@@ -106,6 +109,7 @@ pub enum Wanted {
     Action { action: String, summary: String },
     Rule { action: String, reason: String },
     Deed(Deed),
+    WorkingState { reason: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -145,6 +149,10 @@ pub enum WhyNot {
     AlwaysAsk,
     /// The turn consolidates memory and may not open threads, change routines or ask the owner.
     DreamTurn,
+    /// The `working_state` update exceeded the 4 KiB UTF-8 byte cap.
+    WorkingStateTooLarge,
+    /// The `working_state` update had an invalid structure or content.
+    WorkingStateInvalid,
 }
 
 impl About {
@@ -259,6 +267,7 @@ impl Asking<'_> {
             root: root.id().clone(),
             of_main: root.of_main,
             authority: self.turn.authority,
+            audience: self.turn.audience,
             owner: self.owner.clone(),
         };
         let card = |id: CardId, digest: String, proposal: Proposal| Card {
@@ -337,6 +346,7 @@ pub(super) fn follow(
         root: about.root.clone(),
         lane: Lane::Foreground,
         authority: about.authority,
+        audience: about.audience,
         source,
         joins_until: None,
     };

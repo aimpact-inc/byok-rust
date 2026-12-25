@@ -311,6 +311,7 @@ impl Routines {
                 new: turn,
                 request: request(routine, start),
                 authority: routine.authority,
+                audience: crate::rules::Audience::DirectOwner,
             })
         };
         let Reply::Turn(_) = self.bots.execute(tenant, &call, now).await? else {

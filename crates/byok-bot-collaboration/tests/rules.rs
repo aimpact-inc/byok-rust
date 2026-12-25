@@ -78,6 +78,7 @@ fn succeeded() -> Outcome {
         note: None,
         asks: Vec::new(),
         deeds: Vec::new(),
+        working_state: None,
     }
 }
 
@@ -304,6 +305,7 @@ impl World {
                 joinable: thread.joinable(now).map(|turn| &self.turns[turn]),
                 new,
                 sender: "owner".into(),
+                audience: Audience::DirectOwner,
                 message: message(&format!("m{}", self.messages)),
                 coalesce: joins.then_some(&coalesce),
             },
@@ -313,6 +315,7 @@ impl World {
                 new,
                 request: "event".into(),
                 authority: Authority::Bot,
+                audience: Audience::DirectOwner,
             },
             Step::Start(opening, device) => {
                 let next = thread.next().ok_or(Refusal::NothingToStart)?;
@@ -477,6 +480,9 @@ impl World {
                 Row::Slots(slots) => {
                     let row = next.slots.iter_mut().find(|row| row.of() == slots.of());
                     *row.unwrap() = slots;
+                }
+                Row::WorkingState(ws) if matches!(step, Step::Clear) => {
+                    assert_eq!(ws.state, None);
                 }
                 row => panic!("{step:?} {row:?}"),
             }
@@ -1153,6 +1159,7 @@ fn send(world: &World, new: &str, text: &str, now: u64) -> (Thread, Turn) {
         joinable: world.thread.joinable(now).map(|turn| &world.turns[turn]),
         new: turn(new),
         sender: "owner".into(),
+        audience: Audience::DirectOwner,
         message,
         coalesce: None,
     };
@@ -1495,6 +1502,7 @@ fn a_full_queue_refuses_more_work() {
         new: turn("one more"),
         request: "event".into(),
         authority: Authority::Bot,
+        audience: Audience::DirectOwner,
     };
     assert_eq!(decide(command, NOW), Err(Refusal::QueueFull));
 }
@@ -1514,6 +1522,7 @@ fn a_repeated_request_gets_the_first_reply() {
             new: turn("new"),
             request: "event".into(),
             authority: Authority::Bot,
+            audience: Audience::DirectOwner,
         };
         decide_once(request, command, NOW)
     };
@@ -1550,6 +1559,7 @@ fn rows_that_do_not_belong_together_are_refused() {
         new: turn("new"),
         request: "event".into(),
         authority: Authority::Bot,
+        audience: Audience::DirectOwner,
     };
     let start = |root, workers, device| Command::Start {
         bot: &waits.bot,
@@ -1888,6 +1898,7 @@ fn messages_that_do_not_fit_get_a_turn_of_their_own() {
             joinable: world.thread.joinable(NOW).map(|turn| &world.turns[turn]),
             new: turn("new"),
             sender: sender.into(),
+            audience: Audience::DirectOwner,
             message,
             coalesce: Some(&coalesce()),
         };

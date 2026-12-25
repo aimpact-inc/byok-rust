@@ -757,6 +757,7 @@ impl Thread {
             root: new.root,
             ordinal,
             authority: new.authority,
+            audience: new.audience,
             source: new.source,
         })
     }
@@ -1407,6 +1408,7 @@ pub(super) struct New {
     pub root: TurnId,
     pub lane: Lane,
     pub authority: Authority,
+    pub audience: super::channel::Audience,
     pub source: Source,
     pub joins_until: Option<u64>,
 }

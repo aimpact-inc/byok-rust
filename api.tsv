@@ -28,13 +28,28 @@ byok-bot-collaboration	byok_bot_collaboration::channel::Allowed::by	field	by	pub
 byok-bot-collaboration	byok_bot_collaboration::channel::Allowed::channel	field	channel	pub byok_bot_collaboration::channel::Allowed::channel: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Allowed::id	field	id	pub byok_bot_collaboration::channel::Allowed::id: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Allowed::target	field	target	pub byok_bot_collaboration::channel::Allowed::target: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Attention	enum	Attention	pub enum byok_bot_collaboration::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Attention::L0	variant	L0	pub byok_bot_collaboration::channel::Attention::L0	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Attention::L1	variant	L1	pub byok_bot_collaboration::channel::Attention::L1	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Attention::L2	variant	L2	pub byok_bot_collaboration::channel::Attention::L2	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Audience	enum	Audience	pub enum byok_bot_collaboration::channel::Audience	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Audience::Coordinated	variant	Coordinated	pub byok_bot_collaboration::channel::Audience::Coordinated	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Audience::Coordinated::is_lead	field	is_lead	pub byok_bot_collaboration::channel::Audience::Coordinated::is_lead: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Audience::DirectOwner	variant	DirectOwner	pub byok_bot_collaboration::channel::Audience::DirectOwner	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Became	enum	Became	pub enum byok_bot_collaboration::channel::Became	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Became::Nothing	variant	Nothing	pub byok_bot_collaboration::channel::Became::Nothing	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Became::Turn	variant	Turn	pub byok_bot_collaboration::channel::Became::Turn(byok_bot_collaboration::TurnId)	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Became::Unheard	variant	Unheard	pub byok_bot_collaboration::channel::Became::Unheard(byok_bot_collaboration::rules::channel::Unheard)	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::BlockKind	enum	BlockKind	pub enum byok_bot_collaboration::channel::BlockKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::BlockKind::BudgetExhausted	variant	BudgetExhausted	pub byok_bot_collaboration::channel::BlockKind::BudgetExhausted	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::BlockKind::NoOffer	variant	NoOffer	pub byok_bot_collaboration::channel::BlockKind::NoOffer	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::BlockKind::as_str	method	as_str	pub fn byok_bot_collaboration::rules::channel::BlockKind::as_str(self) -> &'static str	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::BlockKind::of	method	of	pub fn byok_bot_collaboration::rules::channel::BlockKind::of(&byok_bot_collaboration::rules::Block) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Channel	trait	Channel	pub trait byok_bot_collaboration::channel::Channel: core::marker::Send + core::marker::Sync	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Channel::find	method	find	pub fn byok_bot_collaboration::channel::Channel::find<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::TenantId, &'life2 str, &'life3 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = byok_bot_collaboration::channel::Found> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Channel::retract	method	retract	pub fn byok_bot_collaboration::channel::Channel::retract<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::TenantId, &'life2 str, &'life3 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Channel::send	method	send	pub fn byok_bot_collaboration::channel::Channel::send<'life0, 'life1, 'async_trait>(&'life0 self, byok_bot_collaboration::channel::Outgoing<'life1>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = byok_bot_collaboration::channel::Sent> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Channel::supports_retract	method	supports_retract	pub fn byok_bot_collaboration::channel::Channel::supports_retract(&self, &str) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Channels	struct	Channels	pub struct byok_bot_collaboration::channel::Channels	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Channels::advance	method	advance	pub async fn byok_bot_collaboration::channel::Channels::advance(&self) -> core::result::Result<alloc::vec::Vec<(byok_store::runs::WakingRow, byok_store::StoreError)>, byok_store::StoreError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Channels::again	method	again	pub async fn byok_bot_collaboration::channel::Channels::again(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, &str) -> core::result::Result<alloc::string::String, byok_bot_collaboration::channel::Error>	all	-
@@ -66,6 +81,7 @@ byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::again	field	ag
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::again	method	again	pub fn byok_bot_collaboration::rules::channel::Delivery::again(&self, alloc::string::String, (byok_bot_collaboration::rules::channel::Route, alloc::string::String), u64) -> core::option::Option<(Self, Self)>	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::bot	field	bot	pub byok_bot_collaboration::channel::Delivery::bot: byok_bot_collaboration::BotId	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::can_be_replaced	method	can_be_replaced	pub fn byok_bot_collaboration::rules::channel::Delivery::can_be_replaced(&self, u64) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::cancel	method	cancel	pub fn byok_bot_collaboration::rules::channel::Delivery::cancel(&self, u64) -> core::option::Option<Self>	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::channel	field	channel	pub byok_bot_collaboration::channel::Delivery::channel: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::content	field	content	pub byok_bot_collaboration::channel::Delivery::content: byok_bot_collaboration::rules::channel::Content	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::created_at	field	created_at	pub byok_bot_collaboration::channel::Delivery::created_at: u64	all	-
@@ -76,14 +92,22 @@ byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::instead	method
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::is_due	method	is_due	pub fn byok_bot_collaboration::rules::channel::Delivery::is_due(&self, u64) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::is_open	method	is_open	pub fn byok_bot_collaboration::rules::channel::Delivery::is_open(&self) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::is_settled	method	is_settled	pub fn byok_bot_collaboration::rules::channel::Delivery::is_settled(&self) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::is_superseded	method	is_superseded	pub fn byok_bot_collaboration::rules::channel::Delivery::is_superseded(&self) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::message	method	message	pub fn byok_bot_collaboration::rules::channel::Delivery::message(&self) -> core::option::Option<&str>	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::new	method	new	pub fn byok_bot_collaboration::rules::channel::Delivery::new(alloc::string::String, &byok_bot_collaboration::rules::Turn, byok_bot_collaboration::BotId, byok_bot_collaboration::rules::channel::Content, (byok_bot_collaboration::rules::channel::Route, alloc::string::String), u64) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::new_for_turn	method	new_for_turn	pub fn byok_bot_collaboration::rules::channel::Delivery::new_for_turn(alloc::string::String, byok_bot_collaboration::TurnId, byok_bot_collaboration::BotId, byok_bot_collaboration::rules::channel::Content, (byok_bot_collaboration::rules::channel::Route, alloc::string::String), u64) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::refused	method	refused	pub fn byok_bot_collaboration::rules::channel::Delivery::refused(&self, byok_bot_collaboration::rules::channel::NoRoute) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::sending	method	sending	pub fn byok_bot_collaboration::rules::channel::Delivery::sending(&self, u64) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::shown	method	shown	pub fn byok_bot_collaboration::rules::channel::Delivery::shown(&self, u64) -> byok_bot_collaboration::rules::channel::Shown<'_>	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::subject	method	subject	pub fn byok_bot_collaboration::rules::channel::Delivery::subject(&self) -> core::option::Option<&byok_bot_collaboration::rules::outbox::Subject>	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::turn	field	turn	pub byok_bot_collaboration::channel::Delivery::turn: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::unclear	method	unclear	pub fn byok_bot_collaboration::rules::channel::Delivery::unclear(&self, u32, u64) -> core::option::Option<Self>	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::waits_until	method	waits_until	pub fn byok_bot_collaboration::rules::channel::Delivery::waits_until(&self) -> core::option::Option<u64>	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Delivery::with_subject	method	with_subject	pub fn byok_bot_collaboration::rules::channel::Delivery::with_subject(self, byok_bot_collaboration::rules::outbox::Subject) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::DeliveryPolicy	enum	DeliveryPolicy	pub enum byok_bot_collaboration::channel::DeliveryPolicy	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::DeliveryPolicy::InSessionReply	variant	InSessionReply	pub byok_bot_collaboration::channel::DeliveryPolicy::InSessionReply	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::DeliveryPolicy::ProactivePush	variant	ProactivePush	pub byok_bot_collaboration::channel::DeliveryPolicy::ProactivePush	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::DeliveryPolicy::RecordOnly	variant	RecordOnly	pub byok_bot_collaboration::channel::DeliveryPolicy::RecordOnly	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Due	struct	Due	pub struct byok_bot_collaboration::channel::Due	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Due::delivery	field	delivery	pub byok_bot_collaboration::channel::Due::delivery: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Due::tenant	field	tenant	pub byok_bot_collaboration::channel::Due::tenant: byok_kernel::ids::TenantId	all	-
@@ -118,6 +142,13 @@ byok-bot-collaboration	byok_bot_collaboration::channel::Outgoing::content	field	
 byok-bot-collaboration	byok_bot_collaboration::channel::Outgoing::delivery	field	delivery	pub byok_bot_collaboration::channel::Outgoing::delivery: &'a str	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Outgoing::tenant	field	tenant	pub byok_bot_collaboration::channel::Outgoing::tenant: &'a byok_kernel::ids::TenantId	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Outgoing::to	field	to	pub byok_bot_collaboration::channel::Outgoing::to: byok_bot_collaboration::channel::To<'a>	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::OutputDecision	struct	OutputDecision	pub struct byok_bot_collaboration::channel::OutputDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::OutputDecision::attention	field	attention	pub byok_bot_collaboration::channel::OutputDecision::attention: byok_bot_collaboration::rules::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::OutputDecision::policy	field	policy	pub byok_bot_collaboration::channel::OutputDecision::policy: byok_bot_collaboration::rules::channel::DeliveryPolicy	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::OutputKind	enum	OutputKind	pub enum byok_bot_collaboration::channel::OutputKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::OutputKind::Answer	variant	Answer	pub byok_bot_collaboration::channel::OutputKind::Answer	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::OutputKind::Dream	variant	Dream	pub byok_bot_collaboration::channel::OutputKind::Dream	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::OutputKind::NeedsAttention	variant	NeedsAttention	pub byok_bot_collaboration::channel::OutputKind::NeedsAttention	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Received	struct	Received	pub struct byok_bot_collaboration::channel::Received	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Received::at	field	at	pub byok_bot_collaboration::channel::Received::at: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Received::became	field	became	pub byok_bot_collaboration::channel::Received::became: byok_bot_collaboration::rules::channel::Became	all	-
@@ -156,6 +187,7 @@ byok-bot-collaboration	byok_bot_collaboration::channel::Shown	enum	Shown	pub enu
 byok-bot-collaboration	byok_bot_collaboration::channel::Shown::Arrived	variant	Arrived	pub byok_bot_collaboration::channel::Shown::Arrived	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Shown::OnItsWay	variant	OnItsWay	pub byok_bot_collaboration::channel::Shown::OnItsWay	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Shown::Refused	variant	Refused	pub byok_bot_collaboration::channel::Shown::Refused(&'a byok_bot_collaboration::rules::channel::Refused)	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Shown::Superseded	variant	Superseded	pub byok_bot_collaboration::channel::Shown::Superseded	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Shown::Unknown	variant	Unknown	pub byok_bot_collaboration::channel::Shown::Unknown	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Strangers	struct	Strangers	pub struct byok_bot_collaboration::channel::Strangers	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Strangers::KEPT_MS	assoc_const	KEPT_MS	pub const byok_bot_collaboration::rules::channel::Strangers::KEPT_MS: u64	all	-
@@ -179,8 +211,13 @@ byok-bot-collaboration	byok_bot_collaboration::channel::Unheard::InGroup	variant
 byok-bot-collaboration	byok_bot_collaboration::channel::Unheard::NotTheOwner	variant	NotTheOwner	pub byok_bot_collaboration::channel::Unheard::NotTheOwner	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Unheard::NotVerified	variant	NotVerified	pub byok_bot_collaboration::channel::Unheard::NotVerified	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Waits	enum	Waits	pub enum byok_bot_collaboration::channel::Waits	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Waits::Blocked	variant	Blocked	pub byok_bot_collaboration::channel::Waits::Blocked(byok_bot_collaboration::rules::channel::BlockKind)	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Waits::Card	variant	Card	pub byok_bot_collaboration::channel::Waits::Card	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Waits::Failed	variant	Failed	pub byok_bot_collaboration::channel::Waits::Failed	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::Waits::Question	variant	Question	pub byok_bot_collaboration::channel::Waits::Question	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::Waits::ToolApproval	variant	ToolApproval	pub byok_bot_collaboration::channel::Waits::ToolApproval	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::attention	function	attention	pub fn byok_bot_collaboration::channel::attention(byok_bot_collaboration::rules::channel::Audience, byok_bot_collaboration::rules::channel::OutputKind) -> byok_bot_collaboration::rules::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::channel::decide_output	function	decide_output	pub fn byok_bot_collaboration::channel::decide_output(byok_bot_collaboration::rules::channel::Audience, byok_bot_collaboration::rules::channel::OutputKind, bool, bool, bool) -> byok_bot_collaboration::rules::channel::OutputDecision	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::ended	function	ended	pub async fn byok_bot_collaboration::channel::ended(&dyn byok_store::runs::RunStore, &byok_kernel::ids::TenantId, &byok_host::extensions::actions::Request, &byok_host::extensions::actions::Ending, u64) -> core::result::Result<alloc::vec::Vec<byok_store::runs::RowChange>, byok_store::StoreError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::queue	function	queue	pub async fn byok_bot_collaboration::channel::queue(&dyn byok_store::runs::RunStore, &byok_kernel::ids::TenantId, &byok_bot_collaboration::rules::Thread, &byok_bot_collaboration::rules::Turn, core::option::Option<&str>, &[byok_bot_collaboration::rules::Row], u64) -> core::result::Result<alloc::vec::Vec<byok_store::runs::RowChange>, byok_store::StoreError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::channel::send_action	function	send_action	pub fn byok_bot_collaboration::channel::send_action(alloc::sync::Arc<dyn byok_store::runs::RunStore>, alloc::sync::Arc<dyn byok_bot_collaboration::channel::Channel>) -> alloc::boxed::Box<dyn byok_host::extensions::actions::Action>	all	-
@@ -195,6 +232,7 @@ byok-bot-collaboration	byok_bot_collaboration::content::Asked::note	field	note	p
 byok-bot-collaboration	byok_bot_collaboration::content::Asked::proposals	field	proposals	pub byok_bot_collaboration::content::Asked::proposals: alloc::vec::Vec<byok_bot_collaboration::content::Proposed>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Asked::question	field	question	pub byok_bot_collaboration::content::Asked::question: core::option::Option<byok_bot_collaboration::rules::NewAsk>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Asked::unfit	field	unfit	pub byok_bot_collaboration::content::Asked::unfit: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::content::Asked::working_state	field	working_state	pub byok_bot_collaboration::content::Asked::working_state: core::option::Option<byok_bot_collaboration::rules::working_state::WorkingStateInput>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::CONTRACT	constant	CONTRACT	pub const byok_bot_collaboration::content::CONTRACT: &str	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Cause	enum	Cause	pub enum byok_bot_collaboration::content::Cause	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Cause::Answer	variant	Answer	pub byok_bot_collaboration::content::Cause::Answer(byok_bot_collaboration::rules::Question, byok_bot_collaboration::rules::QuestionEnd)	all	-
@@ -218,7 +256,7 @@ byok-bot-collaboration	byok_bot_collaboration::content::Opening::actions	field	a
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::bot	field	bot	pub byok_bot_collaboration::content::Opening::bot: byok_bot_collaboration::BotId	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::digest	method	digest	pub fn byok_bot_collaboration::content::Opening::digest(&self, &byok_bot_collaboration::content::Envelope) -> core::result::Result<alloc::string::String, byok_bot_collaboration::content::OfferError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::memory	field	memory	pub byok_bot_collaboration::content::Opening::memory: byok_wire::v9::offer::AgentMemory	all	-
-byok-bot-collaboration	byok_bot_collaboration::content::Opening::offer	method	offer	pub fn byok_bot_collaboration::content::Opening::offer(&self, &byok_bot_collaboration::rules::Plan, &[byok_bot_collaboration::content::Earlier], &str, &byok_bot_collaboration::content::Envelope) -> core::result::Result<byok_wire::v9::offer::Offer, byok_bot_collaboration::content::OfferError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::content::Opening::offer	method	offer	pub fn byok_bot_collaboration::content::Opening::offer(&self, &byok_bot_collaboration::rules::Plan, &[byok_bot_collaboration::content::Earlier], core::option::Option<&byok_bot_collaboration::rules::working_state::WorkingState>, &str, &byok_bot_collaboration::content::Envelope) -> core::result::Result<byok_wire::v9::offer::Offer, byok_bot_collaboration::content::OfferError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::role	field	role	pub byok_bot_collaboration::content::Opening::role: byok_bot_collaboration::content::Role	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::skills	field	skills	pub byok_bot_collaboration::content::Opening::skills: core::option::Option<byok_wire::v9::schema::UniqueList<byok_wire::v9::common::SkillId, 1, 16>>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::target	field	target	pub byok_bot_collaboration::content::Opening::target: byok_wire::v9::offer::ExecutionTarget	all	-
@@ -326,6 +364,19 @@ byok-bot-collaboration	byok_bot_collaboration::dream::Passed	struct	Passed	pub s
 byok-bot-collaboration	byok_bot_collaboration::dream::Passed::became	field	became	pub byok_bot_collaboration::dream::Passed::became: byok_bot_collaboration::rules::dream::Became	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Passed::night	field	night	pub byok_bot_collaboration::dream::Passed::night: byok_bot_collaboration::rules::dream::Night	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Passed::planned	field	planned	pub byok_bot_collaboration::dream::Passed::planned: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox	module	outbox	pub mod byok_bot_collaboration::outbox	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::ATTEMPT_ACTIVE	constant	ATTEMPT_ACTIVE	pub const byok_bot_collaboration::outbox::ATTEMPT_ACTIVE: &str	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::OWNER_OPEN	constant	OWNER_OPEN	pub const byok_bot_collaboration::outbox::OWNER_OPEN: &str	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::OWNER_SEQ	constant	OWNER_SEQ	pub const byok_bot_collaboration::outbox::OWNER_SEQ: &str	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::Outbox	struct	Outbox	pub struct byok_bot_collaboration::outbox::Outbox	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::Outbox::advance	method	advance	pub async fn byok_bot_collaboration::outbox::Outbox::advance(&self, u64) -> core::result::Result<alloc::vec::Vec<(byok_store::runs::WakingRow, byok_store::StoreError)>, byok_store::StoreError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::Outbox::initial_cursor	method	initial_cursor	pub async fn byok_bot_collaboration::outbox::Outbox::initial_cursor(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId) -> core::result::Result<u64, byok_store::StoreError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::Outbox::mark_seen	method	mark_seen	pub async fn byok_bot_collaboration::outbox::Outbox::mark_seen(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, &byok_bot_collaboration::rules::outbox::Subject, u64) -> core::result::Result<bool, byok_store::StoreError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::Outbox::new	method	new	pub fn byok_bot_collaboration::outbox::Outbox::new(alloc::sync::Arc<dyn byok_store::runs::RunStore>) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::Outbox::open	method	open	pub async fn byok_bot_collaboration::outbox::Outbox::open(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, u32) -> core::result::Result<alloc::vec::Vec<byok_bot_collaboration::rules::outbox::OutboxItem>, byok_store::StoreError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::Outbox::resolve	method	resolve	pub async fn byok_bot_collaboration::outbox::Outbox::resolve(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, &byok_bot_collaboration::rules::outbox::Subject, u64) -> core::result::Result<bool, byok_store::StoreError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::Outbox::sync	method	sync	pub async fn byok_bot_collaboration::outbox::Outbox::sync(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, u64, u32) -> core::result::Result<byok_bot_collaboration::rules::outbox::OutboxPage, byok_store::StoreError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::outbox::THREAD_ACTIVE	constant	THREAD_ACTIVE	pub const byok_bot_collaboration::outbox::THREAD_ACTIVE: &str	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine	module	routine	pub mod byok_bot_collaboration::routine	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine::Error	enum	Error	pub enum byok_bot_collaboration::routine::Error	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine::Error::Bot	variant	Bot	pub byok_bot_collaboration::routine::Error::Bot(byok_bot_collaboration::store::Error)	all	-
@@ -352,6 +403,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::APPROVAL_MS	constant	APPRO
 byok-bot-collaboration	byok_bot_collaboration::rules::ASKS_MAX	constant	ASKS_MAX	pub const byok_bot_collaboration::rules::ASKS_MAX: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::AUTO_CLOSE_MS	constant	AUTO_CLOSE_MS	pub const byok_bot_collaboration::rules::AUTO_CLOSE_MS: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::About	struct	About	pub struct byok_bot_collaboration::rules::About	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::About::audience	field	audience	pub byok_bot_collaboration::rules::About::audience: byok_bot_collaboration::rules::channel::Audience	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::About::authority	field	authority	pub byok_bot_collaboration::rules::About::authority: byok_bot_collaboration::rules::Authority	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::About::of_main	field	of_main	pub byok_bot_collaboration::rules::About::of_main: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::About::owner	field	owner	pub byok_bot_collaboration::rules::About::owner: byok_bot_collaboration::PersonId	all	-
@@ -412,7 +464,16 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Ask::Question	variant	Ques
 byok-bot-collaboration	byok_bot_collaboration::rules::Ask::Question::expires_at	field	expires_at	pub byok_bot_collaboration::rules::Ask::Question::expires_at: core::option::Option<u64>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Ask::Question::question	field	question	pub byok_bot_collaboration::rules::Ask::Question::question: byok_bot_collaboration::QuestionId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Ask::Question::root	field	root	pub byok_bot_collaboration::rules::Ask::Question::root: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Ask::is_pending	method	is_pending	pub fn byok_bot_collaboration::rules::Ask::is_pending(&self) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Ask::root	method	root	pub fn byok_bot_collaboration::rules::Ask::root(&self) -> &byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Attention	enum	Attention	pub enum byok_bot_collaboration::rules::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Attention::L0	variant	L0	pub byok_bot_collaboration::rules::Attention::L0	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Attention::L1	variant	L1	pub byok_bot_collaboration::rules::Attention::L1	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Attention::L2	variant	L2	pub byok_bot_collaboration::rules::Attention::L2	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Audience	enum	Audience	pub enum byok_bot_collaboration::rules::Audience	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Audience::Coordinated	variant	Coordinated	pub byok_bot_collaboration::rules::Audience::Coordinated	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Audience::Coordinated::is_lead	field	is_lead	pub byok_bot_collaboration::rules::Audience::Coordinated::is_lead: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Audience::DirectOwner	variant	DirectOwner	pub byok_bot_collaboration::rules::Audience::DirectOwner	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Authority	enum	Authority	pub enum byok_bot_collaboration::rules::Authority	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Authority::Bot	variant	Bot	pub byok_bot_collaboration::rules::Authority::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Authority::Outside	variant	Outside	pub byok_bot_collaboration::rules::Authority::Outside	all	-
@@ -427,6 +488,11 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Block	enum	Block	pub enum 
 byok-bot-collaboration	byok_bot_collaboration::rules::Block::BudgetExhausted	variant	BudgetExhausted	pub byok_bot_collaboration::rules::Block::BudgetExhausted	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Block::NoOffer	variant	NoOffer	pub byok_bot_collaboration::rules::Block::NoOffer	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Block::NoOffer::reason	field	reason	pub byok_bot_collaboration::rules::Block::NoOffer::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::BlockKind	enum	BlockKind	pub enum byok_bot_collaboration::rules::BlockKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::BlockKind::BudgetExhausted	variant	BudgetExhausted	pub byok_bot_collaboration::rules::BlockKind::BudgetExhausted	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::BlockKind::NoOffer	variant	NoOffer	pub byok_bot_collaboration::rules::BlockKind::NoOffer	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::BlockKind::as_str	method	as_str	pub fn byok_bot_collaboration::rules::channel::BlockKind::as_str(self) -> &'static str	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::BlockKind::of	method	of	pub fn byok_bot_collaboration::rules::channel::BlockKind::of(&byok_bot_collaboration::rules::Block) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Bot	struct	Bot	pub struct byok_bot_collaboration::rules::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Bot::id	method	id	pub fn byok_bot_collaboration::rules::Bot::id(&self) -> &byok_bot_collaboration::BotId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Bot::main	method	main	pub fn byok_bot_collaboration::rules::Bot::main(&self) -> &byok_bot_collaboration::ThreadId	all	-
@@ -535,6 +601,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Command::End::thread	field
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::End::turn	field	turn	pub byok_bot_collaboration::rules::Command::End::turn: &'a byok_bot_collaboration::rules::Turn	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::End::workers	field	workers	pub byok_bot_collaboration::rules::Command::End::workers: &'a byok_bot_collaboration::rules::Slots	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Forward	variant	Forward	pub byok_bot_collaboration::rules::Command::Forward	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Forward::audience	field	audience	pub byok_bot_collaboration::rules::Command::Forward::audience: byok_bot_collaboration::rules::channel::Audience	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Forward::bot	field	bot	pub byok_bot_collaboration::rules::Command::Forward::bot: &'a byok_bot_collaboration::rules::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Forward::new	field	new	pub byok_bot_collaboration::rules::Command::Forward::new: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Forward::note	field	note	pub byok_bot_collaboration::rules::Command::Forward::note: core::option::Option<alloc::string::String>	all	-
@@ -573,6 +640,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Command::Revoke	variant	Re
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Revoke::by	field	by	pub byok_bot_collaboration::rules::Command::Revoke::by: byok_bot_collaboration::PersonId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Revoke::rule	field	rule	pub byok_bot_collaboration::rules::Command::Revoke::rule: &'a byok_bot_collaboration::rules::Rule	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Send	variant	Send	pub byok_bot_collaboration::rules::Command::Send	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Send::audience	field	audience	pub byok_bot_collaboration::rules::Command::Send::audience: byok_bot_collaboration::rules::channel::Audience	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Send::bot	field	bot	pub byok_bot_collaboration::rules::Command::Send::bot: &'a byok_bot_collaboration::rules::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Send::coalesce	field	coalesce	pub byok_bot_collaboration::rules::Command::Send::coalesce: core::option::Option<&'a byok_bot_collaboration::rules::Coalesce>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Send::joinable	field	joinable	pub byok_bot_collaboration::rules::Command::Send::joinable: core::option::Option<&'a byok_bot_collaboration::rules::Turn>	all	-
@@ -600,6 +668,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start::setup	fiel
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start::thread	field	thread	pub byok_bot_collaboration::rules::Command::Start::thread: &'a byok_bot_collaboration::rules::Thread	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Start::turn	field	turn	pub byok_bot_collaboration::rules::Command::Start::turn: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger	variant	Trigger	pub byok_bot_collaboration::rules::Command::Trigger	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger::audience	field	audience	pub byok_bot_collaboration::rules::Command::Trigger::audience: byok_bot_collaboration::rules::channel::Audience	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger::authority	field	authority	pub byok_bot_collaboration::rules::Command::Trigger::authority: byok_bot_collaboration::rules::Authority	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger::bot	field	bot	pub byok_bot_collaboration::rules::Command::Trigger::bot: &'a byok_bot_collaboration::rules::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger::new	field	new	pub byok_bot_collaboration::rules::Command::Trigger::new: byok_bot_collaboration::TurnId	all	-
@@ -658,6 +727,10 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Retarget::thread	fie
 byok-bot-collaboration	byok_bot_collaboration::rules::DefaultAnswer	struct	DefaultAnswer	pub struct byok_bot_collaboration::rules::DefaultAnswer	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::DefaultAnswer::after_ms	field	after_ms	pub byok_bot_collaboration::rules::DefaultAnswer::after_ms: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::DefaultAnswer::option	field	option	pub byok_bot_collaboration::rules::DefaultAnswer::option: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::DeliveryPolicy	enum	DeliveryPolicy	pub enum byok_bot_collaboration::rules::DeliveryPolicy	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::DeliveryPolicy::InSessionReply	variant	InSessionReply	pub byok_bot_collaboration::rules::DeliveryPolicy::InSessionReply	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::DeliveryPolicy::ProactivePush	variant	ProactivePush	pub byok_bot_collaboration::rules::DeliveryPolicy::ProactivePush	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::DeliveryPolicy::RecordOnly	variant	RecordOnly	pub byok_bot_collaboration::rules::DeliveryPolicy::RecordOnly	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::ERROR_MAX_CHARS	constant	ERROR_MAX_CHARS	pub const byok_bot_collaboration::rules::ERROR_MAX_CHARS: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Edit	enum	Edit	pub enum byok_bot_collaboration::rules::Edit	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Edit::Change	variant	Change	pub byok_bot_collaboration::rules::Edit::Change	all	-
@@ -763,6 +836,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Lost::Cancelled	variant	Ca
 byok-bot-collaboration	byok_bot_collaboration::rules::Lost::Deadline	variant	Deadline	pub byok_bot_collaboration::rules::Lost::Deadline	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Lost::HostRestarted	variant	HostRestarted	pub byok_bot_collaboration::rules::Lost::HostRestarted	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Lost::StartTimeout	variant	StartTimeout	pub byok_bot_collaboration::rules::Lost::StartTimeout	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MAX_WORKING_STATE_BYTES	constant	MAX_WORKING_STATE_BYTES	pub const byok_bot_collaboration::rules::MAX_WORKING_STATE_BYTES: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::MESSAGES_PER_ROOT	constant	MESSAGES_PER_ROOT	pub const byok_bot_collaboration::rules::MESSAGES_PER_ROOT: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Message	struct	Message	pub struct byok_bot_collaboration::rules::Message	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Message::authority	method	authority	pub fn byok_bot_collaboration::rules::Message::authority(&self) -> byok_bot_collaboration::rules::Authority	all	-
@@ -856,6 +930,45 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Origin::Bot::opened_in	fie
 byok-bot-collaboration	byok_bot_collaboration::rules::Origin::Main	variant	Main	pub byok_bot_collaboration::rules::Origin::Main	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Origin::Owner	variant	Owner	pub byok_bot_collaboration::rules::Origin::Owner	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Origin::Routine	variant	Routine	pub byok_bot_collaboration::rules::Origin::Routine	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxEvent	enum	OutboxEvent	pub enum byok_bot_collaboration::rules::OutboxEvent	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxEvent::Defer	variant	Defer	pub byok_bot_collaboration::rules::OutboxEvent::Defer	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxEvent::Defer::until	field	until	pub byok_bot_collaboration::rules::OutboxEvent::Defer::until: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxEvent::MarkSeen	variant	MarkSeen	pub byok_bot_collaboration::rules::OutboxEvent::MarkSeen	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxEvent::Open	variant	Open	pub byok_bot_collaboration::rules::OutboxEvent::Open	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxEvent::Resolve	variant	Resolve	pub byok_bot_collaboration::rules::OutboxEvent::Resolve	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxEvent::Supersede	variant	Supersede	pub byok_bot_collaboration::rules::OutboxEvent::Supersede	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxEvent::Wake	variant	Wake	pub byok_bot_collaboration::rules::OutboxEvent::Wake	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxHead	struct	OutboxHead	pub struct byok_bot_collaboration::rules::OutboxHead	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxHead::allocate	method	allocate	pub fn byok_bot_collaboration::rules::outbox::OutboxHead::allocate(&mut self) -> u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxHead::highest_seq	method	highest_seq	pub fn byok_bot_collaboration::rules::outbox::OutboxHead::highest_seq(&self) -> u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxHead::new	method	new	pub fn byok_bot_collaboration::rules::outbox::OutboxHead::new(byok_bot_collaboration::PersonId) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxHead::next_seq	field	next_seq	pub byok_bot_collaboration::rules::OutboxHead::next_seq: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxHead::owner	field	owner	pub byok_bot_collaboration::rules::OutboxHead::owner: byok_bot_collaboration::PersonId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem	struct	OutboxItem	pub struct byok_bot_collaboration::rules::OutboxItem	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::attention	field	attention	pub byok_bot_collaboration::rules::OutboxItem::attention: byok_bot_collaboration::rules::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::audience	field	audience	pub byok_bot_collaboration::rules::OutboxItem::audience: byok_bot_collaboration::rules::channel::Audience	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::bot	field	bot	pub byok_bot_collaboration::rules::OutboxItem::bot: byok_bot_collaboration::BotId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::change_seq	field	change_seq	pub byok_bot_collaboration::rules::OutboxItem::change_seq: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::created_at	field	created_at	pub byok_bot_collaboration::rules::OutboxItem::created_at: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::created_seq	field	created_seq	pub byok_bot_collaboration::rules::OutboxItem::created_seq: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::owner	field	owner	pub byok_bot_collaboration::rules::OutboxItem::owner: byok_bot_collaboration::PersonId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::state	field	state	pub byok_bot_collaboration::rules::OutboxItem::state: byok_bot_collaboration::rules::outbox::OutboxState	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::subject	field	subject	pub byok_bot_collaboration::rules::OutboxItem::subject: byok_bot_collaboration::rules::outbox::Subject	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::thread	field	thread	pub byok_bot_collaboration::rules::OutboxItem::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxItem::updated_at	field	updated_at	pub byok_bot_collaboration::rules::OutboxItem::updated_at: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxPage	struct	OutboxPage	pub struct byok_bot_collaboration::rules::OutboxPage	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxPage::items	field	items	pub byok_bot_collaboration::rules::OutboxPage::items: alloc::vec::Vec<byok_bot_collaboration::rules::outbox::OutboxItem>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxPage::next_cursor	field	next_cursor	pub byok_bot_collaboration::rules::OutboxPage::next_cursor: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState	enum	OutboxState	pub enum byok_bot_collaboration::rules::OutboxState	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState::Deferred	variant	Deferred	pub byok_bot_collaboration::rules::OutboxState::Deferred	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState::Deferred::until	field	until	pub byok_bot_collaboration::rules::OutboxState::Deferred::until: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState::Open	variant	Open	pub byok_bot_collaboration::rules::OutboxState::Open	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState::Resolved	variant	Resolved	pub byok_bot_collaboration::rules::OutboxState::Resolved	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState::Seen	variant	Seen	pub byok_bot_collaboration::rules::OutboxState::Seen	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState::Superseded	variant	Superseded	pub byok_bot_collaboration::rules::OutboxState::Superseded	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState::is_open	method	is_open	pub fn byok_bot_collaboration::rules::outbox::OutboxState::is_open(self) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState::is_terminal	method	is_terminal	pub fn byok_bot_collaboration::rules::outbox::OutboxState::is_terminal(self) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutboxState::wake_at	method	wake_at	pub fn byok_bot_collaboration::rules::outbox::OutboxState::wake_at(self) -> core::option::Option<u64>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Outcome	enum	Outcome	pub enum byok_bot_collaboration::rules::Outcome	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Outcome::Cancelled	variant	Cancelled	pub byok_bot_collaboration::rules::Outcome::Cancelled	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Outcome::Failed	variant	Failed	pub byok_bot_collaboration::rules::Outcome::Failed(byok_bot_collaboration::rules::Failure)	all	-
@@ -863,6 +976,14 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Outcome::Succeeded	variant
 byok-bot-collaboration	byok_bot_collaboration::rules::Outcome::Succeeded::asks	field	asks	pub byok_bot_collaboration::rules::Outcome::Succeeded::asks: alloc::vec::Vec<byok_bot_collaboration::rules::NewAsk>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Outcome::Succeeded::deeds	field	deeds	pub byok_bot_collaboration::rules::Outcome::Succeeded::deeds: alloc::vec::Vec<byok_bot_collaboration::rules::Deed>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Outcome::Succeeded::note	field	note	pub byok_bot_collaboration::rules::Outcome::Succeeded::note: core::option::Option<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Outcome::Succeeded::working_state	field	working_state	pub byok_bot_collaboration::rules::Outcome::Succeeded::working_state: core::option::Option<byok_bot_collaboration::rules::working_state::WorkingStateInput>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutputDecision	struct	OutputDecision	pub struct byok_bot_collaboration::rules::OutputDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutputDecision::attention	field	attention	pub byok_bot_collaboration::rules::OutputDecision::attention: byok_bot_collaboration::rules::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutputDecision::policy	field	policy	pub byok_bot_collaboration::rules::OutputDecision::policy: byok_bot_collaboration::rules::channel::DeliveryPolicy	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutputKind	enum	OutputKind	pub enum byok_bot_collaboration::rules::OutputKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutputKind::Answer	variant	Answer	pub byok_bot_collaboration::rules::OutputKind::Answer	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutputKind::Dream	variant	Dream	pub byok_bot_collaboration::rules::OutputKind::Dream	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::OutputKind::NeedsAttention	variant	NeedsAttention	pub byok_bot_collaboration::rules::OutputKind::NeedsAttention	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Passed	struct	Passed	pub struct byok_bot_collaboration::rules::Passed	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Passed::became	field	became	pub byok_bot_collaboration::rules::Passed::became: byok_bot_collaboration::rules::Became	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Passed::planned	field	planned	pub byok_bot_collaboration::rules::Passed::planned: u64	all	-
@@ -1020,6 +1141,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Room::full	method	full	pub
 byok-bot-collaboration	byok_bot_collaboration::rules::Room::home_taken	field	home_taken	pub byok_bot_collaboration::rules::Room::home_taken: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Room::workers	field	workers	pub byok_bot_collaboration::rules::Room::workers: &'a byok_bot_collaboration::rules::Slots	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Root	struct	Root	pub struct byok_bot_collaboration::rules::Root	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Root::audience	method	audience	pub fn byok_bot_collaboration::rules::Root::audience(&self) -> byok_bot_collaboration::rules::channel::Audience	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Root::exhausted	method	exhausted	pub fn byok_bot_collaboration::rules::Root::exhausted(&self, &byok_bot_collaboration::rules::Limits, u64) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Root::id	method	id	pub fn byok_bot_collaboration::rules::Root::id(&self) -> &byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Root::reports	method	reports	pub fn byok_bot_collaboration::rules::Root::reports(&self) -> core::option::Option<&byok_bot_collaboration::rules::Reports>	all	-
@@ -1057,6 +1179,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Row::Slots	variant	Slots	p
 byok-bot-collaboration	byok_bot_collaboration::rules::Row::Thread	variant	Thread	pub byok_bot_collaboration::rules::Row::Thread(byok_bot_collaboration::rules::Thread)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Row::Turn	variant	Turn	pub byok_bot_collaboration::rules::Row::Turn(byok_bot_collaboration::rules::Turn)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Row::TurnEnd	variant	TurnEnd	pub byok_bot_collaboration::rules::Row::TurnEnd(byok_bot_collaboration::rules::TurnEnd)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Row::WorkingState	variant	WorkingState	pub byok_bot_collaboration::rules::Row::WorkingState(byok_bot_collaboration::rules::working_state::WorkingStateRow)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Rule	struct	Rule	pub struct byok_bot_collaboration::rules::Rule	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Rule::action	method	action	pub fn byok_bot_collaboration::rules::Rule::action(&self) -> &str	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Rule::changed_at	method	changed_at	pub fn byok_bot_collaboration::rules::Rule::changed_at(&self) -> u64	all	-
@@ -1167,6 +1290,26 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Step::Approved::approval	f
 byok-bot-collaboration	byok_bot_collaboration::rules::Step::Pending	variant	Pending	pub byok_bot_collaboration::rules::Step::Pending	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Step::Pending::expires_at	field	expires_at	pub byok_bot_collaboration::rules::Step::Pending::expires_at: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Step::ends_at	method	ends_at	pub fn byok_bot_collaboration::rules::Step::ends_at(&self) -> u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject	enum	Subject	pub enum byok_bot_collaboration::rules::Subject	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Answer	variant	Answer	pub byok_bot_collaboration::rules::Subject::Answer	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Answer::turn	field	turn	pub byok_bot_collaboration::rules::Subject::Answer::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Blocked	variant	Blocked	pub byok_bot_collaboration::rules::Subject::Blocked	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Blocked::kind	field	kind	pub byok_bot_collaboration::rules::Subject::Blocked::kind: byok_bot_collaboration::rules::channel::BlockKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Blocked::root	field	root	pub byok_bot_collaboration::rules::Subject::Blocked::root: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Blocked::thread	field	thread	pub byok_bot_collaboration::rules::Subject::Blocked::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Card	variant	Card	pub byok_bot_collaboration::rules::Subject::Card	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Card::card	field	card	pub byok_bot_collaboration::rules::Subject::Card::card: byok_bot_collaboration::CardId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Failed	variant	Failed	pub byok_bot_collaboration::rules::Subject::Failed	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Failed::turn	field	turn	pub byok_bot_collaboration::rules::Subject::Failed::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Question	variant	Question	pub byok_bot_collaboration::rules::Subject::Question	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Question::question	field	question	pub byok_bot_collaboration::rules::Subject::Question::question: byok_bot_collaboration::QuestionId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Review	variant	Review	pub byok_bot_collaboration::rules::Subject::Review	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Review::result	field	result	pub byok_bot_collaboration::rules::Subject::Review::result: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::Review::thread	field	thread	pub byok_bot_collaboration::rules::Subject::Review::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::ToolApproval	variant	ToolApproval	pub byok_bot_collaboration::rules::Subject::ToolApproval	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::ToolApproval::approval_id	field	approval_id	pub byok_bot_collaboration::rules::Subject::ToolApproval::approval_id: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::ToolApproval::attempt	field	attempt	pub byok_bot_collaboration::rules::Subject::ToolApproval::attempt: byok_kernel::ids::AttemptId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Subject::key	method	key	pub fn byok_bot_collaboration::rules::outbox::Subject::key(&self) -> alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Target	enum	Target	pub enum byok_bot_collaboration::rules::Target	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Target::Connection	variant	Connection	pub byok_bot_collaboration::rules::Target::Connection	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Target::Connection::id	field	id	pub byok_bot_collaboration::rules::Target::Connection::id: alloc::string::String	all	-
@@ -1210,6 +1353,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Title::as_str	method	as_st
 byok-bot-collaboration	byok_bot_collaboration::rules::Title::new	method	new	pub fn byok_bot_collaboration::rules::Title::new(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_bot_collaboration::rules::TitleError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TitleError	struct	TitleError	pub struct byok_bot_collaboration::rules::TitleError	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn	struct	Turn	pub struct byok_bot_collaboration::rules::Turn	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Turn::audience	field	audience	pub byok_bot_collaboration::rules::Turn::audience: byok_bot_collaboration::rules::channel::Audience	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::authority	field	authority	pub byok_bot_collaboration::rules::Turn::authority: byok_bot_collaboration::rules::Authority	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::id	field	id	pub byok_bot_collaboration::rules::Turn::id: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::is_dream	method	is_dream	pub fn byok_bot_collaboration::rules::Turn::is_dream(&self) -> bool	all	-
@@ -1245,6 +1389,8 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Wanted::Question::text	fie
 byok-bot-collaboration	byok_bot_collaboration::rules::Wanted::Rule	variant	Rule	pub byok_bot_collaboration::rules::Wanted::Rule	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Wanted::Rule::action	field	action	pub byok_bot_collaboration::rules::Wanted::Rule::action: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Wanted::Rule::reason	field	reason	pub byok_bot_collaboration::rules::Wanted::Rule::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Wanted::WorkingState	variant	WorkingState	pub byok_bot_collaboration::rules::Wanted::WorkingState	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Wanted::WorkingState::reason	field	reason	pub byok_bot_collaboration::rules::Wanted::WorkingState::reason: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot	enum	WhyNot	pub enum byok_bot_collaboration::rules::WhyNot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::AlwaysAsk	variant	AlwaysAsk	pub byok_bot_collaboration::rules::WhyNot::AlwaysAsk	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::BotStopped	variant	BotStopped	pub byok_bot_collaboration::rules::WhyNot::BotStopped	all	-
@@ -1265,15 +1411,53 @@ byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::TooMany	variant	To
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::TooManyRoutines	variant	TooManyRoutines	pub byok_bot_collaboration::rules::WhyNot::TooManyRoutines	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::TooManyThreads	variant	TooManyThreads	pub byok_bot_collaboration::rules::WhyNot::TooManyThreads	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::TurnStopped	variant	TurnStopped	pub byok_bot_collaboration::rules::WhyNot::TurnStopped	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::WorkingStateInvalid	variant	WorkingStateInvalid	pub byok_bot_collaboration::rules::WhyNot::WorkingStateInvalid	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WhyNot::WorkingStateTooLarge	variant	WorkingStateTooLarge	pub byok_bot_collaboration::rules::WhyNot::WorkingStateTooLarge	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced	enum	WhyReplaced	pub enum byok_bot_collaboration::rules::WhyReplaced	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced::ProviderExhausted	variant	ProviderExhausted	pub byok_bot_collaboration::rules::WhyReplaced::ProviderExhausted	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced::ReauthRequired	variant	ReauthRequired	pub byok_bot_collaboration::rules::WhyReplaced::ReauthRequired	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced::Unavailable	variant	Unavailable	pub byok_bot_collaboration::rules::WhyReplaced::Unavailable	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState	struct	WorkingState	pub struct byok_bot_collaboration::rules::WorkingState	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::artifacts	field	artifacts	pub byok_bot_collaboration::rules::WorkingState::artifacts: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::completed	field	completed	pub byok_bot_collaboration::rules::WorkingState::completed: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::constraints	field	constraints	pub byok_bot_collaboration::rules::WorkingState::constraints: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::goal	field	goal	pub byok_bot_collaboration::rules::WorkingState::goal: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::pending	field	pending	pub byok_bot_collaboration::rules::WorkingState::pending: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::render	method	render	pub fn byok_bot_collaboration::rules::working_state::WorkingState::render(&self) -> alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::updated_at	field	updated_at	pub byok_bot_collaboration::rules::WorkingState::updated_at: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::updated_turn	field	updated_turn	pub byok_bot_collaboration::rules::WorkingState::updated_turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateError	struct	WorkingStateError	pub struct byok_bot_collaboration::rules::WorkingStateError	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateError::reason	field	reason	pub byok_bot_collaboration::rules::WorkingStateError::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateError::why	field	why	pub byok_bot_collaboration::rules::WorkingStateError::why: byok_bot_collaboration::rules::WhyNot	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateInput	struct	WorkingStateInput	pub struct byok_bot_collaboration::rules::WorkingStateInput	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateInput::artifacts	field	artifacts	pub byok_bot_collaboration::rules::WorkingStateInput::artifacts: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateInput::completed	field	completed	pub byok_bot_collaboration::rules::WorkingStateInput::completed: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateInput::constraints	field	constraints	pub byok_bot_collaboration::rules::WorkingStateInput::constraints: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateInput::goal	field	goal	pub byok_bot_collaboration::rules::WorkingStateInput::goal: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateInput::into_state	method	into_state	pub fn byok_bot_collaboration::rules::working_state::WorkingStateInput::into_state(self, byok_bot_collaboration::TurnId, u64) -> core::result::Result<byok_bot_collaboration::rules::working_state::WorkingState, byok_bot_collaboration::rules::working_state::WorkingStateError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateInput::pending	field	pending	pub byok_bot_collaboration::rules::WorkingStateInput::pending: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateRow	struct	WorkingStateRow	pub struct byok_bot_collaboration::rules::WorkingStateRow	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateRow::state	field	state	pub byok_bot_collaboration::rules::WorkingStateRow::state: core::option::Option<byok_bot_collaboration::rules::working_state::WorkingState>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateRow::thread	field	thread	pub byok_bot_collaboration::rules::WorkingStateRow::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::attention	function	attention	pub fn byok_bot_collaboration::rules::attention(byok_bot_collaboration::rules::channel::Audience, byok_bot_collaboration::rules::channel::OutputKind) -> byok_bot_collaboration::rules::channel::Attention	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel	module	channel	pub mod byok_bot_collaboration::rules::channel	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Attention	enum	Attention	pub enum byok_bot_collaboration::rules::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Attention::L0	variant	L0	pub byok_bot_collaboration::rules::channel::Attention::L0	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Attention::L1	variant	L1	pub byok_bot_collaboration::rules::channel::Attention::L1	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Attention::L2	variant	L2	pub byok_bot_collaboration::rules::channel::Attention::L2	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Audience	enum	Audience	pub enum byok_bot_collaboration::rules::channel::Audience	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Audience::Coordinated	variant	Coordinated	pub byok_bot_collaboration::rules::channel::Audience::Coordinated	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Audience::Coordinated::is_lead	field	is_lead	pub byok_bot_collaboration::rules::channel::Audience::Coordinated::is_lead: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Audience::DirectOwner	variant	DirectOwner	pub byok_bot_collaboration::rules::channel::Audience::DirectOwner	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Became	enum	Became	pub enum byok_bot_collaboration::rules::channel::Became	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Became::Nothing	variant	Nothing	pub byok_bot_collaboration::rules::channel::Became::Nothing	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Became::Turn	variant	Turn	pub byok_bot_collaboration::rules::channel::Became::Turn(byok_bot_collaboration::TurnId)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Became::Unheard	variant	Unheard	pub byok_bot_collaboration::rules::channel::Became::Unheard(byok_bot_collaboration::rules::channel::Unheard)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::BlockKind	enum	BlockKind	pub enum byok_bot_collaboration::rules::channel::BlockKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::BlockKind::BudgetExhausted	variant	BudgetExhausted	pub byok_bot_collaboration::rules::channel::BlockKind::BudgetExhausted	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::BlockKind::NoOffer	variant	NoOffer	pub byok_bot_collaboration::rules::channel::BlockKind::NoOffer	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::BlockKind::as_str	method	as_str	pub fn byok_bot_collaboration::rules::channel::BlockKind::as_str(self) -> &'static str	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::BlockKind::of	method	of	pub fn byok_bot_collaboration::rules::channel::BlockKind::of(&byok_bot_collaboration::rules::Block) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Content	enum	Content	pub enum byok_bot_collaboration::rules::channel::Content	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Content::Answer	variant	Answer	pub byok_bot_collaboration::rules::channel::Content::Answer	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Content::Answer::text	field	text	pub byok_bot_collaboration::rules::channel::Content::Answer::text: alloc::string::String	all	-
@@ -1292,6 +1476,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::again	f
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::again	method	again	pub fn byok_bot_collaboration::rules::channel::Delivery::again(&self, alloc::string::String, (byok_bot_collaboration::rules::channel::Route, alloc::string::String), u64) -> core::option::Option<(Self, Self)>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::bot	field	bot	pub byok_bot_collaboration::rules::channel::Delivery::bot: byok_bot_collaboration::BotId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::can_be_replaced	method	can_be_replaced	pub fn byok_bot_collaboration::rules::channel::Delivery::can_be_replaced(&self, u64) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::cancel	method	cancel	pub fn byok_bot_collaboration::rules::channel::Delivery::cancel(&self, u64) -> core::option::Option<Self>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::channel	field	channel	pub byok_bot_collaboration::rules::channel::Delivery::channel: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::content	field	content	pub byok_bot_collaboration::rules::channel::Delivery::content: byok_bot_collaboration::rules::channel::Content	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::created_at	field	created_at	pub byok_bot_collaboration::rules::channel::Delivery::created_at: u64	all	-
@@ -1302,14 +1487,22 @@ byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::instead
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::is_due	method	is_due	pub fn byok_bot_collaboration::rules::channel::Delivery::is_due(&self, u64) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::is_open	method	is_open	pub fn byok_bot_collaboration::rules::channel::Delivery::is_open(&self) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::is_settled	method	is_settled	pub fn byok_bot_collaboration::rules::channel::Delivery::is_settled(&self) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::is_superseded	method	is_superseded	pub fn byok_bot_collaboration::rules::channel::Delivery::is_superseded(&self) -> bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::message	method	message	pub fn byok_bot_collaboration::rules::channel::Delivery::message(&self) -> core::option::Option<&str>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::new	method	new	pub fn byok_bot_collaboration::rules::channel::Delivery::new(alloc::string::String, &byok_bot_collaboration::rules::Turn, byok_bot_collaboration::BotId, byok_bot_collaboration::rules::channel::Content, (byok_bot_collaboration::rules::channel::Route, alloc::string::String), u64) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::new_for_turn	method	new_for_turn	pub fn byok_bot_collaboration::rules::channel::Delivery::new_for_turn(alloc::string::String, byok_bot_collaboration::TurnId, byok_bot_collaboration::BotId, byok_bot_collaboration::rules::channel::Content, (byok_bot_collaboration::rules::channel::Route, alloc::string::String), u64) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::refused	method	refused	pub fn byok_bot_collaboration::rules::channel::Delivery::refused(&self, byok_bot_collaboration::rules::channel::NoRoute) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::sending	method	sending	pub fn byok_bot_collaboration::rules::channel::Delivery::sending(&self, u64) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::shown	method	shown	pub fn byok_bot_collaboration::rules::channel::Delivery::shown(&self, u64) -> byok_bot_collaboration::rules::channel::Shown<'_>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::subject	method	subject	pub fn byok_bot_collaboration::rules::channel::Delivery::subject(&self) -> core::option::Option<&byok_bot_collaboration::rules::outbox::Subject>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::turn	field	turn	pub byok_bot_collaboration::rules::channel::Delivery::turn: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::unclear	method	unclear	pub fn byok_bot_collaboration::rules::channel::Delivery::unclear(&self, u32, u64) -> core::option::Option<Self>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::waits_until	method	waits_until	pub fn byok_bot_collaboration::rules::channel::Delivery::waits_until(&self) -> core::option::Option<u64>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Delivery::with_subject	method	with_subject	pub fn byok_bot_collaboration::rules::channel::Delivery::with_subject(self, byok_bot_collaboration::rules::outbox::Subject) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::DeliveryPolicy	enum	DeliveryPolicy	pub enum byok_bot_collaboration::rules::channel::DeliveryPolicy	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::DeliveryPolicy::InSessionReply	variant	InSessionReply	pub byok_bot_collaboration::rules::channel::DeliveryPolicy::InSessionReply	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::DeliveryPolicy::ProactivePush	variant	ProactivePush	pub byok_bot_collaboration::rules::channel::DeliveryPolicy::ProactivePush	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::DeliveryPolicy::RecordOnly	variant	RecordOnly	pub byok_bot_collaboration::rules::channel::DeliveryPolicy::RecordOnly	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Failed	enum	Failed	pub enum byok_bot_collaboration::rules::channel::Failed	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Failed::NoRoute	variant	NoRoute	pub byok_bot_collaboration::rules::channel::Failed::NoRoute(byok_bot_collaboration::rules::channel::NoRoute)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Failed::NotThere	variant	NotThere	pub byok_bot_collaboration::rules::channel::Failed::NotThere	all	-
@@ -1317,9 +1510,17 @@ byok-bot-collaboration	byok_bot_collaboration::rules::channel::Failed::Platform	
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Failed::Platform::again	field	again	pub byok_bot_collaboration::rules::channel::Failed::Platform::again: core::option::Option<u64>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Failed::Platform::code	field	code	pub byok_bot_collaboration::rules::channel::Failed::Platform::code: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Failed::Platform::words	field	words	pub byok_bot_collaboration::rules::channel::Failed::Platform::words: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Failed::Superseded	variant	Superseded	pub byok_bot_collaboration::rules::channel::Failed::Superseded	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::NoRoute	enum	NoRoute	pub enum byok_bot_collaboration::rules::channel::NoRoute	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::NoRoute::SwitchedOff	variant	SwitchedOff	pub byok_bot_collaboration::rules::channel::NoRoute::SwitchedOff	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::NoRoute::TooLate	variant	TooLate	pub byok_bot_collaboration::rules::channel::NoRoute::TooLate	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::OutputDecision	struct	OutputDecision	pub struct byok_bot_collaboration::rules::channel::OutputDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::OutputDecision::attention	field	attention	pub byok_bot_collaboration::rules::channel::OutputDecision::attention: byok_bot_collaboration::rules::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::OutputDecision::policy	field	policy	pub byok_bot_collaboration::rules::channel::OutputDecision::policy: byok_bot_collaboration::rules::channel::DeliveryPolicy	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::OutputKind	enum	OutputKind	pub enum byok_bot_collaboration::rules::channel::OutputKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::OutputKind::Answer	variant	Answer	pub byok_bot_collaboration::rules::channel::OutputKind::Answer	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::OutputKind::Dream	variant	Dream	pub byok_bot_collaboration::rules::channel::OutputKind::Dream	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::OutputKind::NeedsAttention	variant	NeedsAttention	pub byok_bot_collaboration::rules::channel::OutputKind::NeedsAttention	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Received	struct	Received	pub struct byok_bot_collaboration::rules::channel::Received	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Received::at	field	at	pub byok_bot_collaboration::rules::channel::Received::at: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Received::became	field	became	pub byok_bot_collaboration::rules::channel::Received::became: byok_bot_collaboration::rules::channel::Became	all	-
@@ -1347,6 +1548,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::channel::Shown	enum	Shown	
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Shown::Arrived	variant	Arrived	pub byok_bot_collaboration::rules::channel::Shown::Arrived	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Shown::OnItsWay	variant	OnItsWay	pub byok_bot_collaboration::rules::channel::Shown::OnItsWay	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Shown::Refused	variant	Refused	pub byok_bot_collaboration::rules::channel::Shown::Refused(&'a byok_bot_collaboration::rules::channel::Refused)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Shown::Superseded	variant	Superseded	pub byok_bot_collaboration::rules::channel::Shown::Superseded	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Shown::Unknown	variant	Unknown	pub byok_bot_collaboration::rules::channel::Shown::Unknown	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Strangers	struct	Strangers	pub struct byok_bot_collaboration::rules::channel::Strangers	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Strangers::KEPT_MS	assoc_const	KEPT_MS	pub const byok_bot_collaboration::rules::channel::Strangers::KEPT_MS: u64	all	-
@@ -1363,13 +1565,19 @@ byok-bot-collaboration	byok_bot_collaboration::rules::channel::Unheard::InGroup	
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Unheard::NotTheOwner	variant	NotTheOwner	pub byok_bot_collaboration::rules::channel::Unheard::NotTheOwner	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Unheard::NotVerified	variant	NotVerified	pub byok_bot_collaboration::rules::channel::Unheard::NotVerified	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Waits	enum	Waits	pub enum byok_bot_collaboration::rules::channel::Waits	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Waits::Blocked	variant	Blocked	pub byok_bot_collaboration::rules::channel::Waits::Blocked(byok_bot_collaboration::rules::channel::BlockKind)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Waits::Card	variant	Card	pub byok_bot_collaboration::rules::channel::Waits::Card	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Waits::Failed	variant	Failed	pub byok_bot_collaboration::rules::channel::Waits::Failed	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Waits::Question	variant	Question	pub byok_bot_collaboration::rules::channel::Waits::Question	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::Waits::ToolApproval	variant	ToolApproval	pub byok_bot_collaboration::rules::channel::Waits::ToolApproval	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::attention	function	attention	pub fn byok_bot_collaboration::rules::channel::attention(byok_bot_collaboration::rules::channel::Audience, byok_bot_collaboration::rules::channel::OutputKind) -> byok_bot_collaboration::rules::channel::Attention	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::contents	function	contents	pub fn byok_bot_collaboration::rules::channel::contents(&byok_bot_collaboration::rules::Thread, &byok_bot_collaboration::rules::Turn, core::option::Option<&str>, &[byok_bot_collaboration::rules::Row]) -> alloc::vec::Vec<(alloc::string::String, byok_bot_collaboration::rules::channel::Content)>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::channel::decide_output	function	decide_output	pub fn byok_bot_collaboration::rules::channel::decide_output(byok_bot_collaboration::rules::channel::Audience, byok_bot_collaboration::rules::channel::OutputKind, bool, bool, bool) -> byok_bot_collaboration::rules::channel::OutputDecision	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::hear	function	hear	pub fn byok_bot_collaboration::rules::channel::hear(&byok_bot_collaboration::rules::channel::Sender, bool, &byok_bot_collaboration::PersonId) -> core::result::Result<(), byok_bot_collaboration::rules::channel::Unheard>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::way_out	function	way_out	pub fn byok_bot_collaboration::rules::channel::way_out(core::option::Option<((byok_bot_collaboration::rules::channel::Route, alloc::string::String), bool)>, core::option::Option<(byok_bot_collaboration::rules::channel::Route, alloc::string::String)>) -> core::option::Option<((byok_bot_collaboration::rules::channel::Route, alloc::string::String), core::option::Option<byok_bot_collaboration::rules::channel::NoRoute>)>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::decide	function	decide	pub fn byok_bot_collaboration::rules::decide(byok_bot_collaboration::rules::Command<'_>, u64) -> core::result::Result<byok_bot_collaboration::rules::Decision, byok_bot_collaboration::rules::Refusal>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::decide_once	function	decide_once	pub fn byok_bot_collaboration::rules::decide_once(byok_bot_collaboration::rules::Request<'_>, byok_bot_collaboration::rules::Command<'_>, u64) -> core::result::Result<byok_bot_collaboration::rules::Decision, byok_bot_collaboration::rules::Refusal>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::decide_output	function	decide_output	pub fn byok_bot_collaboration::rules::decide_output(byok_bot_collaboration::rules::channel::Audience, byok_bot_collaboration::rules::channel::OutputKind, bool, bool, bool) -> byok_bot_collaboration::rules::channel::OutputDecision	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream	module	dream	pub mod byok_bot_collaboration::rules::dream	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Became	enum	Became	pub enum byok_bot_collaboration::rules::dream::Became	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Became::Nothing	variant	Nothing	pub byok_bot_collaboration::rules::dream::Became::Nothing	all	-
@@ -1417,6 +1625,100 @@ byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start	struct	Start	
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start::is_late	field	is_late	pub byok_bot_collaboration::rules::dream::Start::is_late: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start::night	field	night	pub byok_bot_collaboration::rules::dream::Start::night: byok_bot_collaboration::rules::dream::Night	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start::planned	field	planned	pub byok_bot_collaboration::rules::dream::Start::planned: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox	module	outbox	pub mod byok_bot_collaboration::rules::outbox	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OpenItem	struct	OpenItem	pub struct byok_bot_collaboration::rules::outbox::OpenItem	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OpenItem::attention	field	attention	pub byok_bot_collaboration::rules::outbox::OpenItem::attention: byok_bot_collaboration::rules::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OpenItem::audience	field	audience	pub byok_bot_collaboration::rules::outbox::OpenItem::audience: byok_bot_collaboration::rules::channel::Audience	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OpenItem::bot	field	bot	pub byok_bot_collaboration::rules::outbox::OpenItem::bot: byok_bot_collaboration::BotId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OpenItem::owner	field	owner	pub byok_bot_collaboration::rules::outbox::OpenItem::owner: byok_bot_collaboration::PersonId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OpenItem::subject	field	subject	pub byok_bot_collaboration::rules::outbox::OpenItem::subject: byok_bot_collaboration::rules::outbox::Subject	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OpenItem::thread	field	thread	pub byok_bot_collaboration::rules::outbox::OpenItem::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxEvent	enum	OutboxEvent	pub enum byok_bot_collaboration::rules::outbox::OutboxEvent	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxEvent::Defer	variant	Defer	pub byok_bot_collaboration::rules::outbox::OutboxEvent::Defer	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxEvent::Defer::until	field	until	pub byok_bot_collaboration::rules::outbox::OutboxEvent::Defer::until: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxEvent::MarkSeen	variant	MarkSeen	pub byok_bot_collaboration::rules::outbox::OutboxEvent::MarkSeen	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxEvent::Open	variant	Open	pub byok_bot_collaboration::rules::outbox::OutboxEvent::Open	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxEvent::Resolve	variant	Resolve	pub byok_bot_collaboration::rules::outbox::OutboxEvent::Resolve	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxEvent::Supersede	variant	Supersede	pub byok_bot_collaboration::rules::outbox::OutboxEvent::Supersede	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxEvent::Wake	variant	Wake	pub byok_bot_collaboration::rules::outbox::OutboxEvent::Wake	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxHead	struct	OutboxHead	pub struct byok_bot_collaboration::rules::outbox::OutboxHead	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxHead::allocate	method	allocate	pub fn byok_bot_collaboration::rules::outbox::OutboxHead::allocate(&mut self) -> u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxHead::highest_seq	method	highest_seq	pub fn byok_bot_collaboration::rules::outbox::OutboxHead::highest_seq(&self) -> u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxHead::new	method	new	pub fn byok_bot_collaboration::rules::outbox::OutboxHead::new(byok_bot_collaboration::PersonId) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxHead::next_seq	field	next_seq	pub byok_bot_collaboration::rules::outbox::OutboxHead::next_seq: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxHead::owner	field	owner	pub byok_bot_collaboration::rules::outbox::OutboxHead::owner: byok_bot_collaboration::PersonId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem	struct	OutboxItem	pub struct byok_bot_collaboration::rules::outbox::OutboxItem	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::attention	field	attention	pub byok_bot_collaboration::rules::outbox::OutboxItem::attention: byok_bot_collaboration::rules::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::audience	field	audience	pub byok_bot_collaboration::rules::outbox::OutboxItem::audience: byok_bot_collaboration::rules::channel::Audience	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::bot	field	bot	pub byok_bot_collaboration::rules::outbox::OutboxItem::bot: byok_bot_collaboration::BotId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::change_seq	field	change_seq	pub byok_bot_collaboration::rules::outbox::OutboxItem::change_seq: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::created_at	field	created_at	pub byok_bot_collaboration::rules::outbox::OutboxItem::created_at: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::created_seq	field	created_seq	pub byok_bot_collaboration::rules::outbox::OutboxItem::created_seq: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::owner	field	owner	pub byok_bot_collaboration::rules::outbox::OutboxItem::owner: byok_bot_collaboration::PersonId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::state	field	state	pub byok_bot_collaboration::rules::outbox::OutboxItem::state: byok_bot_collaboration::rules::outbox::OutboxState	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::subject	field	subject	pub byok_bot_collaboration::rules::outbox::OutboxItem::subject: byok_bot_collaboration::rules::outbox::Subject	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::thread	field	thread	pub byok_bot_collaboration::rules::outbox::OutboxItem::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxItem::updated_at	field	updated_at	pub byok_bot_collaboration::rules::outbox::OutboxItem::updated_at: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxPage	struct	OutboxPage	pub struct byok_bot_collaboration::rules::outbox::OutboxPage	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxPage::items	field	items	pub byok_bot_collaboration::rules::outbox::OutboxPage::items: alloc::vec::Vec<byok_bot_collaboration::rules::outbox::OutboxItem>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxPage::next_cursor	field	next_cursor	pub byok_bot_collaboration::rules::outbox::OutboxPage::next_cursor: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState	enum	OutboxState	pub enum byok_bot_collaboration::rules::outbox::OutboxState	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState::Deferred	variant	Deferred	pub byok_bot_collaboration::rules::outbox::OutboxState::Deferred	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState::Deferred::until	field	until	pub byok_bot_collaboration::rules::outbox::OutboxState::Deferred::until: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState::Open	variant	Open	pub byok_bot_collaboration::rules::outbox::OutboxState::Open	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState::Resolved	variant	Resolved	pub byok_bot_collaboration::rules::outbox::OutboxState::Resolved	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState::Seen	variant	Seen	pub byok_bot_collaboration::rules::outbox::OutboxState::Seen	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState::Superseded	variant	Superseded	pub byok_bot_collaboration::rules::outbox::OutboxState::Superseded	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState::is_open	method	is_open	pub fn byok_bot_collaboration::rules::outbox::OutboxState::is_open(self) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState::is_terminal	method	is_terminal	pub fn byok_bot_collaboration::rules::outbox::OutboxState::is_terminal(self) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OutboxState::wake_at	method	wake_at	pub fn byok_bot_collaboration::rules::outbox::OutboxState::wake_at(self) -> core::option::Option<u64>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject	enum	Subject	pub enum byok_bot_collaboration::rules::outbox::Subject	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Answer	variant	Answer	pub byok_bot_collaboration::rules::outbox::Subject::Answer	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Answer::turn	field	turn	pub byok_bot_collaboration::rules::outbox::Subject::Answer::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Blocked	variant	Blocked	pub byok_bot_collaboration::rules::outbox::Subject::Blocked	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Blocked::kind	field	kind	pub byok_bot_collaboration::rules::outbox::Subject::Blocked::kind: byok_bot_collaboration::rules::channel::BlockKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Blocked::root	field	root	pub byok_bot_collaboration::rules::outbox::Subject::Blocked::root: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Blocked::thread	field	thread	pub byok_bot_collaboration::rules::outbox::Subject::Blocked::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Card	variant	Card	pub byok_bot_collaboration::rules::outbox::Subject::Card	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Card::card	field	card	pub byok_bot_collaboration::rules::outbox::Subject::Card::card: byok_bot_collaboration::CardId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Failed	variant	Failed	pub byok_bot_collaboration::rules::outbox::Subject::Failed	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Failed::turn	field	turn	pub byok_bot_collaboration::rules::outbox::Subject::Failed::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Question	variant	Question	pub byok_bot_collaboration::rules::outbox::Subject::Question	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Question::question	field	question	pub byok_bot_collaboration::rules::outbox::Subject::Question::question: byok_bot_collaboration::QuestionId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Review	variant	Review	pub byok_bot_collaboration::rules::outbox::Subject::Review	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Review::result	field	result	pub byok_bot_collaboration::rules::outbox::Subject::Review::result: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::Review::thread	field	thread	pub byok_bot_collaboration::rules::outbox::Subject::Review::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::ToolApproval	variant	ToolApproval	pub byok_bot_collaboration::rules::outbox::Subject::ToolApproval	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::ToolApproval::approval_id	field	approval_id	pub byok_bot_collaboration::rules::outbox::Subject::ToolApproval::approval_id: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::ToolApproval::attempt	field	attempt	pub byok_bot_collaboration::rules::outbox::Subject::ToolApproval::attempt: byok_kernel::ids::AttemptId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::key	method	key	pub fn byok_bot_collaboration::rules::outbox::Subject::key(&self) -> alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::next_state	function	next_state	pub fn byok_bot_collaboration::rules::outbox::next_state(byok_bot_collaboration::rules::outbox::OutboxState, byok_bot_collaboration::rules::outbox::OutboxEvent, u64) -> core::option::Option<byok_bot_collaboration::rules::outbox::OutboxState>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::open_item	function	open_item	pub fn byok_bot_collaboration::rules::outbox::open_item(byok_bot_collaboration::rules::outbox::OpenItem, u64, u64) -> core::option::Option<byok_bot_collaboration::rules::outbox::OutboxItem>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::outbox::transition	function	transition	pub fn byok_bot_collaboration::rules::outbox::transition(&byok_bot_collaboration::rules::outbox::OutboxItem, byok_bot_collaboration::rules::outbox::OutboxEvent, u64, u64) -> core::option::Option<byok_bot_collaboration::rules::outbox::OutboxItem>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state	module	working_state	pub mod byok_bot_collaboration::rules::working_state	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::MAX_WORKING_STATE_BYTES	constant	MAX_WORKING_STATE_BYTES	pub const byok_bot_collaboration::rules::working_state::MAX_WORKING_STATE_BYTES: usize	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState	struct	WorkingState	pub struct byok_bot_collaboration::rules::working_state::WorkingState	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState::artifacts	field	artifacts	pub byok_bot_collaboration::rules::working_state::WorkingState::artifacts: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState::completed	field	completed	pub byok_bot_collaboration::rules::working_state::WorkingState::completed: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState::constraints	field	constraints	pub byok_bot_collaboration::rules::working_state::WorkingState::constraints: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState::goal	field	goal	pub byok_bot_collaboration::rules::working_state::WorkingState::goal: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState::pending	field	pending	pub byok_bot_collaboration::rules::working_state::WorkingState::pending: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState::render	method	render	pub fn byok_bot_collaboration::rules::working_state::WorkingState::render(&self) -> alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState::updated_at	field	updated_at	pub byok_bot_collaboration::rules::working_state::WorkingState::updated_at: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState::updated_turn	field	updated_turn	pub byok_bot_collaboration::rules::working_state::WorkingState::updated_turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateError	struct	WorkingStateError	pub struct byok_bot_collaboration::rules::working_state::WorkingStateError	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateError::reason	field	reason	pub byok_bot_collaboration::rules::working_state::WorkingStateError::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateError::why	field	why	pub byok_bot_collaboration::rules::working_state::WorkingStateError::why: byok_bot_collaboration::rules::WhyNot	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateInput	struct	WorkingStateInput	pub struct byok_bot_collaboration::rules::working_state::WorkingStateInput	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateInput::artifacts	field	artifacts	pub byok_bot_collaboration::rules::working_state::WorkingStateInput::artifacts: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateInput::completed	field	completed	pub byok_bot_collaboration::rules::working_state::WorkingStateInput::completed: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateInput::constraints	field	constraints	pub byok_bot_collaboration::rules::working_state::WorkingStateInput::constraints: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateInput::goal	field	goal	pub byok_bot_collaboration::rules::working_state::WorkingStateInput::goal: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateInput::into_state	method	into_state	pub fn byok_bot_collaboration::rules::working_state::WorkingStateInput::into_state(self, byok_bot_collaboration::TurnId, u64) -> core::result::Result<byok_bot_collaboration::rules::working_state::WorkingState, byok_bot_collaboration::rules::working_state::WorkingStateError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateInput::pending	field	pending	pub byok_bot_collaboration::rules::working_state::WorkingStateInput::pending: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateRow	struct	WorkingStateRow	pub struct byok_bot_collaboration::rules::working_state::WorkingStateRow	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateRow::state	field	state	pub byok_bot_collaboration::rules::working_state::WorkingStateRow::state: core::option::Option<byok_bot_collaboration::rules::working_state::WorkingState>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingStateRow::thread	field	thread	pub byok_bot_collaboration::rules::working_state::WorkingStateRow::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store	module	store	pub mod byok_bot_collaboration::store	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Act	struct	Act	pub struct byok_bot_collaboration::store::Act	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Act::card	field	card	pub byok_bot_collaboration::store::Act::card: byok_bot_collaboration::CardId	all	-
@@ -1548,6 +1850,7 @@ byok-bot-collaboration	byok_bot_collaboration::store::Intent::ExpireQuestion	var
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::ExpireQuestion::new	field	new	pub byok_bot_collaboration::store::Intent::ExpireQuestion::new: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::ExpireQuestion::question	field	question	pub byok_bot_collaboration::store::Intent::ExpireQuestion::question: byok_bot_collaboration::QuestionId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Forward	variant	Forward	pub byok_bot_collaboration::store::Intent::Forward	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Intent::Forward::audience	field	audience	pub byok_bot_collaboration::store::Intent::Forward::audience: byok_bot_collaboration::rules::channel::Audience	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Forward::new	field	new	pub byok_bot_collaboration::store::Intent::Forward::new: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Forward::note	field	note	pub byok_bot_collaboration::store::Intent::Forward::note: core::option::Option<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Forward::thread	field	thread	pub byok_bot_collaboration::store::Intent::Forward::thread: byok_bot_collaboration::ThreadId	all	-
@@ -1583,6 +1886,7 @@ byok-bot-collaboration	byok_bot_collaboration::store::Intent::Revoke::by	field	b
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Revoke::connection	field	connection	pub byok_bot_collaboration::store::Intent::Revoke::connection: core::option::Option<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Revoke::scope	field	scope	pub byok_bot_collaboration::store::Intent::Revoke::scope: byok_bot_collaboration::rules::Scope	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Send	variant	Send	pub byok_bot_collaboration::store::Intent::Send	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Intent::Send::audience	field	audience	pub byok_bot_collaboration::store::Intent::Send::audience: byok_bot_collaboration::rules::channel::Audience	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Send::coalesce	field	coalesce	pub byok_bot_collaboration::store::Intent::Send::coalesce: core::option::Option<byok_bot_collaboration::rules::Coalesce>	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Send::message	field	message	pub byok_bot_collaboration::store::Intent::Send::message: byok_bot_collaboration::rules::Message	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Send::new	field	new	pub byok_bot_collaboration::store::Intent::Send::new: byok_bot_collaboration::TurnId	all	-
@@ -1598,6 +1902,7 @@ byok-bot-collaboration	byok_bot_collaboration::store::Intent::SetStanding	varian
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::SetStanding::bot	field	bot	pub byok_bot_collaboration::store::Intent::SetStanding::bot: byok_bot_collaboration::BotId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::SetStanding::standing	field	standing	pub byok_bot_collaboration::store::Intent::SetStanding::standing: byok_bot_collaboration::rules::Standing	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger	variant	Trigger	pub byok_bot_collaboration::store::Intent::Trigger	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger::audience	field	audience	pub byok_bot_collaboration::store::Intent::Trigger::audience: byok_bot_collaboration::rules::channel::Audience	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger::authority	field	authority	pub byok_bot_collaboration::store::Intent::Trigger::authority: byok_bot_collaboration::rules::Authority	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger::new	field	new	pub byok_bot_collaboration::store::Intent::Trigger::new: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger::request	field	request	pub byok_bot_collaboration::store::Intent::Trigger::request: alloc::string::String	all	-
@@ -1748,6 +2053,7 @@ byok-bot-collaboration	byok_bot_collaboration::turns::Turns::profile	method	prof
 byok-bot-collaboration	byok_bot_collaboration::turns::Turns::retry	method	retry	pub async fn byok_bot_collaboration::turns::Turns::retry(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::BotId, u64) -> core::result::Result<(), byok_bot_collaboration::store::Error>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Turns::runs	method	runs	pub fn byok_bot_collaboration::turns::Turns::runs(&self) -> &byok_host::runs::Runs	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Turns::say	method	say	pub async fn byok_bot_collaboration::turns::Turns::say(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, byok_bot_collaboration::turns::Said, u64) -> core::result::Result<byok_bot_collaboration::rules::Reply, byok_bot_collaboration::store::Error>	all	-
+byok-bot-collaboration	byok_bot_collaboration::turns::Turns::say_with_audience	method	say_with_audience	pub async fn byok_bot_collaboration::turns::Turns::say_with_audience(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, byok_bot_collaboration::turns::Said, byok_bot_collaboration::rules::channel::Audience, u64) -> core::result::Result<byok_bot_collaboration::rules::Reply, byok_bot_collaboration::store::Error>	all	-
 byok-bot-collaboration	byok_bot_collaboration::views	module	views	pub mod byok_bot_collaboration::views	all	-
 byok-bot-collaboration	byok_bot_collaboration::views::BotView	struct	BotView	pub struct byok_bot_collaboration::views::BotView	all	-
 byok-bot-collaboration	byok_bot_collaboration::views::BotView::bot	field	bot	pub byok_bot_collaboration::views::BotView::bot: byok_bot_collaboration::rules::Bot	all	-

@@ -318,6 +318,19 @@ impl Turns {
         said: Said,
         now: u64,
     ) -> Result<Reply, Error> {
+        self.say_with_audience(tenant, by, said, crate::rules::Audience::DirectOwner, now)
+            .await
+    }
+
+    /// Takes a message of `by` with an explicit [`Audience`](crate::rules::Audience).
+    pub async fn say_with_audience(
+        &self,
+        tenant: &TenantId,
+        by: &PersonId,
+        said: Said,
+        audience: crate::rules::Audience,
+        now: u64,
+    ) -> Result<Reply, Error> {
         let call = Call {
             request: Some(said.request),
             basis: Vec::new(),
@@ -326,6 +339,7 @@ impl Turns {
                 thread: said.thread,
                 new: said.new,
                 sender: by.to_string(),
+                audience,
                 message: said.message,
                 coalesce: Some(said.coalesce),
             },
@@ -500,6 +514,12 @@ impl Turns {
             effects.first().map(|effect| effect.row.at),
             rooms.first().map(|room| room.row.at),
             first(self.bots.reports_due(u64::MAX, None, 1).await?),
+            first(
+                self.runs
+                    .store()
+                    .waking_rows(crate::rules::OutboxItem::AREA, u64::MAX, None, 1)
+                    .await?,
+            ),
             Some(self.clean_at.load(Relaxed)),
         ];
         Ok(times.into_iter().flatten().min())
@@ -522,6 +542,13 @@ impl Turns {
         self.report(now, &mut failed).await?;
         self.fill_rooms(now, &mut failed).await?;
         self.wake_threads(now, &mut failed, &mut approved).await?;
+        for (row, error) in crate::outbox::advance_store(self.runs.store(), now).await? {
+            failed.push(Trouble {
+                tenant: row.tenant,
+                what: format!("outbox item {}", row.key),
+                error: error.into(),
+            });
+        }
         self.clean(now, &mut failed).await?;
         Ok(Round { failed, approved })
     }
@@ -1044,7 +1071,13 @@ impl Turns {
             let fresh = matches!(plan, Plan::Fresh { .. });
             let state = state.as_ref().filter(|_| fresh || !knows);
             let text = context.message(&request, state);
-            let offer = opening.offer(plan, &context.earlier, &text, &envelope);
+            let offer = opening.offer(
+                plan,
+                &context.earlier,
+                context.working_state.as_ref(),
+                &text,
+                &envelope,
+            );
             offer.map_err(|error| {
                 *unfit.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
                 backend(error)
