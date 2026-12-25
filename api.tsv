@@ -220,6 +220,7 @@ byok-bot-collaboration	byok_bot_collaboration::content::Opening::digest	method	d
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::memory	field	memory	pub byok_bot_collaboration::content::Opening::memory: byok_wire::v9::offer::AgentMemory	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::offer	method	offer	pub fn byok_bot_collaboration::content::Opening::offer(&self, &byok_bot_collaboration::rules::Plan, &[byok_bot_collaboration::content::Earlier], &str, &byok_bot_collaboration::content::Envelope) -> core::result::Result<byok_wire::v9::offer::Offer, byok_bot_collaboration::content::OfferError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::role	field	role	pub byok_bot_collaboration::content::Opening::role: byok_bot_collaboration::content::Role	all	-
+byok-bot-collaboration	byok_bot_collaboration::content::Opening::skills	field	skills	pub byok_bot_collaboration::content::Opening::skills: core::option::Option<byok_wire::v9::schema::UniqueList<byok_wire::v9::common::SkillId, 1, 16>>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::target	field	target	pub byok_bot_collaboration::content::Opening::target: byok_wire::v9::offer::ExecutionTarget	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::tools_version	field	tools_version	pub byok_bot_collaboration::content::Opening::tools_version: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Opening::toolsets	field	toolsets	pub byok_bot_collaboration::content::Opening::toolsets: core::option::Option<byok_wire::v9::schema::UniqueList<byok_wire::v9::common::ToolsetId, 1, 17>>	all	-
@@ -1700,6 +1701,7 @@ byok-bot-collaboration	byok_bot_collaboration::turns::Place::egress	field	egress
 byok-bot-collaboration	byok_bot_collaboration::turns::Place::limits	field	limits	pub byok_bot_collaboration::turns::Place::limits: byok_bot_collaboration::rules::Limits	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Place::provider	field	provider	pub byok_bot_collaboration::turns::Place::provider: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Place::runtime	field	runtime	pub byok_bot_collaboration::turns::Place::runtime: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::turns::Place::skills	field	skills	pub byok_bot_collaboration::turns::Place::skills: core::option::Option<byok_wire::v9::schema::UniqueList<byok_wire::v9::common::SkillId, 1, 16>>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Place::target	field	target	pub byok_bot_collaboration::turns::Place::target: byok_wire::v9::offer::ExecutionTarget	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Place::tools_version	field	tools_version	pub byok_bot_collaboration::turns::Place::tools_version: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Place::toolsets	field	toolsets	pub byok_bot_collaboration::turns::Place::toolsets: core::option::Option<byok_wire::v9::schema::UniqueList<byok_wire::v9::common::ToolsetId, 1, 17>>	all	-
@@ -2395,6 +2397,7 @@ byok-device	byok_device::plugins::Plugins::remote_mcp	method	remote_mcp	pub fn b
 byok-device	byok_device::plugins::Plugins::remove	method	remove	pub fn byok_device::plugins::Plugins::remove(&self, &str) -> core::result::Result<bool, byok_device::plugins::PluginError>	all	-
 byok-device	byok_device::plugins::Plugins::reserve_toolset	method	reserve_toolset	pub fn byok_device::plugins::Plugins::reserve_toolset(&self, &str, &str)	all	-
 byok-device	byok_device::plugins::Plugins::skills	method	skills	pub fn byok_device::plugins::Plugins::skills(&self) -> &byok_device::skills::Skills	all	-
+byok-device	byok_device::plugins::Plugins::unreserve_toolset	method	unreserve_toolset	pub fn byok_device::plugins::Plugins::unreserve_toolset(&self, &str, &str)	all	-
 byok-device	byok_device::profiles	module	profiles	pub mod byok_device::profiles	all	-
 byok-device	byok_device::profiles::Profiles	struct	Profiles	pub struct byok_device::profiles::Profiles	all	-
 byok-device	byok_device::profiles::Profiles::new	method	new	pub fn byok_device::profiles::Profiles::new(alloc::sync::Arc<dyn byok_store::profiles::ProfileStore>, alloc::sync::Arc<dyn byok_device::profiles::Receipts>) -> Self	all	-
@@ -2469,6 +2472,7 @@ byok-device	byok_device::providers::Resolved::key	field	key	pub byok_device::pro
 byok-device	byok_device::providers::Resolved::provider	field	provider	pub byok_device::providers::Resolved::provider: byok_runtime::Provider	all	-
 byok-device	byok_device::providers::Resolved::sees_images	field	sees_images	pub byok_device::providers::Resolved::sees_images: bool	all	-
 byok-device	byok_device::providers::Result	type_alias	Result	pub type byok_device::providers::Result<T, E> = core::result::Result<T, E>	all	-
+byok-device	byok_device::providers::check_address	function	check_address	pub fn byok_device::providers::check_address(&str, bool) -> byok_device::providers::Result<()>	all	-
 byok-device	byok_device::restart	module	restart	pub mod byok_device::restart	all	-
 byok-device	byok_device::restart::RestartNeeded	enum	RestartNeeded	pub enum byok_device::restart::RestartNeeded	all	-
 byok-device	byok_device::restart::RestartNeeded::ExecutionStuck	variant	ExecutionStuck	pub byok_device::restart::RestartNeeded::ExecutionStuck	all	-
@@ -2732,12 +2736,15 @@ byok-device	byok_device::toolsets::Toolset::audience	field	audience	pub byok_dev
 byok-device	byok_device::toolsets::Toolset::id	field	id	pub byok_device::toolsets::Toolset::id: byok_wire::v9::common::ToolsetId	all	-
 byok-device	byok_device::toolsets::Toolset::listed	field	listed	pub byok_device::toolsets::Toolset::listed: byok_device::gateway::Listed	all	-
 byok-device	byok_device::toolsets::Toolset::path	field	path	pub byok_device::toolsets::Toolset::path: alloc::string::String	all	-
-byok-device	byok_device::toolsets::Toolsets	struct	Toolsets	pub struct byok_device::toolsets::Toolsets	all	-
+byok-device	byok_device::toolsets::Toolsets	struct	Toolsets	pub struct byok_device::toolsets::Toolsets(_)	all	-
 byok-device	byok_device::toolsets::Toolsets::active_ids	method	active_ids	pub fn byok_device::toolsets::Toolsets::active_ids(&self) -> core::result::Result<byok_wire::v9::common::ConfiguredToolsets, byok_device::toolsets::BadToolset>	all	-
-byok-device	byok_device::toolsets::Toolsets::ids	method	ids	pub fn byok_device::toolsets::Toolsets::ids(&self) -> &byok_wire::v9::common::ConfiguredToolsets	all	-
+byok-device	byok_device::toolsets::Toolsets::add_remote	method	add_remote	pub fn byok_device::toolsets::Toolsets::add_remote(&self, byok_device::gateway::RemoteMcpStore, byok_device::toolsets::RemoteToolset) -> core::result::Result<byok_wire::v9::common::ConfiguredToolsets, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::add_stdio	method	add_stdio	pub fn byok_device::toolsets::Toolsets::add_stdio(&self, &byok_device::home::Homes, byok_device::toolsets::StdioToolset) -> core::result::Result<byok_wire::v9::common::ConfiguredToolsets, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::ids	method	ids	pub fn byok_device::toolsets::Toolsets::ids(&self) -> byok_wire::v9::common::ConfiguredToolsets	all	-
 byok-device	byok_device::toolsets::Toolsets::new	method	new	pub fn byok_device::toolsets::Toolsets::new(byok_device::assertions::Assertions, alloc::vec::Vec<byok_device::toolsets::Toolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::plugins	method	plugins	pub fn byok_device::toolsets::Toolsets::plugins(byok_device::plugins::Plugins, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>, core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>) -> Self	all	-
 byok-device	byok_device::toolsets::Toolsets::remote	method	remote	pub fn byok_device::toolsets::Toolsets::remote(byok_device::gateway::RemoteMcpStore, alloc::vec::Vec<byok_device::toolsets::RemoteToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::remove	method	remove	pub fn byok_device::toolsets::Toolsets::remove(&self, &str) -> core::result::Result<bool, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::stdio	method	stdio	pub fn byok_device::toolsets::Toolsets::stdio(&byok_device::home::Homes, alloc::vec::Vec<byok_device::toolsets::StdioToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::with_plugins	method	with_plugins	pub fn byok_device::toolsets::Toolsets::with_plugins(self, byok_device::plugins::Plugins, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>, core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>) -> Self	all	-
 byok-device	byok_device::toolsets::Toolsets::with_remote	method	with_remote	pub fn byok_device::toolsets::Toolsets::with_remote(self, byok_device::gateway::RemoteMcpStore, alloc::vec::Vec<byok_device::toolsets::RemoteToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-

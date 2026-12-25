@@ -24,9 +24,10 @@ use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
+use byok_wire::v9::common::SkillId;
 use byok_wire::v9::http::HomeProjectionOutcome;
 use byok_wire::v9::offer::{AgentMemory, HomeAccess, Instruction, Offer, SessionSelection};
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v9::{MessageType, Payload, UniqueList};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::pending;
@@ -69,6 +70,8 @@ struct Settings {
     replaces: Option<Replaced>,
     /// The account that the actions can use.
     account: Option<&'static str>,
+    /// Required local skills placed on the Bot's turns.
+    skills: Option<UniqueList<SkillId, 1, 16>>,
 }
 
 /// Happens while the product looks for a place.
@@ -103,6 +106,7 @@ impl Product for Fixed {
             can_resume: true,
             target: offer.terms().target.clone(),
             toolsets: None,
+            skills: settings.skills,
             tools_version: "1".into(),
             actions: vec![SEND.into()],
             egress: offer.terms().egress_policy.clone().unwrap(),
@@ -295,6 +299,7 @@ impl Stage {
             note: None,
             replaces: None,
             account: Some("a"),
+            skills: None,
         };
         let stage = Self {
             dir: TempDir::new().unwrap(),
@@ -1547,4 +1552,54 @@ async fn an_action_without_its_account_waits_and_starts_when_the_account_is_back
     let approved = stage.advance().await;
     stage.host().act(&approved[0]).await.unwrap();
     assert_eq!(stage.mails.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn changing_bot_skills_updates_offer_and_starts_fresh_session() {
+    let mut stage = Stage::new().await;
+    let skill = |id: &str| SkillId::new(id).unwrap();
+    let one = UniqueList::new(vec![skill("alpha")]).unwrap();
+    let two = UniqueList::new(vec![skill("alpha"), skill("beta")]).unwrap();
+
+    stage.settings.lock().unwrap().skills = Some(one.clone());
+    stage.say("first").await;
+    let first = stage.offer().await;
+    assert_eq!(first.offer.terms().required_skills, Some(one.clone()));
+    assert!(matches!(
+        first.offer.terms().session,
+        SessionSelection::Fresh {}
+    ));
+    stage.complete(&first, "ok", "s1", None).await;
+
+    // Same skills keep the existing session.
+    stage.say("second").await;
+    let second = stage.offer().await;
+    assert_eq!(second.offer.terms().required_skills, Some(one));
+    assert!(matches!(
+        second.offer.terms().session,
+        SessionSelection::Resume { .. }
+    ));
+    stage.complete(&second, "ok", "s1", None).await;
+
+    // Changing skills changes Opening::digest and opens a fresh session with the new skills.
+    stage.settings.lock().unwrap().skills = Some(two.clone());
+    stage.say("third").await;
+    let third = stage.offer().await;
+    assert_eq!(third.offer.terms().required_skills, Some(two));
+    assert!(matches!(
+        third.offer.terms().session,
+        SessionSelection::Fresh {}
+    ));
+    stage.complete(&third, "ok", "s2", None).await;
+
+    // Clearing skills also opens a fresh session with no requiredSkills.
+    stage.settings.lock().unwrap().skills = None;
+    stage.say("fourth").await;
+    let fourth = stage.offer().await;
+    assert_eq!(fourth.offer.terms().required_skills, None);
+    assert!(matches!(
+        fourth.offer.terms().session,
+        SessionSelection::Fresh {}
+    ));
+    stage.complete(&fourth, "ok", "s3", None).await;
 }

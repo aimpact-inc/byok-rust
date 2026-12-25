@@ -499,7 +499,8 @@ fn checked(key: &ProviderKey) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(key.to_owned()))
 }
 
-fn check_address(base_url: &str, allow_lan_http: bool) -> Result<()> {
+/// Validates a provider endpoint URL against the device's SSRF / plaintext-transport rules.
+pub fn check_address(base_url: &str, allow_lan_http: bool) -> Result<()> {
     let refused = |why| Err(ProviderError::BaseUrl(why));
     let Ok(url) = Url::parse(base_url) else {
         return refused("is not a URL");
