@@ -2163,6 +2163,7 @@ byok-device	byok_device::accounts::Accounts::list	method	list	pub fn byok_device
 byok-device	byok_device::accounts::Accounts::list_managed	method	list_managed	pub fn byok_device::accounts::Accounts::list_managed(&self, core::option::Option<&str>) -> alloc::vec::Vec<byok_device::accounts::ManagedAccount>	all	-
 byok-device	byok_device::accounts::Accounts::open	method	open	pub fn byok_device::accounts::Accounts::open(&byok_device::home::DeviceRoot, &[byok_runtime::Descriptor]) -> byok_device::accounts::Result<Self>	all	-
 byok-device	byok_device::accounts::Accounts::prepare_login	method	prepare_login	pub fn byok_device::accounts::Accounts::prepare_login(&self, &str, &byok_device::accounts::LoginTarget, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> byok_device::accounts::Result<byok_device::accounts::LoginPlan>	all	-
+byok-device	byok_device::accounts::Accounts::probe_capacity	method	probe_capacity	pub async fn byok_device::accounts::Accounts::probe_capacity(&self, &dyn byok_runtime::Runtime, core::option::Option<&str>, byok_runtime::Launch, &byok_device::pace::PaceConfig, u64) -> byok_device::accounts::Result<byok_device::pace::AccountCapacitySnapshot>	all	-
 byok-device	byok_device::accounts::Accounts::probe_status	method	probe_status	pub async fn byok_device::accounts::Accounts::probe_status(&self, &dyn byok_runtime::Runtime, core::option::Option<&str>, byok_runtime::Launch) -> byok_device::accounts::Result<byok_runtime::AccountStatus>	all	-
 byok-device	byok_device::accounts::Accounts::probe_usage	method	probe_usage	pub async fn byok_device::accounts::Accounts::probe_usage(&self, &dyn byok_runtime::Runtime, core::option::Option<&str>, byok_runtime::Launch) -> byok_device::accounts::Result<byok_runtime::AccountUsage>	all	-
 byok-device	byok_device::accounts::Accounts::rename	method	rename	pub fn byok_device::accounts::Accounts::rename(&self, &str, &str, &str) -> byok_device::accounts::Result<byok_device::accounts::ManagedAccount>	all	-
@@ -2698,10 +2699,157 @@ byok-device	byok_device::memory::AgentMemory	struct	AgentMemory	pub struct byok_
 byok-device	byok_device::memory::AgentMemory::RECALL	assoc_const	RECALL	pub const byok_device::memory::AgentMemory::RECALL: &str	all	-
 byok-device	byok_device::memory::AgentMemory::SAVE	assoc_const	SAVE	pub const byok_device::memory::AgentMemory::SAVE: &str	all	-
 byok-device	byok_device::memory::AgentMemory::access	method	access	pub fn byok_device::memory::AgentMemory::access(&self) -> byok_device::memory::MemoryAccess	all	-
+byok-device	byok_device::memory::MAX_BACKUPS	constant	MAX_BACKUPS	pub const byok_device::memory::MAX_BACKUPS: usize	all	-
+byok-device	byok_device::memory::MAX_BACKUP_BYTES	constant	MAX_BACKUP_BYTES	pub const byok_device::memory::MAX_BACKUP_BYTES: u64	all	-
 byok-device	byok_device::memory::MOST_RESIDENT_BYTES	constant	MOST_RESIDENT_BYTES	pub const byok_device::memory::MOST_RESIDENT_BYTES: usize	all	-
 byok-device	byok_device::memory::MemoryAccess	enum	MemoryAccess	pub enum byok_device::memory::MemoryAccess	all	-
 byok-device	byok_device::memory::MemoryAccess::Read	variant	Read	pub byok_device::memory::MemoryAccess::Read	all	-
 byok-device	byok_device::memory::MemoryAccess::ReadWrite	variant	ReadWrite	pub byok_device::memory::MemoryAccess::ReadWrite	all	-
+byok-device	byok_device::memory::MemoryBackupStore	struct	MemoryBackupStore	pub struct byok_device::memory::MemoryBackupStore	all	-
+byok-device	byok_device::memory::MemoryBackupStore::new	method	new	pub fn byok_device::memory::MemoryBackupStore::new(std::path::PathBuf) -> Self	all	-
+byok-device	byok_device::memory::MemoryBackupStore::rollback_snapshot	method	rollback_snapshot	pub fn byok_device::memory::MemoryBackupStore::rollback_snapshot(&self, &byok_platform::directory::Directory, &str, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> core::io::error::Result<byok_device::memory::RollbackReport>	all	-
+byok-device	byok_device::memory::MemoryBackupStore::save_snapshot	method	save_snapshot	pub fn byok_device::memory::MemoryBackupStore::save_snapshot(&self, &byok_platform::directory::Directory, &str, &[alloc::string::String]) -> core::io::error::Result<byok_device::memory::SnapshotManifest>	all	-
+byok-device	byok_device::memory::MemoryIndex	struct	MemoryIndex	pub struct byok_device::memory::MemoryIndex	all	-
+byok-device	byok_device::memory::MemoryIndex::cache_path	method	cache_path	pub fn byok_device::memory::MemoryIndex::cache_path(&self) -> std::path::PathBuf	all	-
+byok-device	byok_device::memory::MemoryIndex::new	method	new	pub fn byok_device::memory::MemoryIndex::new(std::path::PathBuf, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self	all	-
+byok-device	byok_device::memory::MemoryIndex::search	method	search	pub fn byok_device::memory::MemoryIndex::search(&self, &byok_platform::directory::Directory, &std::path::Path, core::option::Option<&str>, &str, usize) -> core::io::error::Result<alloc::vec::Vec<byok_device::memory::SearchHit>>	all	-
+byok-device	byok_device::memory::MemoryPartition	struct	MemoryPartition	pub struct byok_device::memory::MemoryPartition	all	-
+byok-device	byok_device::memory::MemoryPartition::bot_id	field	bot_id	pub byok_device::memory::MemoryPartition::bot_id: alloc::string::String	all	-
+byok-device	byok_device::memory::MemoryPartition::scope	field	scope	pub byok_device::memory::MemoryPartition::scope: byok_device::memory::MemoryScope	all	-
+byok-device	byok_device::memory::MemoryPartition::tenant	field	tenant	pub byok_device::memory::MemoryPartition::tenant: alloc::string::String	all	-
+byok-device	byok_device::memory::MemoryScope	enum	MemoryScope	pub enum byok_device::memory::MemoryScope	all	-
+byok-device	byok_device::memory::MemoryScope::Global	variant	Global	pub byok_device::memory::MemoryScope::Global	all	-
+byok-device	byok_device::memory::MemoryScope::Project	variant	Project	pub byok_device::memory::MemoryScope::Project	all	-
+byok-device	byok_device::memory::MemoryScope::Project::repo_key	field	repo_key	pub byok_device::memory::MemoryScope::Project::repo_key: alloc::string::String	all	-
+byok-device	byok_device::memory::MemoryScope::ThreadLocal	variant	ThreadLocal	pub byok_device::memory::MemoryScope::ThreadLocal	all	-
+byok-device	byok_device::memory::MemoryScope::ThreadLocal::thread_id	field	thread_id	pub byok_device::memory::MemoryScope::ThreadLocal::thread_id: alloc::string::String	all	-
+byok-device	byok_device::memory::MemoryScope::from_path	method	from_path	pub fn byok_device::memory::MemoryScope::from_path(&str) -> Self	all	-
+byok-device	byok_device::memory::RollbackConflict	struct	RollbackConflict	pub struct byok_device::memory::RollbackConflict	all	-
+byok-device	byok_device::memory::RollbackConflict::current_revision	field	current_revision	pub byok_device::memory::RollbackConflict::current_revision: alloc::string::String	all	-
+byok-device	byok_device::memory::RollbackConflict::expected_revision	field	expected_revision	pub byok_device::memory::RollbackConflict::expected_revision: alloc::string::String	all	-
+byok-device	byok_device::memory::RollbackConflict::path	field	path	pub byok_device::memory::RollbackConflict::path: alloc::string::String	all	-
+byok-device	byok_device::memory::RollbackReport	struct	RollbackReport	pub struct byok_device::memory::RollbackReport	all	-
+byok-device	byok_device::memory::RollbackReport::conflicts	field	conflicts	pub byok_device::memory::RollbackReport::conflicts: alloc::vec::Vec<byok_device::memory::RollbackConflict>	all	-
+byok-device	byok_device::memory::RollbackReport::restored	field	restored	pub byok_device::memory::RollbackReport::restored: alloc::vec::Vec<alloc::string::String>	all	-
+byok-device	byok_device::memory::ScopedMemoryEntry	struct	ScopedMemoryEntry	pub struct byok_device::memory::ScopedMemoryEntry	all	-
+byok-device	byok_device::memory::ScopedMemoryEntry::conflict_free	field	conflict_free	pub byok_device::memory::ScopedMemoryEntry::conflict_free: bool	all	-
+byok-device	byok_device::memory::ScopedMemoryEntry::partition	field	partition	pub byok_device::memory::ScopedMemoryEntry::partition: byok_device::memory::MemoryPartition	all	-
+byok-device	byok_device::memory::ScopedMemoryEntry::path	field	path	pub byok_device::memory::ScopedMemoryEntry::path: alloc::string::String	all	-
+byok-device	byok_device::memory::ScopedMemoryEntry::revision	field	revision	pub byok_device::memory::ScopedMemoryEntry::revision: alloc::string::String	all	-
+byok-device	byok_device::memory::ScopedMemoryEntry::text	field	text	pub byok_device::memory::ScopedMemoryEntry::text: alloc::string::String	all	-
+byok-device	byok_device::memory::SearchHit	struct	SearchHit	pub struct byok_device::memory::SearchHit	all	-
+byok-device	byok_device::memory::SearchHit::path	field	path	pub byok_device::memory::SearchHit::path: alloc::string::String	all	-
+byok-device	byok_device::memory::SearchHit::revision	field	revision	pub byok_device::memory::SearchHit::revision: alloc::string::String	all	-
+byok-device	byok_device::memory::SearchHit::scope	field	scope	pub byok_device::memory::SearchHit::scope: byok_device::memory::MemoryScope	all	-
+byok-device	byok_device::memory::SearchHit::score	field	score	pub byok_device::memory::SearchHit::score: f64	all	-
+byok-device	byok_device::memory::SearchHit::snippet	field	snippet	pub byok_device::memory::SearchHit::snippet: alloc::string::String	all	-
+byok-device	byok_device::memory::SnapshotManifest	struct	SnapshotManifest	pub struct byok_device::memory::SnapshotManifest	all	-
+byok-device	byok_device::memory::SnapshotManifest::id	field	id	pub byok_device::memory::SnapshotManifest::id: alloc::string::String	all	-
+byok-device	byok_device::memory::SnapshotManifest::manifest_sha256	field	manifest_sha256	pub byok_device::memory::SnapshotManifest::manifest_sha256: alloc::string::String	all	-
+byok-device	byok_device::memory::SnapshotManifest::night	field	night	pub byok_device::memory::SnapshotManifest::night: alloc::string::String	all	-
+byok-device	byok_device::memory::exact_dedup_key	function	exact_dedup_key	pub fn byok_device::memory::exact_dedup_key(&str) -> alloc::string::String	all	-
+byok-device	byok_device::memory::exact_duplicates	function	exact_duplicates	pub fn byok_device::memory::exact_duplicates(&[byok_device::memory::ScopedMemoryEntry]) -> alloc::vec::Vec<alloc::vec::Vec<usize>>	all	-
+byok-device	byok_device::pace	module	pace	pub mod byok_device::pace	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot	struct	AccountCapacitySnapshot	pub struct byok_device::pace::AccountCapacitySnapshot	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot::account	field	account	pub byok_device::pace::AccountCapacitySnapshot::account: byok_device::pace::AccountKey	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot::exhausted_until	field	exhausted_until	pub byok_device::pace::AccountCapacitySnapshot::exhausted_until: core::option::Option<u64>	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot::from_usage	method	from_usage	pub fn byok_device::pace::AccountCapacitySnapshot::from_usage(byok_device::pace::AccountKey, &byok_runtime::AccountUsage, core::option::Option<&byok_device::pace::AccountPaceConfig>, u64) -> Self	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot::overage_billing	field	overage_billing	pub byok_device::pace::AccountCapacitySnapshot::overage_billing: byok_device::pace::OverageBilling	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot::quota	field	quota	pub byok_device::pace::AccountCapacitySnapshot::quota: byok_device::pace::QuotaKnowledge	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot::short_window	field	short_window	pub byok_device::pace::AccountCapacitySnapshot::short_window: byok_device::pace::ShortWindowState	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot::unavailable	field	unavailable	pub byok_device::pace::AccountCapacitySnapshot::unavailable: bool	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot::unknown	method	unknown	pub fn byok_device::pace::AccountCapacitySnapshot::unknown(byok_device::pace::AccountKey) -> Self	all	-
+byok-device	byok_device::pace::AccountKey	struct	AccountKey	pub struct byok_device::pace::AccountKey	all	-
+byok-device	byok_device::pace::AccountKey::account_id	field	account_id	pub byok_device::pace::AccountKey::account_id: alloc::string::String	all	-
+byok-device	byok_device::pace::AccountKey::new	method	new	pub fn byok_device::pace::AccountKey::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self	all	-
+byok-device	byok_device::pace::AccountKey::runtime	field	runtime	pub byok_device::pace::AccountKey::runtime: alloc::string::String	all	-
+byok-device	byok_device::pace::AccountPaceConfig	struct	AccountPaceConfig	pub struct byok_device::pace::AccountPaceConfig	all	-
+byok-device	byok_device::pace::AccountPaceConfig::cooldown_ms	field	cooldown_ms	pub byok_device::pace::AccountPaceConfig::cooldown_ms: u64	all	-
+byok-device	byok_device::pace::AccountPaceConfig::cycle_duration_ms	field	cycle_duration_ms	pub byok_device::pace::AccountPaceConfig::cycle_duration_ms: u64	all	-
+byok-device	byok_device::pace::AccountPaceConfig::estimated_request_cost	field	estimated_request_cost	pub byok_device::pace::AccountPaceConfig::estimated_request_cost: f64	all	-
+byok-device	byok_device::pace::AccountPaceConfig::overage_billing	field	overage_billing	pub byok_device::pace::AccountPaceConfig::overage_billing: byok_device::pace::OverageBilling	all	-
+byok-device	byok_device::pace::AccountPaceConfig::quota_max_age_ms	field	quota_max_age_ms	pub byok_device::pace::AccountPaceConfig::quota_max_age_ms: u64	all	-
+byok-device	byok_device::pace::BucketThresholds	struct	BucketThresholds	pub struct byok_device::pace::BucketThresholds	all	-
+byok-device	byok_device::pace::BucketThresholds::hysteresis	field	hysteresis	pub byok_device::pace::BucketThresholds::hysteresis: f64	all	-
+byok-device	byok_device::pace::BucketThresholds::min_time_left_ratio	field	min_time_left_ratio	pub byok_device::pace::BucketThresholds::min_time_left_ratio: f64	all	-
+byok-device	byok_device::pace::BucketThresholds::normal_pace	field	normal_pace	pub byok_device::pace::BucketThresholds::normal_pace: f64	all	-
+byok-device	byok_device::pace::BucketThresholds::surplus_pace	field	surplus_pace	pub byok_device::pace::BucketThresholds::surplus_pace: f64	all	-
+byok-device	byok_device::pace::ClassPacePolicy	struct	ClassPacePolicy	pub struct byok_device::pace::ClassPacePolicy	all	-
+byok-device	byok_device::pace::ClassPacePolicy::allow_overage	field	allow_overage	pub byok_device::pace::ClassPacePolicy::allow_overage: bool	all	-
+byok-device	byok_device::pace::ClassPacePolicy::min_pace_ratio	field	min_pace_ratio	pub byok_device::pace::ClassPacePolicy::min_pace_ratio: f64	all	-
+byok-device	byok_device::pace::ClassPacePolicy::safety_margin	field	safety_margin	pub byok_device::pace::ClassPacePolicy::safety_margin: f64	all	-
+byok-device	byok_device::pace::CostGateReason	enum	CostGateReason	pub enum byok_device::pace::CostGateReason	all	-
+byok-device	byok_device::pace::CostGateReason::BelowMargin	variant	BelowMargin	pub byok_device::pace::CostGateReason::BelowMargin	all	-
+byok-device	byok_device::pace::CostGateReason::Exhausted	variant	Exhausted	pub byok_device::pace::CostGateReason::Exhausted	all	-
+byok-device	byok_device::pace::CostGateReason::NoEligibleZeroFeeAccount	variant	NoEligibleZeroFeeAccount	pub byok_device::pace::CostGateReason::NoEligibleZeroFeeAccount	all	-
+byok-device	byok_device::pace::CostGateReason::OverageUnknown	variant	OverageUnknown	pub byok_device::pace::CostGateReason::OverageUnknown	all	-
+byok-device	byok_device::pace::CostGateReason::QuotaStale	variant	QuotaStale	pub byok_device::pace::CostGateReason::QuotaStale	all	-
+byok-device	byok_device::pace::CostGateReason::QuotaUnknown	variant	QuotaUnknown	pub byok_device::pace::CostGateReason::QuotaUnknown	all	-
+byok-device	byok_device::pace::CostGateReason::Throttled	variant	Throttled	pub byok_device::pace::CostGateReason::Throttled	all	-
+byok-device	byok_device::pace::CostGateReason::Unavailable	variant	Unavailable	pub byok_device::pace::CostGateReason::Unavailable	all	-
+byok-device	byok_device::pace::OverageBilling	enum	OverageBilling	pub enum byok_device::pace::OverageBilling	all	-
+byok-device	byok_device::pace::OverageBilling::ConfirmedDisabled	variant	ConfirmedDisabled	pub byok_device::pace::OverageBilling::ConfirmedDisabled	all	-
+byok-device	byok_device::pace::OverageBilling::Enabled	variant	Enabled	pub byok_device::pace::OverageBilling::Enabled	all	-
+byok-device	byok_device::pace::OverageBilling::Unknown	variant	Unknown	pub byok_device::pace::OverageBilling::Unknown	all	-
+byok-device	byok_device::pace::PaceBucket	enum	PaceBucket	pub enum byok_device::pace::PaceBucket	all	-
+byok-device	byok_device::pace::PaceBucket::Blocked	variant	Blocked	pub byok_device::pace::PaceBucket::Blocked	all	-
+byok-device	byok_device::pace::PaceBucket::Normal	variant	Normal	pub byok_device::pace::PaceBucket::Normal	all	-
+byok-device	byok_device::pace::PaceBucket::Surplus	variant	Surplus	pub byok_device::pace::PaceBucket::Surplus	all	-
+byok-device	byok_device::pace::PaceBucket::Tight	variant	Tight	pub byok_device::pace::PaceBucket::Tight	all	-
+byok-device	byok_device::pace::PaceClass	enum	PaceClass	pub enum byok_device::pace::PaceClass	all	-
+byok-device	byok_device::pace::PaceClass::Backlog	variant	Backlog	pub byok_device::pace::PaceClass::Backlog	all	-
+byok-device	byok_device::pace::PaceClass::Maintenance	variant	Maintenance	pub byok_device::pace::PaceClass::Maintenance	all	-
+byok-device	byok_device::pace::PaceClass::Required	variant	Required	pub byok_device::pace::PaceClass::Required	all	-
+byok-device	byok_device::pace::PaceClass::Verification	variant	Verification	pub byok_device::pace::PaceClass::Verification	all	-
+byok-device	byok_device::pace::PaceConfig	struct	PaceConfig	pub struct byok_device::pace::PaceConfig	all	-
+byok-device	byok_device::pace::PaceConfig::account	method	account	pub fn byok_device::pace::PaceConfig::account(&self, &byok_device::pace::AccountKey) -> core::option::Option<&byok_device::pace::AccountPaceConfig>	all	-
+byok-device	byok_device::pace::PaceConfig::accounts	field	accounts	pub byok_device::pace::PaceConfig::accounts: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::collections::btree::map::BTreeMap<alloc::string::String, byok_device::pace::AccountPaceConfig>>	all	-
+byok-device	byok_device::pace::PaceConfig::buckets	field	buckets	pub byok_device::pace::PaceConfig::buckets: byok_device::pace::BucketThresholds	all	-
+byok-device	byok_device::pace::PaceConfig::classes	field	classes	pub byok_device::pace::PaceConfig::classes: alloc::collections::btree::map::BTreeMap<byok_device::pace::PaceClass, byok_device::pace::ClassPacePolicy>	all	-
+byok-device	byok_device::pace::PaceConfig::load	method	load	pub fn byok_device::pace::PaceConfig::load(&std::path::Path) -> core::result::Result<Self, byok_device::pace::PaceConfigError>	all	-
+byok-device	byok_device::pace::PaceConfig::save	method	save	pub fn byok_device::pace::PaceConfig::save(&self, &std::path::Path) -> core::result::Result<(), byok_device::pace::PaceConfigError>	all	-
+byok-device	byok_device::pace::PaceConfig::set_account	method	set_account	pub fn byok_device::pace::PaceConfig::set_account(&mut self, byok_device::pace::AccountKey, byok_device::pace::AccountPaceConfig)	all	-
+byok-device	byok_device::pace::PaceConfig::validate	method	validate	pub fn byok_device::pace::PaceConfig::validate(&self) -> core::result::Result<(), byok_device::pace::PaceConfigError>	all	-
+byok-device	byok_device::pace::PaceConfigError	enum	PaceConfigError	pub enum byok_device::pace::PaceConfigError	all	-
+byok-device	byok_device::pace::PaceConfigError::Invalid	variant	Invalid	pub byok_device::pace::PaceConfigError::Invalid(&'static str)	all	-
+byok-device	byok_device::pace::PaceConfigError::Io	variant	Io	pub byok_device::pace::PaceConfigError::Io(core::io::error::Error)	all	-
+byok-device	byok_device::pace::PaceConfigError::Json	variant	Json	pub byok_device::pace::PaceConfigError::Json(serde_json::error::Error)	all	-
+byok-device	byok_device::pace::PaceRouter	struct	PaceRouter	pub struct byok_device::pace::PaceRouter	all	-
+byok-device	byok_device::pace::PaceRouter::bucket_of	method	bucket_of	pub fn byok_device::pace::PaceRouter::bucket_of(&self, &byok_device::pace::AccountKey) -> core::option::Option<byok_device::pace::PaceBucket>	all	-
+byok-device	byok_device::pace::PaceRouter::new	method	new	pub fn byok_device::pace::PaceRouter::new(byok_device::pace::PaceConfig) -> core::result::Result<Self, byok_device::pace::PaceConfigError>	all	-
+byok-device	byok_device::pace::PaceRouter::observe_overage_signal	method	observe_overage_signal	pub fn byok_device::pace::PaceRouter::observe_overage_signal(&self, &byok_device::pace::AccountKey, core::option::Option<u64>)	all	-
+byok-device	byok_device::pace::PaceRouter::observe_throttle	method	observe_throttle	pub fn byok_device::pace::PaceRouter::observe_throttle(&self, &byok_device::pace::AccountKey, u64)	all	-
+byok-device	byok_device::pace::PaceRouter::reserved_for	method	reserved_for	pub fn byok_device::pace::PaceRouter::reserved_for(&self, &byok_device::pace::AccountKey) -> f64	all	-
+byok-device	byok_device::pace::PaceRouter::try_acquire	method	try_acquire	pub fn byok_device::pace::PaceRouter::try_acquire(&self, &byok_device::pace::RouteRequest, u64) -> core::result::Result<byok_device::pace::Reservation, byok_device::pace::SelectionRefusal>	all	-
+byok-device	byok_device::pace::PaceRouter::update_snapshot	method	update_snapshot	pub fn byok_device::pace::PaceRouter::update_snapshot(&self, byok_device::pace::AccountCapacitySnapshot, u64)	all	-
+byok-device	byok_device::pace::QuotaKnowledge	enum	QuotaKnowledge	pub enum byok_device::pace::QuotaKnowledge	all	-
+byok-device	byok_device::pace::QuotaKnowledge::Known	variant	Known	pub byok_device::pace::QuotaKnowledge::Known	all	-
+byok-device	byok_device::pace::QuotaKnowledge::Known::cycle_remaining	field	cycle_remaining	pub byok_device::pace::QuotaKnowledge::Known::cycle_remaining: f64	all	-
+byok-device	byok_device::pace::QuotaKnowledge::Known::cycle_reset_at	field	cycle_reset_at	pub byok_device::pace::QuotaKnowledge::Known::cycle_reset_at: u64	all	-
+byok-device	byok_device::pace::QuotaKnowledge::Known::max_age_ms	field	max_age_ms	pub byok_device::pace::QuotaKnowledge::Known::max_age_ms: u64	all	-
+byok-device	byok_device::pace::QuotaKnowledge::Known::observed_at	field	observed_at	pub byok_device::pace::QuotaKnowledge::Known::observed_at: u64	all	-
+byok-device	byok_device::pace::QuotaKnowledge::Unknown	variant	Unknown	pub byok_device::pace::QuotaKnowledge::Unknown	all	-
+byok-device	byok_device::pace::Reservation	struct	Reservation	pub struct byok_device::pace::Reservation	all	-
+byok-device	byok_device::pace::Reservation::account	method	account	pub fn byok_device::pace::Reservation::account(&self) -> &byok_device::pace::AccountKey	all	-
+byok-device	byok_device::pace::Reservation::bucket	method	bucket	pub fn byok_device::pace::Reservation::bucket(&self) -> byok_device::pace::PaceBucket	all	-
+byok-device	byok_device::pace::Reservation::kept_previous	method	kept_previous	pub fn byok_device::pace::Reservation::kept_previous(&self) -> bool	all	-
+byok-device	byok_device::pace::Reservation::release	method	release	pub fn byok_device::pace::Reservation::release(self)	all	-
+byok-device	byok_device::pace::Reservation::reserved_cost	method	reserved_cost	pub fn byok_device::pace::Reservation::reserved_cost(&self) -> f64	all	-
+byok-device	byok_device::pace::RouteRequest	struct	RouteRequest	pub struct byok_device::pace::RouteRequest	all	-
+byok-device	byok_device::pace::RouteRequest::allow_overage	field	allow_overage	pub byok_device::pace::RouteRequest::allow_overage: core::option::Option<bool>	all	-
+byok-device	byok_device::pace::RouteRequest::allowed_accounts	field	allowed_accounts	pub byok_device::pace::RouteRequest::allowed_accounts: alloc::vec::Vec<byok_device::pace::AccountKey>	all	-
+byok-device	byok_device::pace::RouteRequest::class	field	class	pub byok_device::pace::RouteRequest::class: byok_device::pace::PaceClass	all	-
+byok-device	byok_device::pace::RouteRequest::estimated_cost	field	estimated_cost	pub byok_device::pace::RouteRequest::estimated_cost: core::option::Option<f64>	all	-
+byok-device	byok_device::pace::RouteRequest::previous_account	field	previous_account	pub byok_device::pace::RouteRequest::previous_account: core::option::Option<byok_device::pace::AccountKey>	all	-
+byok-device	byok_device::pace::RouteRequest::retarget	field	retarget	pub byok_device::pace::RouteRequest::retarget: bool	all	-
+byok-device	byok_device::pace::SelectionRefusal	struct	SelectionRefusal	pub struct byok_device::pace::SelectionRefusal	all	-
+byok-device	byok_device::pace::SelectionRefusal::reason	field	reason	pub byok_device::pace::SelectionRefusal::reason: byok_device::pace::CostGateReason	all	-
+byok-device	byok_device::pace::SelectionRefusal::rejected	field	rejected	pub byok_device::pace::SelectionRefusal::rejected: alloc::collections::btree::map::BTreeMap<byok_device::pace::AccountKey, byok_device::pace::CostGateReason>	all	-
+byok-device	byok_device::pace::ShortWindowState	enum	ShortWindowState	pub enum byok_device::pace::ShortWindowState	all	-
+byok-device	byok_device::pace::ShortWindowState::Clear	variant	Clear	pub byok_device::pace::ShortWindowState::Clear	all	-
+byok-device	byok_device::pace::ShortWindowState::Throttled	variant	Throttled	pub byok_device::pace::ShortWindowState::Throttled	all	-
+byok-device	byok_device::pace::ShortWindowState::Throttled::until	field	until	pub byok_device::pace::ShortWindowState::Throttled::until: u64	all	-
+byok-device	byok_device::pace::gate_account	function	gate_account	pub fn byok_device::pace::gate_account(&byok_device::pace::AccountCapacitySnapshot, f64, f64, f64, bool, u64) -> core::result::Result<(), byok_device::pace::CostGateReason>	all	-
 byok-device	byok_device::plugins	module	plugins	pub mod byok_device::plugins	all	-
 byok-device	byok_device::plugins::DiagnosticKind	enum	DiagnosticKind	pub enum byok_device::plugins::DiagnosticKind	all	-
 byok-device	byok_device::plugins::DiagnosticKind::FixedHeaders	variant	FixedHeaders	pub byok_device::plugins::DiagnosticKind::FixedHeaders	all	-
