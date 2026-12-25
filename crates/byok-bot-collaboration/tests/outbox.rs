@@ -651,7 +651,16 @@ async fn l0_coordinated_and_dream_never_touch_outbox_head_or_queue_delivery() {
 
 #[tokio::test]
 async fn card_approval_immediately_resolves_outbox_and_supersedes_unsent_delivery() {
-    let fake = FakeChannel::new(false, []);
+    approve_card_with_delivery(false).await;
+}
+
+#[tokio::test]
+async fn card_approval_retracts_an_accepted_delivery_once() {
+    approve_card_with_delivery(true).await;
+}
+
+async fn approve_card_with_delivery(send_before_approval: bool) {
+    let fake = FakeChannel::new(true, []);
     let mut stage = Stage::with(Arc::new(fake.clone()), NOW).await;
     let store = stage.store();
     let host = stage.host();
@@ -797,6 +806,12 @@ async fn card_approval_immediately_resolves_outbox_and_supersedes_unsent_deliver
         })
         .unwrap();
     assert!(updated_thread.asks()[0].is_pending());
+    let channels = stage.channels();
+    channels
+        .allow(&tenant(), &owner(), &bot(), "fake".into(), "direct".into())
+        .await
+        .unwrap();
+    let push = channels.allowed(&tenant(), &bot()).await.unwrap().unwrap();
     let delivery = Delivery::new_for_turn(
         "d-card".into(),
         turn_id("t-worker"),
@@ -805,7 +820,7 @@ async fn card_approval_immediately_resolves_outbox_and_supersedes_unsent_deliver
             card: card_id.clone(),
             summary: "Send email".into(),
         },
-        (Route::Push("p1".into()), "fake".into()),
+        (Route::Push(push.id), push.channel),
         NOW,
     )
     .with_subject(subject.clone());
@@ -891,6 +906,12 @@ async fn card_approval_immediately_resolves_outbox_and_supersedes_unsent_deliver
     .await
     .unwrap();
 
+    if send_before_approval {
+        run_channels(&stage).await;
+        assert_eq!(fake.sent(), ["d-card"]);
+        assert!(fake.retracted().is_empty());
+    }
+
     bots.execute(
         &tenant(),
         &Call::of_host(Intent::DecideCard {
@@ -916,9 +937,23 @@ async fn card_approval_immediately_resolves_outbox_and_supersedes_unsent_deliver
         .unwrap()
         .unwrap();
     let stored_delivery: Delivery = serde_json::from_str(&stored_delivery.value).unwrap();
-    assert_eq!(stored_delivery.shown(NOW + 50), Shown::Superseded);
-    assert!(stage.channels().due().await.unwrap().is_empty());
-    assert!(fake.sent().is_empty());
+    if send_before_approval {
+        assert_eq!(stored_delivery.shown(NOW + 50), Shown::Arrived);
+        assert!(fake.retracted().is_empty());
+        stage.pass(50);
+        let [due] = channels.due().await.unwrap().try_into().unwrap();
+        let other_channels = stage.channels();
+        let (one, another) = tokio::join!(channels.send(&due), other_channels.send(&due));
+        one.unwrap();
+        another.unwrap();
+        assert_eq!(fake.sent(), ["d-card"]);
+        assert_eq!(fake.retracted(), ["m"]);
+        assert!(channels.due().await.unwrap().is_empty());
+    } else {
+        assert_eq!(stored_delivery.shown(NOW + 50), Shown::Superseded);
+        assert!(channels.due().await.unwrap().is_empty());
+        assert!(fake.sent().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1605,6 +1640,8 @@ async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supporte
     .unwrap();
     fake_ok.release();
     sending_task.await.unwrap();
+    stage.pass(5);
+    run_channels(&stage).await;
     let after = store
         .load_row(&tenant(), DELIVERY_AREA, &delivery_id)
         .await
@@ -1664,6 +1701,8 @@ async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supporte
     .unwrap();
     fake_no.release();
     sending_task.await.unwrap();
+    stage.pass(5);
+    run_channels(&stage).await;
     assert!(fake_no.retracted().is_empty());
 }
 
@@ -1953,4 +1992,32 @@ async fn working_state_persists_survives_reset_and_clears_on_clear_context() {
         .unwrap();
     let retry_work = next_work(&mut stage).await;
     assert!(retry_work.text.contains("Survive reset"));
+}
+
+#[tokio::test]
+async fn a_turn_finishing_after_clear_cannot_restore_its_working_state() {
+    let mut stage = Stage::new(NOW).await;
+    let bots = Bots::new(stage.host().runs().clone());
+    stage.say("t1", "start task").await;
+    let work = next_work(&mut stage).await;
+    bots.execute(
+        &tenant(),
+        &Call::of_host(Intent::ClearContext {
+            thread: main_thread(),
+        }),
+        NOW + 1,
+    )
+    .await
+    .unwrap();
+    stage
+        .complete_with(
+            &work,
+            "finished after clear",
+            json!({"working_state": {"goal": "oldgoal_beforeclear"}}),
+        )
+        .await;
+
+    stage.say("t2", "fresh start").await;
+    let fresh = next_work(&mut stage).await;
+    assert!(!fresh.text.contains("oldgoal_beforeclear"));
 }
