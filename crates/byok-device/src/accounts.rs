@@ -1483,15 +1483,22 @@ mod tests {
         let reopened = Accounts::open_with_cleaner(&root, &[alpha, beta], cleaner).unwrap();
         assert_eq!(reopened.list("alpha").len(), 3);
 
-        // Delete removes directory and triggers keychain cleanup for the exact NFC hash suffix.
-        let expected_suffix = account_dir_hash_prefix(p1.config_dir.to_str().unwrap());
+        // Windows canonicalization adds a verbatim prefix. Expect exactly one cleanup
+        // for each distinct spelling, including the original directory used at launch.
+        let canonical = p1.config_dir.canonicalize().unwrap();
+        let expected = BTreeSet::from([&p1.config_dir, &canonical])
+            .into_iter()
+            .map(|path| {
+                (
+                    "Alpha-creds-".to_owned(),
+                    account_dir_hash_prefix(path.to_str().unwrap()),
+                )
+            })
+            .collect::<Vec<_>>();
         reopened.delete("alpha", &a1.id).unwrap();
         assert!(!p1.config_dir.exists());
         assert!(p2.config_dir.exists());
-        assert_eq!(
-            *cleaned.lock().unwrap(),
-            vec![("Alpha-creds-".into(), expected_suffix)]
-        );
+        assert_eq!(*cleaned.lock().unwrap(), expected);
         assert_eq!(
             reopened.resolve_for_launch("alpha", &a1.id),
             Err(AccountLookupError::NotFound)
@@ -1503,7 +1510,7 @@ mod tests {
             .unwrap();
         reopened.delete("beta", &pb.id).unwrap();
         assert!(!pb.config_dir.exists());
-        assert_eq!(cleaned.lock().unwrap().len(), 1);
+        assert_eq!(*cleaned.lock().unwrap(), expected);
         assert!(reopened.get("alpha", &a2.id).is_some());
     }
 

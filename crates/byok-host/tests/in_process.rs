@@ -1002,6 +1002,11 @@ fn actor_entry() {
             let mut buf = String::new();
             std::io::stdin().read_to_string(&mut buf).unwrap();
             assert_eq!(buf, SECRET_KEY);
+            // A zombie still answers kill -0. Keep this lock until the OS closes
+            // the child's handles, even if its new parent hasn't collected it yet.
+            let lifetime = fs::File::create(dir.join("child.lock")).unwrap();
+            lifetime.lock().unwrap();
+            std::mem::forget(lifetime);
             fs::write(dir.join("key-ok"), b"ok").unwrap();
             fs::write(dir.join("child.pid"), std::process::id().to_string()).unwrap();
             std::thread::sleep(Duration::from_secs(60));
@@ -1156,16 +1161,6 @@ fn assert_tree_free_of_secret(root: &Path, secret: &[u8]) {
     }
 }
 
-#[cfg(unix)]
-fn is_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn in_process_sigkill_crash_recovery_and_zero_tcp_sockets() {
     let temp = tempfile::tempdir().unwrap();
@@ -1197,8 +1192,11 @@ async fn in_process_sigkill_crash_recovery_and_zero_tcp_sockets() {
         .trim()
         .parse()
         .unwrap();
-    #[cfg(unix)]
-    assert!(is_alive(child_pid), "agent child must be alive before kill");
+    let lifetime = fs::File::open(dir.join("child.lock")).unwrap();
+    assert!(
+        matches!(lifetime.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "agent child {child_pid} must hold the lock before kill"
+    );
 
     // Hard-kill the process owning both the in-process Host and Device.
     device.kill().unwrap();
@@ -1246,11 +1244,9 @@ async fn in_process_sigkill_crash_recovery_and_zero_tcp_sockets() {
     let (_watched, _transport, running) =
         start_device(&identity, root, &dir, candidate, providers).await;
 
-    #[cfg(unix)]
-    assert!(
-        !is_alive(child_pid),
-        "agent child survived SIGKILL recovery"
-    );
+    lifetime.try_lock().unwrap_or_else(|err| {
+        panic!("agent child {child_pid} did not release its lock after recovery: {err}")
+    });
     let remaining: Vec<_> = fs::read_dir(dir.join("root").join("processes"))
         .unwrap()
         .flatten()

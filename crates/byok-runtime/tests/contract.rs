@@ -304,11 +304,15 @@ fn account_config_apply_env_and_identity_matching() {
     let mut env = std::collections::BTreeMap::new();
     env.insert("runtime_config_dir".into(), "/old".into());
     assert!(cfg.apply_env(&mut env, Path::new("relative/dir")).is_err());
-    cfg.apply_env(&mut env, Path::new("/isolated/dir")).unwrap();
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join("isolated")
+        .join("dir");
+    cfg.apply_env(&mut env, &dir).unwrap();
     assert!(!env.contains_key(OsStr::new("runtime_config_dir")));
     assert_eq!(
         env.get(OsStr::new("RUNTIME_CONFIG_DIR")).unwrap(),
-        "/isolated/dir"
+        dir.as_os_str()
     );
 
     let a = AccountIdentity {
