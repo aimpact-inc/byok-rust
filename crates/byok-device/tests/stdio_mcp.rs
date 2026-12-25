@@ -54,11 +54,18 @@ const ROOT_ENV: &str = "BYOK_STDIO_MCP_ROOT";
 const EXTRA_TOOL_ENV: &str = "BYOK_STDIO_MCP_EXTRA_TOOL";
 const BAD_PROTO_ENV: &str = "BYOK_STDIO_MCP_BAD_PROTO";
 const DECLARED_ENV: &str = "BYOK_DECLARED_TOKEN";
+const CF_ENCODING_ENV: &str = "__CF_USER_TEXT_ENCODING";
+const SENTINEL_MODE_ENV: &str = "BYOK_STDIO_MCP_CF_SENTINEL";
+const PARENT_SENTINEL: &str = "parent-sentinel-must-not-leak";
 const SOON: Duration = Duration::from_secs(30);
 
 fn main() -> ExitCode {
     if let Some(role) = std::env::var_os(ROLE_ENV) {
         return run_actor(&role.to_string_lossy());
+    }
+    if let Some(sentinel) = std::env::var_os(SENTINEL_MODE_ENV) {
+        verify_cf_encoding_not_inherited(&sentinel.to_string_lossy());
+        return ExitCode::SUCCESS;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--ignored") {
@@ -446,6 +453,96 @@ fn stdio_spec(name: &str, stage: &Path, extra_tool: bool, bad_proto: bool) -> St
     }
 }
 
+fn cf_encoding_sentinel() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/bin/id").arg("-u").output().unwrap();
+        assert!(
+            output.status.success(),
+            "/usr/bin/id -u failed: {}",
+            output.status
+        );
+        let uid: u32 = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // __CFInitialize overwrites non-matching UIDs even when already set; a matching UID
+        // preserves the sentinel verbatim so the test fails if env_clear() stops scrubbing it.
+        format!("0x{uid:X}:0x7F:0x7F")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PARENT_SENTINEL.to_owned()
+    }
+}
+
+// On macOS, when this test binary links CoreFoundation (e.g. via unified workspace features such
+// as tokio-postgres -> whoami -> objc2-system-configuration, or Security.framework), dyld's
+// `__CFInitialize` runs before `fn main()` and synthesizes `__CF_USER_TEXT_ENCODING=0x<uid>:...`
+// even after `ProcessTrees::start` calls `.env_clear()`. Remove it only on macOS and only after
+// verifying it looks freshly synthesized rather than inherited from the parent.
+fn scrub_macos_cf_encoding(child_env: &mut BTreeMap<String, String>) {
+    #[cfg(target_os = "macos")]
+    if let Some(value) = child_env.remove(CF_ENCODING_ENV) {
+        assert_ne!(
+            value, PARENT_SENTINEL,
+            "{CF_ENCODING_ENV} leaked from parent environment"
+        );
+        assert!(
+            value.starts_with("0x") && value.contains(':'),
+            "unexpected {CF_ENCODING_ENV} value: {value:?}"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = child_env;
+}
+
+fn assert_isolated_child_env(mut child_env: BTreeMap<String, String>) {
+    scrub_macos_cf_encoding(&mut child_env);
+    let expected_keys: Vec<&str> = vec![DECLARED_ENV, ROLE_ENV, STAGE_ENV];
+    let actual_keys: Vec<&str> = child_env.keys().map(String::as_str).collect();
+    assert_eq!(
+        actual_keys, expected_keys,
+        "unexpected env leaked: {child_env:?}"
+    );
+    assert_eq!(child_env[DECLARED_ENV], "visible-only");
+}
+
+fn verify_cf_encoding_not_inherited(sentinel: &str) {
+    assert_eq!(
+        std::env::var(CF_ENCODING_ENV).unwrap(),
+        sentinel,
+        "sentinel parent did not preserve {CF_ENCODING_ENV}"
+    );
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (_temp, root, stage) = storage();
+        let homes = DeviceRoot::open(&root).unwrap().recover().await;
+        let gateway = Gateway::open_in(&homes, Limits::default()).await.unwrap();
+        let (_holder, permission) = GatePermission::new(Arc::new(AllowAllGate));
+        let serving = gateway
+            .serve_stdio(
+                stdio_spec("sentinel", &stage, false, false),
+                Arc::new(permission),
+                false,
+            )
+            .await
+            .unwrap();
+        let agent = AgentClient::connect(&serving).await;
+        let (env_text, failed) = agent.call(1, "z_env", json!({})).await;
+        assert!(!failed, "{env_text}");
+        let child_env: BTreeMap<String, String> = serde_json::from_str(&env_text).unwrap();
+        assert_ne!(
+            child_env.get(CF_ENCODING_ENV).map(String::as_str),
+            Some(sentinel),
+            "{CF_ENCODING_ENV} leaked across execve: {child_env:?}"
+        );
+        assert_isolated_child_env(child_env);
+        serving.close().await;
+    });
+}
+
 #[derive(Debug)]
 struct AllowAllGate;
 
@@ -669,13 +766,20 @@ fn test_gateway_stdio_direct() {
         let (env_text, failed) = agent.call(2, "z_env", json!({})).await;
         assert!(!failed, "{env_text}");
         let child_env: BTreeMap<String, String> = serde_json::from_str(&env_text).unwrap();
-        let expected_keys: Vec<&str> = vec![DECLARED_ENV, ROLE_ENV, STAGE_ENV];
-        let actual_keys: Vec<&str> = child_env.keys().map(String::as_str).collect();
-        assert_eq!(
-            actual_keys, expected_keys,
-            "unexpected env leaked: {child_env:?}"
+        assert_isolated_child_env(child_env);
+        let sentinel = cf_encoding_sentinel();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .env(CF_ENCODING_ENV, &sentinel)
+            .env(SENTINEL_MODE_ENV, &sentinel)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "cf encoding sentinel child failed: {status}"
         );
-        assert_eq!(child_env[DECLARED_ENV], "visible-only");
 
         // 3. ToolGate refusal blocks execution before reaching the stdio MCP server.
         let (denied_text, failed) = agent.call(3, "a_echo", json!({ "msg": "nope" })).await;
@@ -1223,15 +1327,10 @@ fn test_execution_with_stdio_toolset() {
                 }
             };
             let results: Vec<Value> = serde_json::from_str(&report_text).unwrap();
-            // Verify env isolation (neither AGENT_ONLY_SECRET nor ambient PATH reached stdio server).
+            // Verify strict env isolation (neither AGENT_ONLY_SECRET nor ambient PATH reached stdio server).
             let child_env: BTreeMap<String, String> =
                 serde_json::from_str(results[0]["text"].as_str().unwrap()).unwrap();
-            assert!(
-                !child_env.contains_key("AGENT_ONLY_SECRET"),
-                "{child_env:?}"
-            );
-            assert!(!child_env.contains_key("PATH"), "{child_env:?}");
-            assert_eq!(child_env[DECLARED_ENV], "visible-only");
+            assert_isolated_child_env(child_env);
             // Verify ToolGate denied a_echo and it never ran on disk.
             assert_eq!(results[1]["isError"], true);
             assert_eq!(results[1]["text"], "not permitted: blocked by gate");
