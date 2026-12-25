@@ -440,10 +440,13 @@ pub struct Delivery {
     pub(crate) attempts: u32,
     /// The owner sent it again. What becomes of this one is history.
     pub(crate) is_replaced: bool,
-    /// When the underlying Outbox reminder was cancelled or resolved while waiting or sending.
+    /// When the underlying Outbox reminder was cancelled or resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) superseded_at: Option<u64>,
-    /// Outbox subject owning this delivery so cancellation finds unsent reminders in O(1).
+    /// The host has committed its one best-effort retraction attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retract_started: bool,
+    /// Outbox subject owning this delivery, so resolving it finds the affected reminders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) subject: Option<Subject>,
 }
@@ -561,6 +564,7 @@ impl Delivery {
             attempts: 0,
             is_replaced: false,
             superseded_at: None,
+            retract_started: false,
             subject: None,
         }
     }
@@ -576,31 +580,40 @@ impl Delivery {
         self.subject.as_ref()
     }
 
-    /// Whether this delivery was superseded or marked for cancellation while in flight.
+    /// Whether the reminder was superseded, including after the platform took the message.
     pub fn is_superseded(&self) -> bool {
         matches!(self.state, State::Superseded { .. }) || self.superseded_at.is_some()
     }
 
-    /// Honest 3-state cancellation:
-    /// - `Waiting` transitions immediately to `State::Superseded` (guaranteed never sent).
-    /// - `Sending` records `superseded_at` (failure converges to `Superseded` without retry;
-    ///   acceptance still transitions to `Arrived`).
-    /// - `Arrived`, `Refused`, and `Superseded` return `None`.
+    pub(crate) fn can_cancel(&self) -> bool {
+        !self.is_superseded() && (self.is_open() || matches!(self.state, State::Arrived { .. }))
+    }
+
+    /// Stops a waiting send, or records the cancellation so an accepted message can be retracted.
     pub fn cancel(&self, at: u64) -> Option<Self> {
-        match self.state {
-            State::Waiting { .. } => Some(Self {
-                superseded_at: Some(at),
-                ..self.with(State::Superseded { at })
-            }),
-            State::Sending { .. } if self.superseded_at.is_none() => Some(Self {
-                superseded_at: Some(at),
-                ..self.clone()
-            }),
-            State::Sending { .. }
-            | State::Arrived { .. }
-            | State::Refused(_)
-            | State::Superseded { .. } => None,
+        if !self.can_cancel() {
+            return None;
         }
+        let mut cancelled = self.clone();
+        cancelled.superseded_at = Some(at);
+        if matches!(self.state, State::Waiting { .. }) {
+            cancelled.state = State::Superseded { at };
+        }
+        Some(cancelled)
+    }
+
+    pub(crate) fn retracts_at(&self) -> Option<u64> {
+        if self.retract_started || self.message().is_none() {
+            return None;
+        }
+        self.superseded_at
+    }
+
+    pub(crate) fn start_retraction(&self, now: u64) -> Option<Self> {
+        self.retracts_at().filter(|at| *at <= now).map(|_| Self {
+            retract_started: true,
+            ..self.clone()
+        })
     }
 
     /// The same content on another way. For the platform it is a new message.
@@ -613,6 +626,7 @@ impl Delivery {
             attempts: 0,
             is_replaced: false,
             superseded_at: None,
+            retract_started: false,
             ..self.with(State::Waiting { at: now })
         }
     }
@@ -771,7 +785,7 @@ impl Delivery {
         }
     }
 
-    /// Nothing can happen to it any more.
+    /// Whether the result of sending this delivery is known.
     pub fn is_settled(&self) -> bool {
         matches!(
             self.state,

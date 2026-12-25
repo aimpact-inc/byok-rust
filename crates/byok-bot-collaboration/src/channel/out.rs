@@ -31,6 +31,8 @@ use std::sync::Arc;
 pub(super) struct Attempt {
     pub delivery: String,
     pub attempt: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retract: bool,
 }
 
 /// The row that keeps the answer to a message possible, as long as it is.
@@ -322,7 +324,15 @@ pub async fn ended(
     ending: &ActionEnding,
     now: u64,
 ) -> Result<Vec<RowChange>, StoreError> {
-    let Attempt { delivery, attempt } = serde_json::from_str(&request.input).map_err(backend)?;
+    let Attempt {
+        delivery,
+        attempt,
+        retract,
+    } = serde_json::from_str(&request.input).map_err(backend)?;
+    // Retraction does not change the fact that the platform accepted this delivery.
+    if retract {
+        return Ok(Vec::new());
+    }
     let Some((delivery, revision)) = load::<Delivery>(store, tenant, &delivery).await? else {
         return Ok(Vec::new());
     };
@@ -376,17 +386,19 @@ struct Attempts {
 }
 
 impl Attempts {
-    async fn delivery(&self, call: &Call<'_>) -> Result<Delivery, String> {
+    async fn delivery(&self, call: &Call<'_>) -> Result<(Attempt, Delivery), String> {
         let attempt: Attempt = serde_json::from_str(call.input).map_err(|e| e.to_string())?;
         let found = load::<Delivery>(&*self.store, call.tenant, &attempt.delivery).await;
         let found = found.map_err(|error| error.to_string())?;
         let (delivery, _) = found.ok_or("the delivery is gone")?;
-        Ok(delivery)
+        Ok((attempt, delivery))
     }
 
     async fn try_run(&self, call: &Call<'_>) -> Result<Outcome, String> {
-        // After an error nothing was sent, and the look finds that out.
-        let delivery = self.delivery(call).await?;
+        let (attempt, delivery) = self.delivery(call).await?;
+        if attempt.retract {
+            return Ok(self.retract(call.tenant, &delivery).await);
+        }
         if delivery.is_superseded() {
             return Ok(not_sent(&Failed::Superseded));
         }
@@ -407,23 +419,9 @@ impl Attempts {
         let token = way.token().map(|token| ("token".into(), token.0.clone()));
         let secret = Credential::new(token);
         Ok(match sent {
-            Sent::Taken { message } => {
-                // Re-read after send: if cancelled while in flight and the adapter supports
-                // retract/update, execute one best-effort retract while still recording acceptance.
-                if let Ok(Some((latest, _))) =
-                    load::<Delivery>(&*self.store, call.tenant, &delivery.id).await
-                    && latest.superseded_at.is_some()
-                    && self.channel.supports_retract(&delivery.channel)
-                {
-                    let _ = self
-                        .channel
-                        .retract(call.tenant, &delivery.channel, &message)
-                        .await;
-                }
-                Outcome::Done {
-                    receipt: secret.hide(message),
-                }
-            }
+            Sent::Taken { message } => Outcome::Done {
+                receipt: secret.hide(message),
+            },
             Sent::Refused { code, words, again } => not_sent(&Failed::Platform {
                 code: secret.hide(code),
                 words: secret.hide(words),
@@ -435,8 +433,30 @@ impl Attempts {
         })
     }
 
+    async fn retract(&self, tenant: &TenantId, delivery: &Delivery) -> Outcome {
+        let channel = &delivery.channel;
+        if delivery.is_superseded()
+            && let Some(message) = delivery.message()
+            && self.channel.supports_retract(channel)
+            && self.channel.retract(tenant, channel, message).await
+        {
+            Outcome::Done {
+                receipt: String::new(),
+            }
+        } else {
+            Outcome::NotDone {
+                why: "the channel did not retract the message".into(),
+            }
+        }
+    }
+
     async fn try_find(&self, call: &Call<'_>) -> Result<Outcome, String> {
-        let delivery = self.delivery(call).await?;
+        let (attempt, delivery) = self.delivery(call).await?;
+        if attempt.retract {
+            return Ok(Outcome::Unknown {
+                why: "the channel does not report past retractions".into(),
+            });
+        }
         if matches!(delivery.state, State::Arrived { .. }) {
             let receipt = delivery.message().unwrap_or_default().into();
             return Ok(Outcome::Done { receipt });
@@ -529,8 +549,7 @@ impl Record for Delivery {
         if self.is_open() {
             places.push(place("open", self.route.to_string(), self.created_at));
         }
-        if self.is_open()
-            && self.superseded_at.is_none()
+        if self.can_cancel()
             && let Some(subject) = &self.subject
         {
             places.push(place(SUBJECT_INDEX, subject.key(), self.created_at));
@@ -543,6 +562,6 @@ impl Record for Delivery {
     }
 
     fn wake(&self) -> Option<u64> {
-        self.waits_until()
+        self.waits_until().or_else(|| self.retracts_at())
     }
 }

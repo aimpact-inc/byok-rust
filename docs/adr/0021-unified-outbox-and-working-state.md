@@ -101,7 +101,7 @@
     2. `Place { index: "owner_open", group: owner_id, at: created_at }`：仅在 `state == Open` 时保留，供桌面角标、托盘与移动端待办页 O(1) 读取活跃项，无需全表扫历史。
     3. 可选唤醒时间：`OutboxState::Deferred { until }` 时写入 `wake = Some(until)`，到期未处理时由 Host 定时驱动推进新 `change_seq` 回到 `Open`。
 
-客户端同步契约：按 `owner_seq` 从 `cursor`（不含）向后分页读取；返回新 `next_cursor = max(returned.change_seq)`。首次拉取时以最新快照建立 `cursor`，不把历史已终态事项当作新通知弹出；桌面端彻底移除 `asksSeen` / `finishedSeen` 进程内差分逻辑。
+客户端按 `owner_seq` 从 `cursor`（不含）向后分页读取。读取索引和数据行前后核对该 owner 的 `bot.outbox_head` revision。revision 有变化就从原游标重读，避免刚移到后页的条目使游标跳过本页之后的其他条目。返回的 `next_cursor` 取该页扫描到的最后一个索引序号。首次拉取时以最新快照建立 `cursor`，不把历史已终态事项当作新通知弹出；桌面端彻底移除 `asksSeen` / `finishedSeen` 进程内差分逻辑。
 
 ### 4.2 状态区分与撤销触发条件
 
@@ -131,7 +131,7 @@
 | --- | --- |
 | 尚未发送（`Waiting`） | 同事务置为 `State::Superseded { at }`；`Channels::due` 与 `Channels::send` 跳过，**保证绝不再发出** |
 | 正在发送（`Sending`，`SEND_MS = 15_000` 在途） | 置取消标记（`superseded_at: Some(at)`）；若平台回调返回失败/拒收，直接收敛为 `Superseded` **不重试**；若平台回调返回已接受与 `message_id`，转入下一行处理 |
-| 平台已接受（`Sent`） | 若平台适配器声明支持撤回/编辑更新，异步尽力执行一次撤回或标为“已处理”；若平台不支持，**保留历史消息**，不承诺第三方 IM 上已显示的消息消失 |
+| 平台已接受（`Arrived`） | 有平台消息 ID 时，已处理标记和撤回的唤醒时间一起提交。渠道调度器通过现有 Action 领取一次撤回尝试，适配器支持时才调用平台。投递历史始终保留，第三方平台可能仍然显示原通知 |
 
 ---
 

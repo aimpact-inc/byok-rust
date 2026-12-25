@@ -6,8 +6,8 @@
 //! of its own.
 //!
 //! What comes in starts a turn only when the owner sent it, and the adapter of the platform has to
-//! verify who sent it. The product owns the clock: [`Channels::due`] lists what has to be sent, and
-//! each needs a task of its own, because [`Channels::send`] waits for the platform.
+//! verify who sent it. The product owns the clock: [`Channels::due`] lists messages to send or
+//! retract. Each needs a task of its own because [`Channels::send`] waits for the platform.
 
 mod out;
 mod route;
@@ -537,7 +537,7 @@ impl Channels {
         Err(StoreError::Conflict.into())
     }
 
-    /// The first time at which there is something to send or to clean. It can lie in the past.
+    /// The first time at which there is something to send, retract or clean.
     pub async fn next_wake(&self) -> Result<Option<u64>, StoreError> {
         let mut first = None;
         for area in [Delivery::AREA, Kept::AREA, Strangers::AREA] {
@@ -550,7 +550,7 @@ impl Channels {
         Ok(first)
     }
 
-    /// What has to be sent now, in all tenants.
+    /// What has to be sent or retracted now, in all tenants.
     pub async fn due(&self) -> Result<Vec<Due>, StoreError> {
         let rows = table::due(&*self.store, Delivery::AREA, self.now()).await?;
         let due = rows.into_iter().map(|row| Due {
@@ -560,44 +560,53 @@ impl Channels {
         Ok(due.collect())
     }
 
-    /// Sends a message whose time has come, and returns when the platform has answered or its time
-    /// is over. Repeating the call and dropping it are both safe.
+    /// Sends or retracts a message whose time has come. Repeating the call and dropping it are safe.
     pub async fn send(&self, due: &Due) -> Result<(), Error> {
         let Due { tenant, delivery } = due;
         for _ in 0..MAX_CONFLICTS {
             let now = self.now();
             let found = self.load::<Delivery>(tenant, delivery).await?;
-            let Some((row, revision)) = found.filter(|(row, _)| row.is_due(now)) else {
+            let Some((row, revision)) = found else {
                 return Ok(());
             };
-            let check = match way(&*self.store, tenant, &row, now).await? {
-                Ok(way) => way.check(),
-                Err(why) => {
-                    let next = row.refused(why);
-                    let rows = after(&*self.store, tenant, &next, revision, now).await?;
-                    if self.write(tenant, Vec::new(), rows).await? {
-                        return Ok(());
+            let (next, key, retract, checks) = if let Some(next) = row.start_retraction(now) {
+                (next, format!("retract/{delivery}"), true, Vec::new())
+            } else if row.is_due(now) {
+                let check = match way(&*self.store, tenant, &row, now).await? {
+                    Ok(way) => way.check(),
+                    Err(why) => {
+                        let next = row.refused(why);
+                        let rows = after(&*self.store, tenant, &next, revision, now).await?;
+                        if self.write(tenant, Vec::new(), rows).await? {
+                            return Ok(());
+                        }
+                        continue;
                     }
-                    continue;
-                }
+                };
+                let next = row.sending(now.saturating_add(SEND_MS));
+                let key = format!("send/{delivery}/{}", next.attempts);
+                (next, key, false, vec![check])
+            } else {
+                return Ok(());
             };
-            let next = row.sending(now.saturating_add(SEND_MS));
             let offered = self.actions.registry.action(SEND);
             let attempt = Attempt {
                 delivery: delivery.clone(),
                 attempt: next.attempts,
+                retract,
             };
             let request = ActionRequest {
-                key: format!("send/{delivery}/{}", next.attempts),
+                key,
                 action: SEND.into(),
                 contract: offered.map_err(StartError::from)?.contract().clone(),
                 input: serde_json::to_string(&attempt).map_err(backend)?,
                 connection: None,
             };
             let rows = vec![change(&next, Some(revision))?];
-            let started = self.actions.start(tenant, request, rows, vec![check]);
+            let started = self.actions.start(tenant, request, rows, checks);
             match started.await {
                 Ok(Progress::Ended(_)) => return Ok(()),
+                Ok(Progress::Open) if retract => return Ok(()),
                 Ok(Progress::Open) => return Ok(self.unclear(tenant, &attempt).await?),
                 // Also when it started and the store said so too late. Then it is not due.
                 Err(StartError::Store(StoreError::Conflict)) => {}
