@@ -54,6 +54,179 @@ pub struct Descriptor {
     pub skills: bool,
     /// The runtime executes configurable BYOK web search declared by [`Launch::search`].
     pub search: bool,
+    /// How the runtime isolates multiple managed sign-ins on one device (`ADR-0066`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<AccountConfig>,
+}
+
+/// Runtime-agnostic declaration of multi-account isolation and login metadata (`ADR-0066`).
+///
+/// The device never copies or stores runtime tokens; each managed account owns an isolated
+/// configuration directory passed through [`Self::config_dir_env`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountConfig {
+    /// Environment variable pointing the runtime at one isolated account configuration directory.
+    pub config_dir_env: String,
+    /// Optional macOS keychain service prefix (`<prefix><hex8(sha256(nfc(dir)))>`) removed when an
+    /// account is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_service_prefix: Option<String>,
+    /// Arguments passed to the runtime executable to sign in an account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_args: Vec<String>,
+    /// Exact HTTPS origins permitted for sign-in URLs emitted by the runtime's login command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_origins: Vec<String>,
+    /// Whether the runtime exposes a native account usage/quota probe through the worker.
+    #[serde(default)]
+    pub usage_probe: bool,
+}
+
+impl AccountConfig {
+    /// Replaces any existing case-insensitive binding of [`Self::config_dir_env`] with the
+    /// absolute `config_dir` path.
+    pub fn apply_env(
+        &self,
+        env: &mut BTreeMap<OsString, OsString>,
+        config_dir: &Path,
+    ) -> Result<(), OpenError> {
+        if self.config_dir_env.is_empty() {
+            return Err(OpenError::Failed(
+                "account configuration variable is empty".into(),
+            ));
+        }
+        if !config_dir.is_absolute() {
+            return Err(OpenError::Failed(
+                "account configuration directory must be an absolute path".into(),
+            ));
+        }
+        env.retain(|name, _| !name.eq_ignore_ascii_case(&self.config_dir_env));
+        env.insert(
+            OsString::from(&self.config_dir_env),
+            config_dir.as_os_str().to_owned(),
+        );
+        Ok(())
+    }
+}
+
+/// Non-secret account identity reported by a runtime's own status probe (`ADR-0066 D1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+}
+
+impl AccountIdentity {
+    /// Two sign-ins name the same account when email (ASCII case-insensitive) and organization match.
+    pub fn same_account(&self, other: &Self) -> bool {
+        match (&self.email, &other.email) {
+            (Some(a), Some(b)) => {
+                a.eq_ignore_ascii_case(b)
+                    && self.organization.as_deref().unwrap_or("")
+                        == other.organization.as_deref().unwrap_or("")
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Non-secret sign-in status reported by a runtime's native status command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AccountStatus {
+    SignedIn {
+        subscription: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<AccountIdentity>,
+    },
+    SignedOut {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Unknown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// Scope of one quota window reported by a runtime's native usage probe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccountUsageScope {
+    Account,
+    Model { name: String },
+    Models { name: String },
+}
+
+/// One rate-limit or quota window reported by a runtime's native usage probe.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsageWindow {
+    pub label: String,
+    /// Consumed fraction between `0.0` and `1.0`.
+    pub used_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<AccountUsageScope>,
+}
+
+/// Non-secret credit balance metadata attached to an account usage snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCredits {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlimited: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<String>,
+}
+
+/// Non-secret account quota snapshot private to the device and local Host (`ADR-0066 D6`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AccountUsage {
+    Available {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        rate_limited: bool,
+        windows: Vec<AccountUsageWindow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credits: Option<AccountCredits>,
+    },
+    ReauthRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    Unsupported {
+        reason: String,
+    },
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -947,6 +1120,18 @@ pub trait Runtime: Send + Sync {
     ) -> Result<Session, OpenError> {
         drop(ended);
         self.start(launch).await
+    }
+
+    /// Reads the non-secret sign-in state for `launch.env` without starting a session or copying tokens.
+    async fn account_status(&self, _launch: Launch) -> Result<AccountStatus, OpenError> {
+        Err(OpenError::Unsupported("account_status".into()))
+    }
+
+    /// Reads the non-secret quota snapshot for `launch.env` without starting a session or copying tokens.
+    async fn account_usage(&self, _launch: Launch) -> Result<AccountUsage, OpenError> {
+        Ok(AccountUsage::Unsupported {
+            reason: "capability_unavailable".into(),
+        })
     }
 }
 

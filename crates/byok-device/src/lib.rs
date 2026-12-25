@@ -1,5 +1,6 @@
 //! One installation of a product on a machine.
 
+pub mod accounts;
 pub mod admission;
 pub mod assertions;
 pub mod blobs;

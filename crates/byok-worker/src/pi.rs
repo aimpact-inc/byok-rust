@@ -120,6 +120,7 @@ fn descriptor() -> Descriptor {
         images: true,
         skills: true,
         search: true,
+        accounts: None,
     }
 }
 

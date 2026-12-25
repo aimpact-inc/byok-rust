@@ -108,6 +108,7 @@ impl ScriptedRuntime {
             images: false,
             skills: false,
             search: false,
+            accounts: None,
         })
     }
 }

@@ -9,10 +9,14 @@
 use super::KeyStoreError;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 type Ref = *const c_void;
 type Index = isize;
@@ -357,4 +361,70 @@ impl Store {
 enum Scope {
     Search,
     Add,
+}
+
+const SECURITY_PROGRAM: &str = "/usr/bin/security";
+const SECURITY_ITEM_NOT_FOUND: i32 = 44;
+const SECURITY_TIMEOUT: Duration = Duration::from_secs(10);
+const SECURITY_POLL: Duration = Duration::from_millis(10);
+
+pub(super) fn delete_scoped_generic_passwords(service: &str) -> Result<usize, KeyStoreError> {
+    delete_service_with(
+        Path::new(SECURITY_PROGRAM),
+        service,
+        SECURITY_TIMEOUT,
+        super::KEYCHAIN_DELETE_MAX,
+    )
+}
+
+/// Removes up to `max` generic password items matching `service` without a shell or captured output.
+pub(super) fn delete_service_with(
+    program: &Path,
+    service: &str,
+    timeout: Duration,
+    max: usize,
+) -> Result<usize, KeyStoreError> {
+    let mut deleted = 0;
+    for _ in 0..max {
+        let mut child = Command::new(program)
+            .args(["delete-generic-password", "-s", service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    KeyStoreError::Unavailable("macOS security tool is missing")
+                } else {
+                    KeyStoreError::System(error.raw_os_error().unwrap_or(libc::EIO))
+                }
+            })?;
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(KeyStoreError::TimedOut);
+                }
+                Ok(None) => thread::sleep(SECURITY_POLL),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(KeyStoreError::System(
+                        error.raw_os_error().unwrap_or(libc::EIO),
+                    ));
+                }
+            }
+        };
+        if status.success() {
+            deleted += 1;
+        } else if status.code() == Some(SECURITY_ITEM_NOT_FOUND) {
+            break;
+        } else {
+            return Err(KeyStoreError::System(status.code().unwrap_or(-1)));
+        }
+    }
+    Ok(deleted)
 }
