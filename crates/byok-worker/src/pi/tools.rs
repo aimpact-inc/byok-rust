@@ -6,7 +6,7 @@ use super::subagent::{self, SUBAGENT_TOOL, SubagentRunner};
 use crate::tools::{Answer, Definition, Image, Tools, definitions};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use byok_runtime::McpServer;
+use byok_runtime::{McpServer, SearchChannelKind, SearchQuery, SearchResponse};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response};
@@ -53,6 +53,8 @@ pub(super) struct PiTools {
     pub(super) host: HostTools,
     /// Present only on parent sessions; structurally absent on subagents (depth = 1).
     pub(super) subagent: Option<Arc<SubagentRunner>>,
+    /// Channel 2 host-delegated `web_search` handler (only when `SearchFallback::Host` is active).
+    pub(super) host_search: Option<crate::search::DelegatedSearchConfig>,
 }
 
 impl PiTools {
@@ -72,7 +74,13 @@ impl PiTools {
             built_in,
             host,
             subagent,
+            host_search: None,
         }
+    }
+
+    pub(super) fn with_host_search(mut self, config: crate::search::DelegatedSearchConfig) -> Self {
+        self.host_search = Some(config);
+        self
     }
 
     pub(super) fn subagent(
@@ -89,6 +97,7 @@ impl PiTools {
             built_in,
             host: host.for_subagent(allow_mcp),
             subagent: None,
+            host_search: None,
         }
     }
 
@@ -196,6 +205,43 @@ impl PiTools {
             }
             return Err("there is no such tool".into());
         }
+        if name == "web_search"
+            && let Some(config) = &self.host_search
+        {
+            let query: SearchQuery = serde_json::from_value(arguments)
+                .map_err(|error| format!("invalid web_search arguments: {error}"))?;
+            let response = tokio::select! {
+                biased;
+                () = cancelled => return Err("the call was cancelled".into()),
+                res = crate::search::execute_delegated_search(
+                    config,
+                    &query,
+                    &crate::search::OarCodexFallback,
+                    None,
+                ) => res,
+            }
+            .map_err(|error| error.to_string())?;
+            let mut text = response.summary.clone().unwrap_or_default();
+            if text.is_empty() && !response.provenance.citations.is_empty() {
+                text = response
+                    .provenance
+                    .citations
+                    .iter()
+                    .map(|citation| citation.url.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            let details = json!({
+                "results": response.provenance.citations,
+                "provenance": response.provenance,
+            });
+            return Ok(json!({
+                "content": [{"type": "text", "text": text}],
+                "isError": false,
+                "structuredContent": host_search_structured_content(&response),
+                "details": details,
+            }));
+        }
         if self.definitions_of_built_in().any(|tool| tool.name == name) {
             return Ok(result(self.built_in.call(name, arguments, cancelled).await));
         }
@@ -212,6 +258,61 @@ impl Image {
     pub(super) fn content(&self) -> Value {
         json!({"type": "image", "mimeType": self.mime_type, "data": BASE64.encode(&self.bytes)})
     }
+}
+
+fn host_search_provider_label(channel: SearchChannelKind) -> &'static str {
+    match channel {
+        SearchChannelKind::DelegatedNative => "codex-delegated",
+        SearchChannelKind::NativeCli => "codex-cli",
+        SearchChannelKind::HttpPool => "http-pool",
+        SearchChannelKind::ApiSearcher => "api-searcher",
+        SearchChannelKind::LoopbackGateway => "loopback-gateway",
+    }
+}
+
+fn is_valid_host_source_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn host_search_structured_content(response: &SearchResponse) -> Value {
+    let mut sources: Vec<Value> = response
+        .provenance
+        .citations
+        .iter()
+        .filter(|citation| is_valid_host_source_url(&citation.url))
+        .map(|citation| {
+            let mut item = serde_json::Map::new();
+            item.insert("url".into(), Value::String(citation.url.clone()));
+            if let Some(title) = &citation.title {
+                item.insert("title".into(), Value::String(title.clone()));
+            }
+            if let Some(snippet) = &citation.snippet {
+                item.insert("snippet".into(), Value::String(snippet.clone()));
+            }
+            if let Some(published_at) = &citation.published_at {
+                item.insert("publishedAt".into(), Value::String(published_at.clone()));
+            }
+            Value::Object(item)
+        })
+        .collect();
+    if sources.is_empty()
+        && let Some(summary) = response
+            .summary
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    {
+        sources.push(json!({ "snippet": summary }));
+    }
+    json!({
+        "provider": host_search_provider_label(response.provenance.channel),
+        "searches": 1,
+        "sources": sources,
+    })
 }
 
 /// In the form of MCP, which is also that of pi.
@@ -714,6 +815,7 @@ mod tests {
             skills: Vec::new(),
             search: None,
             search_keys: SearchKeys::default(),
+            prepared: None,
         };
         let built_in = Tools::open(&launch, trees.clone()).unwrap();
 
@@ -823,5 +925,78 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(mcp_err, "there is no such tool");
+    }
+
+    #[test]
+    fn host_search_structured_content_matches_pi_runtime_contract() {
+        use byok_runtime::{SearchCitation, SearchProvenance};
+
+        let with_citations = SearchResponse {
+            summary: Some("fallback summary".into()),
+            provenance: SearchProvenance {
+                channel: SearchChannelKind::DelegatedNative,
+                extra_fee_possible: false,
+                degraded_from: None,
+                degraded_reason: None,
+                citations: vec![
+                    SearchCitation {
+                        url: "https://example.com/a".into(),
+                        title: Some("Alpha".into()),
+                        snippet: Some("snippet".into()),
+                        published_at: Some("2026-12-01T00:00:00Z".into()),
+                    },
+                    SearchCitation {
+                        url: "file:///etc/passwd".into(),
+                        title: None,
+                        snippet: None,
+                        published_at: None,
+                    },
+                ],
+            },
+        };
+        assert_eq!(
+            host_search_structured_content(&with_citations),
+            json!({
+                "provider": "codex-delegated",
+                "searches": 1,
+                "sources": [{
+                    "url": "https://example.com/a",
+                    "title": "Alpha",
+                    "snippet": "snippet",
+                    "publishedAt": "2026-12-01T00:00:00Z",
+                }],
+            })
+        );
+
+        let summary_only = SearchResponse {
+            summary: Some("concise finding".into()),
+            provenance: SearchProvenance {
+                channel: SearchChannelKind::HttpPool,
+                extra_fee_possible: true,
+                degraded_from: Some(SearchChannelKind::DelegatedNative),
+                degraded_reason: Some("fast_path_timeout".into()),
+                citations: Vec::new(),
+            },
+        };
+        assert_eq!(
+            host_search_structured_content(&summary_only),
+            json!({
+                "provider": "http-pool",
+                "searches": 1,
+                "sources": [{ "snippet": "concise finding" }],
+            })
+        );
+
+        for (channel, expected) in [
+            (SearchChannelKind::DelegatedNative, "codex-delegated"),
+            (SearchChannelKind::NativeCli, "codex-cli"),
+            (SearchChannelKind::HttpPool, "http-pool"),
+            (SearchChannelKind::ApiSearcher, "api-searcher"),
+            (SearchChannelKind::LoopbackGateway, "loopback-gateway"),
+        ] {
+            let label = host_search_provider_label(channel);
+            assert_eq!(label, expected);
+            assert!(!label.contains(':'));
+        }
     }
 }

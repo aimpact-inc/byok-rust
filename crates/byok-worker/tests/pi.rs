@@ -299,7 +299,10 @@ fn push_wire_tool_events(
                     spill: None,
                 });
             }
-            Event::Text { .. } | Event::Usage { .. } | Event::TurnEnded(_) => {}
+            Event::Text { .. }
+            | Event::Usage { .. }
+            | Event::RateLimits(_)
+            | Event::TurnEnded(_) => {}
         }
     }
 }
@@ -519,7 +522,7 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
     let launch = rig.launch();
     let runtime = rig.runtime(&launch).await;
     let found = probe(&runtime, launch.clone()).await.unwrap();
-    assert_eq!(found.version.as_deref(), Some("0.1.1"));
+    assert_eq!(found.version.as_deref(), Some("0.1.2"));
 
     let tampered = rig.stage.path("pi-tampered");
     fs::copy(launch.executable.as_ref().unwrap(), &tampered).unwrap();
@@ -4663,6 +4666,518 @@ mod real_pi_subagents {
         assert!(!format!("{events:?}").contains(MARKER));
         session.control.close().await.unwrap();
         assert_eq!(rig.stage.files_with(MARKER), Vec::<String>::new());
+    }
+}
+
+mod track_2a {
+    use super::*;
+    use byok_platform::process_tree::ProcessTrees;
+    use byok_runtime::{
+        PrepareInput, PreparedHistoryMessage, PreparedLaunch, PreparedRole, RateLimitWindow,
+        RateLimits,
+    };
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    use std::process::Stdio;
+    use tokio::io::{
+        AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader as AsyncBufReader,
+    };
+    use tokio::net::TcpListener as AsyncTcpListener;
+    use tokio::process::Command as AsyncCommand;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn fake_prepare_input(rig: &Rig, session_id: &str, prompt: &str) -> PrepareInput {
+        let _ = rig.stage.launch();
+        let mut env = rig.stage.env();
+        env.insert(stage::FAKE_PI.into(), "1".into());
+        for name in ["HOME", "USERPROFILE"] {
+            env.insert(name.into(), rig.stage.path("home").into());
+        }
+        PrepareInput {
+            cwd: rig.stage.path("workspace"),
+            scratch: rig.stage.path("scratch"),
+            records: rig.stage.path("records"),
+            env,
+            executable: Some(FAKE.into()),
+            instructions: Some("prepared-system".into()),
+            provider: provider(rig.model.url("")),
+            mcp_servers: Vec::new(),
+            images: false,
+            session_id: session_id.into(),
+            history: vec![
+                PreparedHistoryMessage {
+                    role: PreparedRole::User,
+                    text: "earlier user".into(),
+                },
+                PreparedHistoryMessage {
+                    role: PreparedRole::Assistant,
+                    text: "earlier assistant".into(),
+                },
+            ],
+            prompt: prompt.into(),
+            hide_built_in_tools: true,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_pi_prepare_seed_digest_and_rate_limits() {
+        let rig = Rig::new();
+        let session_id = "11111111-1111-4111-8111-111111111111";
+        let driver = byok_worker::unpinned_pi_driver();
+        assert!(driver.descriptor.prepare_input);
+        let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
+        let runtime = (driver.runtime)(Arc::new(trees));
+
+        let mut bad_input = fake_prepare_input(&rig, session_id, "inspect");
+        bad_input.scratch = PathBuf::from("relative-scratch");
+        assert!(runtime.prepare(bad_input).await.is_err());
+
+        let input = fake_prepare_input(&rig, session_id, "inspect");
+        let prepared = runtime.prepare(input.clone()).await.unwrap();
+        assert_eq!(prepared.runtime_name, "pi-runtime");
+        assert_eq!(prepared.runtime_version, "0.0.0");
+        assert_eq!(prepared.runtime_commit, "0".repeat(40));
+        assert!(prepared.tool_names.is_empty());
+        assert!(!rig.stage.path("state").join(session_id).exists());
+
+        // Matching digest + seeded history + hidden built-ins succeeds.
+        let mut launch = rig.launch_of(FAKE.into());
+        launch.env.insert(stage::FAKE_PI.into(), "1".into());
+        launch.instructions = Some("prepared-system".into());
+        launch.prepared = Some(PreparedLaunch {
+            session_id: session_id.into(),
+            history: input.history.clone(),
+            expected_request_body_sha256: prepared.body_sha256.clone(),
+            hide_built_in_tools: true,
+        });
+        let mut session = open(&*runtime, launch.clone()).await.unwrap();
+        let (events, end) = ask(&mut session, "inspect").await;
+        assert_eq!(end, TurnEnd::Completed);
+        let info: Value = serde_json::from_str(&text(&events)).unwrap();
+        assert_eq!(info["activeTools"], json!([]));
+        assert_eq!(info["seededHistory"].as_array().unwrap().len(), 2);
+        session.control.close().await.unwrap();
+
+        // Pre-existing session directory is rejected.
+        assert!(open(&*runtime, launch.clone()).await.is_err());
+
+        // Resume combined with prepared launch is rejected.
+        let mut resume_launch = launch;
+        resume_launch.resume = Some(SessionRef(session_id.into()));
+        assert!(open(&*runtime, resume_launch).await.is_err());
+
+        // Digest mismatch fails with FailureClass::InvalidRequest and preserves code text.
+        let mismatch_id = "22222222-2222-4222-8222-222222222222";
+        let mut mismatch_launch = rig.launch_of(FAKE.into());
+        mismatch_launch
+            .env
+            .insert(stage::FAKE_PI.into(), "1".into());
+        mismatch_launch.instructions = Some("prepared-system".into());
+        mismatch_launch.prepared = Some(PreparedLaunch {
+            session_id: mismatch_id.into(),
+            history: input.history,
+            expected_request_body_sha256: "f".repeat(64),
+            hide_built_in_tools: true,
+        });
+        let mut mismatch_session = open(&*runtime, mismatch_launch).await.unwrap();
+        let (_, end) = ask(&mut mismatch_session, "inspect").await;
+        match end {
+            TurnEnd::Failed {
+                message,
+                evidence,
+                class,
+            } => {
+                assert!(message.contains("request_digest_mismatch"), "{message}");
+                assert_eq!(evidence, Evidence::Structured);
+                assert_eq!(class, FailureClass::InvalidRequest);
+            }
+            other @ (TurnEnd::Completed | TurnEnd::Interrupted) => {
+                panic!("expected request_digest_mismatch failure, got {other:?}")
+            }
+        }
+        mismatch_session.control.close().await.unwrap();
+
+        // Non-empty rateLimits emits Event::RateLimits; empty omits it.
+        let mut rl_launch = rig.launch_of(FAKE.into());
+        rl_launch.env.insert(stage::FAKE_PI.into(), "1".into());
+        let mut rl_session = open(&*runtime, rl_launch).await.unwrap();
+        let sample = json!({
+            "requests": {"limit": 100, "remaining": 42, "resetAfterSeconds": 12.5},
+            "retryAfterSeconds": 3.0
+        });
+        let (events, end) = ask(&mut rl_session, format!("rate_limits {sample}")).await;
+        assert_eq!(end, TurnEnd::Completed);
+        let emitted: Vec<RateLimits> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::RateLimits(limits) => Some(*limits),
+                Event::Text { .. }
+                | Event::ToolStarted { .. }
+                | Event::ToolEnded { .. }
+                | Event::Usage { .. }
+                | Event::TurnEnded(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            emitted,
+            vec![RateLimits {
+                requests: Some(RateLimitWindow {
+                    limit: Some(100),
+                    remaining: Some(42),
+                    reset_at: None,
+                    reset_after_seconds: Some(12.5),
+                }),
+                retry_after_seconds: Some(3.0),
+                ..RateLimits::default()
+            }]
+        );
+        let (events, end) = ask(&mut rl_session, "rate_limits {}").await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::RateLimits(_)))
+        );
+        rl_session.control.close().await.unwrap();
+    }
+
+    async fn read_http_post_body(listener: &AsyncTcpListener) -> (tokio::net::TcpStream, Vec<u8>) {
+        let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("expected HTTP request")
+            .unwrap();
+        let mut reader = AsyncBufReader::new(stream);
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = val.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).await.unwrap();
+        (reader.into_inner(), body)
+    }
+
+    async fn reply_chat_sse(mut stream: tokio::net::TcpStream, headers: &str, body: &str) {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+
+    fn chat_text_sse(text: &str) -> String {
+        let c1 = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":"stop"}]});
+        let c2 = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}});
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of an unpinned pi-runtime in BYOK_TEST_PI_UNPINNED"]
+    async fn real_unpinned_pi_prepare_rate_limits_and_host_search() {
+        let executable = PathBuf::from(
+            std::env::var_os("BYOK_TEST_PI_UNPINNED").expect("BYOK_TEST_PI_UNPINNED is not set"),
+        );
+
+        // 1. Mode::Host web_search filters + structuredContent -> hostReceipt.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("cwd")).unwrap();
+            fs::create_dir(dir.path().join("home")).unwrap();
+            fs::create_dir(dir.path().join("state")).unwrap();
+            let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg_path = dir.path().join("pi-search.json");
+            let cfg = json!({
+                "api": "openai-completions",
+                "provider": "ollama",
+                "local": true,
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "fixture",
+                "sessionDir": dir.path().join("state"),
+                "sessionId": "host-search-e2e",
+                "contextWindow": 32000,
+                "maxTokens": 2048,
+                "search": {
+                    "mode": "auto",
+                    "fallback": { "type": "host" },
+                    "maxSearches": 1
+                }
+            });
+            fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+            let server = tokio::spawn(async move {
+                let (s1, _b1) = read_http_post_body(&listener).await;
+                let args = json!({
+                    "query": "rust 2026",
+                    "allowedDomains": ["rust-lang.org"],
+                    "blockedDomains": ["spam.example"],
+                    "recencyDays": 30
+                });
+                let tc = json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_ws_1",
+                                "type": "function",
+                                "function": {"name": "web_search", "arguments": args.to_string()}
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                let u1 = json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
+                reply_chat_sse(
+                    s1,
+                    "",
+                    &format!("data: {tc}\n\ndata: {u1}\n\ndata: [DONE]\n\n"),
+                )
+                .await;
+                let (s2, _b2) = read_http_post_body(&listener).await;
+                reply_chat_sse(s2, "", &chat_text_sse("done")).await;
+            });
+
+            let mut child = AsyncCommand::new(&executable)
+                .current_dir(dir.path().join("cwd"))
+                .env("HOME", dir.path().join("home"))
+                .args(["--mode", "rpc", "--host-config"])
+                .arg(&cfg_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut lines = AsyncBufReader::new(child.stdout.take().unwrap()).lines();
+            let mut saw_sources = None;
+            stdin
+                .write_all(b"{\"id\":1,\"type\":\"prompt\",\"message\":\"search\"}\n")
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+            while let Some(line) = timeout(Duration::from_secs(30), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                match frame["type"].as_str() {
+                    Some("external_tool_request") => {
+                        assert_eq!(frame["toolName"], "web_search");
+                        assert_eq!(
+                            frame["arguments"]["allowedDomains"],
+                            json!(["rust-lang.org"])
+                        );
+                        assert_eq!(
+                            frame["arguments"]["blockedDomains"],
+                            json!(["spam.example"])
+                        );
+                        assert_eq!(frame["arguments"]["recencyDays"], 30);
+                        let reply = json!({
+                            "id": 2,
+                            "type": "external_tool_response",
+                            "requestId": frame["requestId"],
+                            "result": {
+                                "content": [{"type": "text", "text": "found"}],
+                                "isError": false,
+                                "structuredContent": {
+                                    "provider": "codex-delegated",
+                                    "searches": 1,
+                                    "sources": [{
+                                        "url": "https://www.rust-lang.org/",
+                                        "title": "Rust",
+                                        "snippet": "fast and safe"
+                                    }]
+                                }
+                            }
+                        });
+                        stdin
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        stdin.flush().await.unwrap();
+                    }
+                    Some("search_sources") => {
+                        saw_sources = Some(frame);
+                    }
+                    Some("agent_settled") => {
+                        assert_eq!(frame["outcome"], "completed", "{frame}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            stdin
+                .write_all(b"{\"id\":3,\"type\":\"stop\"}\n")
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+            let _ = child.wait().await.unwrap();
+            server.await.unwrap();
+            let sources = saw_sources.expect("expected search_sources frame");
+            assert_eq!(sources["data"]["provider"], "codex-delegated");
+            assert_eq!(
+                sources["data"]["sources"][0]["provenance"],
+                json!("hostReceipt")
+            );
+        }
+
+        // 2 & 3. RateLimits + prepare + seed_history + byte-identical digest + tamper rejection.
+        let rig = Rig::new();
+        let _ = rig.stage.launch();
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let driver = byok_worker::unpinned_pi_driver();
+        let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
+        let runtime = (driver.runtime)(Arc::new(trees));
+        let session_id = "33333333-3333-4333-8333-333333333333";
+
+        let mut env = rig.stage.env();
+        for name in ["HOME", "USERPROFILE"] {
+            env.insert(name.into(), rig.stage.path("home").into());
+        }
+        let prep_input = PrepareInput {
+            cwd: rig.stage.path("workspace"),
+            scratch: rig.stage.path("scratch"),
+            records: rig.stage.path("records"),
+            env: env.clone(),
+            executable: Some(executable.clone()),
+            instructions: Some("prepared-system".into()),
+            provider: Provider {
+                protocol: Protocol::OpenAiChat,
+                vendor: None,
+                plan: None,
+                base_url: base_url.clone(),
+                model: "fixture".into(),
+                context_tokens: 32000,
+                output_tokens: 2048,
+                cache_retention: Some(CacheRetention::Off),
+                allow_lan_http: false,
+                ca_cert_path: None,
+                headers: std::collections::BTreeMap::new(),
+            },
+            mcp_servers: Vec::new(),
+            images: false,
+            session_id: session_id.into(),
+            history: vec![
+                PreparedHistoryMessage {
+                    role: PreparedRole::User,
+                    text: "earlier q".into(),
+                },
+                PreparedHistoryMessage {
+                    role: PreparedRole::Assistant,
+                    text: "earlier a".into(),
+                },
+            ],
+            prompt: "final question".into(),
+            hide_built_in_tools: true,
+        };
+        let prepared = runtime.prepare(prep_input.clone()).await.unwrap();
+        assert_eq!(prepared.runtime_name, "pi-runtime");
+        assert_eq!(prepared.runtime_version, "0.1.2");
+        assert_eq!(prepared.runtime_commit.len(), 40);
+        assert!(
+            prepared
+                .runtime_commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+
+        let listener_arc = Arc::new(listener);
+        let srv_listener = listener_arc.clone();
+        let server = tokio::spawn(async move {
+            let (stream, body) = read_http_post_body(&srv_listener).await;
+            reply_chat_sse(
+                stream,
+                "x-ratelimit-limit-requests: 120\r\nx-ratelimit-remaining-requests: 119\r\n",
+                &chat_text_sse("matched"),
+            )
+            .await;
+            body
+        });
+
+        let mut launch = rig.launch_of(executable.clone());
+        launch.env = env.clone();
+        launch.provider = Some(prep_input.provider.clone());
+        launch.instructions = prep_input.instructions.clone();
+        launch.prepared = Some(PreparedLaunch {
+            session_id: session_id.into(),
+            history: prep_input.history.clone(),
+            expected_request_body_sha256: prepared.body_sha256.clone(),
+            hide_built_in_tools: true,
+        });
+        let mut session = open(&*runtime, launch).await.unwrap();
+        let (events, end) = ask(&mut session, "final question").await;
+        assert_eq!(end, TurnEnd::Completed);
+        let posted = server.await.unwrap();
+        assert_eq!(sha256_hex(&posted), prepared.body_sha256);
+        assert_eq!(posted.len() as u64, prepared.body_bytes);
+        let rl = events.iter().find_map(|event| match event {
+            Event::RateLimits(limits) => Some(limits.as_ref()),
+            Event::Text { .. }
+            | Event::ToolStarted { .. }
+            | Event::ToolEnded { .. }
+            | Event::Usage { .. }
+            | Event::TurnEnded(_) => None,
+        });
+        let rl = rl.expect("expected Event::RateLimits from response headers");
+        assert_eq!(rl.requests.as_ref().and_then(|w| w.remaining), Some(119));
+        session.control.close().await.unwrap();
+
+        // Tampered digest produces request_digest_mismatch with zero HTTP requests.
+        let mut tamper_launch = rig.launch_of(executable);
+        tamper_launch.env = env;
+        tamper_launch.provider = Some(prep_input.provider);
+        tamper_launch.instructions = prep_input.instructions;
+        tamper_launch.prepared = Some(PreparedLaunch {
+            session_id: "44444444-4444-4444-8444-444444444444".into(),
+            history: prep_input.history,
+            expected_request_body_sha256: "0".repeat(64),
+            hide_built_in_tools: true,
+        });
+        let mut tamper_session = open(&*runtime, tamper_launch).await.unwrap();
+        let (_, end) = ask(&mut tamper_session, "final question").await;
+        match end {
+            TurnEnd::Failed {
+                message,
+                evidence,
+                class,
+            } => {
+                assert!(message.contains("request_digest_mismatch"), "{message}");
+                assert_eq!(evidence, Evidence::Structured);
+                assert_eq!(class, FailureClass::InvalidRequest);
+            }
+            other @ (TurnEnd::Completed | TurnEnd::Interrupted) => {
+                panic!("expected request_digest_mismatch failure, got {other:?}")
+            }
+        }
+        assert!(
+            timeout(Duration::from_millis(200), listener_arc.accept())
+                .await
+                .is_err(),
+            "tampered digest must send zero HTTP requests"
+        );
+        tamper_session.control.close().await.unwrap();
     }
 }
 

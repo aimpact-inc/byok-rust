@@ -5,9 +5,10 @@
 //! wire.
 
 use crate::accounts::{AccountError, Accounts};
+use crate::gateway::Permission;
 use crate::home::Homes;
 use crate::providers::{KeyState, ProviderError, Providers};
-use crate::search::{ResolvedSearch, Search, SearchError};
+use crate::search::{ResolvedSearch, Search, SearchError, SearchPoolTools, SearchRoute};
 use crate::tasks::capabilities;
 use crate::workspaces::Place;
 use async_trait::async_trait;
@@ -55,6 +56,7 @@ impl fmt::Debug for Candidate {
 }
 
 /// See [`Runtimes::choose`].
+#[derive(Clone)]
 pub struct Runtimes {
     candidates: Vec<Candidate>,
     providers: Arc<Providers>,
@@ -233,10 +235,32 @@ impl Runtimes {
         Ok(self.with_accounts(Arc::new(accounts)))
     }
 
+    /// Returns the first configured candidate that supports `ADR-0015` input preparation.
+    pub fn preparer(&self) -> Option<&Candidate> {
+        self.candidates
+            .iter()
+            .find(|candidate| candidate.runtime.descriptor().prepare_input)
+    }
+
+    /// Returns the configured candidate with `harness_id` if it supports `ADR-0015` input
+    /// preparation.
+    pub fn preparer_for(&self, harness_id: &str) -> Option<&Candidate> {
+        self.candidates.iter().find(|candidate| {
+            let descriptor = candidate.runtime.descriptor();
+            descriptor.id.as_str() == harness_id && descriptor.prepare_input
+        })
+    }
+
     async fn resolve_search(&self, host_approves: bool) -> Result<Option<ResolvedSearch>, Refusal> {
         if host_approves {
             return Ok(None);
         }
+        self.resolve_search_tool().await
+    }
+
+    /// Resolves the device search pool policy regardless of `host_approves` so Channel 3 read-only
+    /// gateway tools can still mount under `ToolGate` (`ADR-0024` §3.2).
+    pub async fn resolve_search_tool(&self) -> Result<Option<ResolvedSearch>, Refusal> {
         let Some(search) = self.search.clone() else {
             return Ok(None);
         };
@@ -259,6 +283,44 @@ impl Runtimes {
             | SearchError::Index(_)
             | SearchError::Random => Refusal::unable(error.to_string()),
         })
+    }
+
+    /// Builds a Channel 3 read-only gateway search tool for runtimes that accept MCP servers
+    /// (including `host_approves == true` sessions when `permission` wraps `ToolGate`).
+    pub async fn search_tool(
+        &self,
+        descriptor: &Descriptor,
+        allow_extra_fee: bool,
+        permission: Option<Arc<dyn Permission>>,
+    ) -> Result<Option<Arc<SearchPoolTools>>, Refusal> {
+        let Some(search) = self.search.clone() else {
+            return Ok(None);
+        };
+        let resolved = self.resolve_search_tool().await?;
+        let Some(resolved) = resolved else {
+            return Ok(None);
+        };
+        let native_search = descriptor
+            .search_capability
+            .as_ref()
+            .is_some_and(|cap| cap.native_search);
+        if matches!(resolved.search.route, SearchRoute::Tool(_))
+            && !descriptor.search
+            && !descriptor.mcp_servers
+            && !native_search
+        {
+            return Err(Refusal::unable(
+                "the runtime supports neither native web search nor MCP search tools".into(),
+            ));
+        }
+        if descriptor.search || !descriptor.mcp_servers {
+            return Ok(None);
+        }
+        let built = spawn_blocking(move || search.tool_server(allow_extra_fee, permission)).await;
+        let Ok(built) = built else {
+            return Err(Refusal::unreadable_search());
+        };
+        built.map_err(|error| Refusal::unable(error.to_string()))
     }
 
     /// `launch` has everything that does not come from the `target`. It has no tool gate: when
@@ -288,6 +350,20 @@ impl Runtimes {
         {
             launch.search = Some(resolved.search);
             launch.search_keys = resolved.keys;
+        } else if !candidate.runtime.descriptor().search
+            && !candidate.runtime.descriptor().mcp_servers
+            && !candidate
+                .runtime
+                .descriptor()
+                .search_capability
+                .as_ref()
+                .is_some_and(|cap| cap.native_search)
+            && let Some(resolved) = self.resolve_search_tool().await?
+            && matches!(resolved.search.route, SearchRoute::Tool(_))
+        {
+            return Err(Refusal::unable(
+                "the runtime supports neither native web search nor MCP search tools".into(),
+            ));
         }
         let chosen = candidate.probe(launch, host_approves).await;
         let mut chosen = chosen.map_err(|error| Refusal::of(&error))?;

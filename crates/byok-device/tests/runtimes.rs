@@ -195,6 +195,7 @@ fn launch() -> Launch {
         skills: Vec::new(),
         search: None,
         search_keys: byok_runtime::SearchKeys::default(),
+        prepared: None,
     }
 }
 
@@ -622,8 +623,20 @@ async fn search_attaches_only_to_capable_candidates_without_host_gate() {
         }),
         executable: Some("/product/search-pi".into()),
     };
+    let cli_mcp = Candidate {
+        runtime: Arc::new(Agent {
+            descriptor: Descriptor {
+                id: Executor::new("cli-mcp").unwrap(),
+                mcp_servers: true,
+                search: false,
+                ..ScriptedRuntime::plain().descriptor().clone()
+            },
+            lacks: None,
+        }),
+        executable: None,
+    };
     let runtimes = device
-        .runtimes(vec![search_agent, cli("cli", None)])
+        .runtimes(vec![search_agent, cli_mcp, cli("cli", None)])
         .with_search(search);
     let target = ExecutionTarget::Harness(
         Checked::new(of(
@@ -645,16 +658,28 @@ async fn search_attaches_only_to_capable_candidates_without_host_gate() {
     assert!(gated.launch.search.is_none());
     assert!(gated.launch.search_keys.is_empty());
 
-    let cli_chosen = runtimes
+    // Non-pi MCP-capable runtime runs without placing search API keys in `launch.search_keys`
+    // (Channel 3 mounts the read-only tool on the device gateway instead).
+    let cli_mcp_chosen = runtimes
         .choose(
-            &ExecutionTarget::Harness(Checked::new(of("cli", DeviceDefault {})).unwrap()),
+            &ExecutionTarget::Harness(Checked::new(of("cli-mcp", DeviceDefault {})).unwrap()),
             launch(),
             false,
         )
         .await
         .unwrap();
-    assert!(cli_chosen.launch.search.is_none());
-    assert!(cli_chosen.launch.search_keys.is_empty());
+    assert!(cli_mcp_chosen.launch.search.is_none());
+    assert!(cli_mcp_chosen.launch.search_keys.is_empty());
+
+    // Bare runtime with neither native search nor MCP tools fails closed on SearchRoute::Tool (I11).
+    let bare_refused = runtimes
+        .choose(
+            &ExecutionTarget::Harness(Checked::new(of("cli", DeviceDefault {})).unwrap()),
+            launch(),
+            false,
+        )
+        .await;
+    assert_eq!(why(bare_refused), lasting("offer_capability_missing"));
 }
 
 #[tokio::test]

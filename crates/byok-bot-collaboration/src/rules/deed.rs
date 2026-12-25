@@ -6,6 +6,7 @@
 
 use super::ask::Asking;
 use super::thread::New;
+use super::work::{WorkClass, inherit_work_class};
 use super::{
     Authority, Edit, Lane, Limits, Mode, OpenRoutines, Origin, Prompt, Refused, Replaced, Root,
     Routine, Row, Source, Thread, Title, Turn, Wanted, WhyNot,
@@ -45,12 +46,16 @@ pub enum Deed {
         /// Why this model.
         reason: String,
         request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_class: Option<WorkClass>,
     },
     /// Gives a thread more work or more to know.
     Message {
         thread: ThreadId,
         turn: TurnId,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_class: Option<WorkClass>,
     },
     /// Passes on a message of the owner that this turn answers, in the owner's words.
     Forward {
@@ -58,6 +63,8 @@ pub enum Deed {
         turn: TurnId,
         message: String,
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_class: Option<WorkClass>,
     },
     /// Answers a message of the owner in this thread with an emoji. The Host checked that it is
     /// one.
@@ -235,6 +242,7 @@ impl Doing<'_> {
                 provider,
                 reason,
                 request,
+                work_class,
             } => {
                 if bot.mode() == Mode::Observe && !turn.is_asked_by_owner() {
                     return Err(WhyNot::OnlyObserves);
@@ -251,7 +259,9 @@ impl Doing<'_> {
                 let mut thread = Thread::new(id, bot, origin, title.clone(), None, self.now);
                 thread.retarget(provider.clone(), reason.clone());
                 thread.replaces = reach.replaces.cloned();
-                let new = self.new_turn(new, request, turn.authority, Lane::Background);
+                let child_class = inherit_work_class(turn.work_class, *work_class);
+                let new =
+                    self.new_turn(new, request, turn.authority, Lane::Background, child_class);
                 self.give(&mut thread, new)?;
                 self.root.opened += 1;
                 thread
@@ -260,12 +270,14 @@ impl Doing<'_> {
                 thread,
                 turn: new,
                 text,
+                work_class,
             } => {
                 let mut target = self.target(thread)?;
                 self.affordable(self.root.messages < MESSAGES_PER_ROOT)?;
                 // These are words of the Bot, whoever asked for them.
                 let authority = turn.authority.min(Authority::Bot);
-                let new = self.new_turn(new, text, authority, Lane::Background);
+                let child_class = inherit_work_class(turn.work_class, *work_class);
+                let new = self.new_turn(new, text, authority, Lane::Background, child_class);
                 self.give(&mut target, new)?;
                 self.root.messages += 1;
                 target
@@ -275,6 +287,7 @@ impl Doing<'_> {
                 turn: new,
                 message,
                 note,
+                work_class,
             } => {
                 self.forwards += 1;
                 if self.forwards > FORWARDS_PER_TURN {
@@ -298,6 +311,7 @@ impl Doing<'_> {
                     lane: Lane::Background,
                     authority: quote.authority,
                     audience: self.root.audience(),
+                    work_class: inherit_work_class(turn.work_class, *work_class),
                     source: Source::Forward { quote, note },
                     joins_until: None,
                 };
@@ -323,7 +337,13 @@ impl Doing<'_> {
                 let here = self.root.continued.get(own.id()).copied().unwrap_or(0);
                 let all: usize = self.root.continued.values().sum();
                 self.affordable(here < CONTINUED_PER_THREAD && all < CONTINUED_PER_ROOT)?;
-                let new = self.new_turn(new, request, turn.authority, Lane::Foreground);
+                let new = self.new_turn(
+                    new,
+                    request,
+                    turn.authority,
+                    Lane::Foreground,
+                    turn.work_class,
+                );
                 self.give(own, new)?;
                 self.root.continued.insert(own.id().clone(), here + 1);
                 // The caller has this thread and writes it.
@@ -421,7 +441,14 @@ impl Doing<'_> {
         }
     }
 
-    fn new_turn(&self, id: &TurnId, request: &str, authority: Authority, lane: Lane) -> New {
+    fn new_turn(
+        &self,
+        id: &TurnId,
+        request: &str,
+        authority: Authority,
+        lane: Lane,
+        work_class: WorkClass,
+    ) -> New {
         let by = self.asking.turn;
         New {
             id: id.clone(),
@@ -429,6 +456,7 @@ impl Doing<'_> {
             lane,
             authority,
             audience: self.root.audience(),
+            work_class,
             source: Source::Bot {
                 thread: by.thread.clone(),
                 turn: by.id.clone(),

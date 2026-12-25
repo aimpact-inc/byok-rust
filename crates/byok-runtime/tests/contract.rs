@@ -29,6 +29,7 @@ fn launch() -> Launch {
         skills: Vec::new(),
         search: None,
         search_keys: SearchKeys::default(),
+        prepared: None,
     }
 }
 
@@ -330,4 +331,184 @@ fn account_config_apply_env_and_identity_matching() {
     };
     assert!(a.same_account(&b));
     assert!(!a.same_account(&c));
+}
+
+#[test]
+fn search_policy_host_fallback_and_query_validation() {
+    use byok_runtime::{
+        BYOK_WEB_SEARCH_TOOL, SearchChannelKind, SearchCostClass, SearchPolicy, SearchQuery,
+    };
+
+    assert_ne!(BYOK_WEB_SEARCH_TOOL, "web_search");
+    assert_ne!(BYOK_WEB_SEARCH_TOOL, "web_read");
+    assert!(SearchCostClass::MeteredApi.may_incur_extra_fee());
+    assert!(SearchCostClass::Unknown.may_incur_extra_fee());
+    assert!(!SearchCostClass::IncludedInSubscription.may_incur_extra_fee());
+    assert!(!SearchCostClass::SelfHosted.may_incur_extra_fee());
+
+    let host_search = WebSearch {
+        route: SearchRoute::Auto {
+            fallback: SearchFallback::Host,
+            engine: None,
+        },
+        max_searches: Some(1),
+    };
+    assert!(host_search.credential_slots().is_empty());
+    let encoded = serde_json::to_string(&host_search).unwrap();
+    assert!(encoded.contains(r#""type":"host""#));
+    let decoded: WebSearch = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, host_search);
+
+    let policy = SearchPolicy::from(host_search);
+    assert!(!policy.allow_extra_fee);
+    assert!(!policy.allow_delegated_native);
+    assert_eq!(
+        SearchChannelKind::DelegatedNative,
+        SearchChannelKind::DelegatedNative
+    );
+
+    let valid = SearchQuery {
+        query: "rust async".into(),
+        count: Some(5),
+        allowed_domains: vec!["doc.rust-lang.org".into()],
+        blocked_domains: Vec::new(),
+        recency_days: Some(30),
+    };
+    assert!(valid.validate().is_ok());
+    assert!(
+        SearchQuery {
+            query: "   ".into(),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SearchQuery {
+            count: Some(0),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SearchQuery {
+            count: Some(21),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SearchQuery {
+            recency_days: Some(3651),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SearchQuery {
+            allowed_domains: vec!["a.example".into(); 21],
+            ..valid
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
+    use byok_runtime::pipe::{ToDevice, ToWorker, encode};
+    use byok_runtime::{
+        Event, PrepareInput, PreparedHistoryMessage, PreparedLaunch, PreparedOutput, PreparedRole,
+        Protocol, RateLimitWindow, RateLimits,
+    };
+    use std::collections::BTreeMap;
+
+    let runtime = ScriptedRuntime::plain();
+    let mut prepared_launch = launch();
+    prepared_launch.prepared = Some(PreparedLaunch {
+        session_id: "sess-1".into(),
+        history: vec![PreparedHistoryMessage {
+            role: PreparedRole::User,
+            text: "hi".into(),
+        }],
+        expected_request_body_sha256: "a".repeat(64),
+        hide_built_in_tools: true,
+    });
+    assert_eq!(
+        open(&runtime, prepared_launch).await.unwrap_err(),
+        OpenError::Unsupported("prepare_input".into())
+    );
+
+    let input = PrepareInput {
+        cwd: "/work".into(),
+        scratch: "/scratch".into(),
+        records: "/records".into(),
+        env: BTreeMap::new(),
+        executable: Some("/bin/pi-runtime".into()),
+        instructions: Some("sys".into()),
+        provider: Provider {
+            protocol: Protocol::OpenAiChat,
+            vendor: None,
+            plan: None,
+            base_url: "https://api.example/v1".into(),
+            model: "model-x".into(),
+            context_tokens: 128_000,
+            output_tokens: 4_096,
+            cache_retention: None,
+            allow_lan_http: false,
+            ca_cert_path: None,
+            headers: BTreeMap::new(),
+        },
+        mcp_servers: Vec::new(),
+        images: false,
+        session_id: "sess-1".into(),
+        history: vec![PreparedHistoryMessage {
+            role: PreparedRole::Assistant,
+            text: "prev".into(),
+        }],
+        prompt: "next".into(),
+        hide_built_in_tools: true,
+    };
+    assert_eq!(
+        runtime.prepare(input.clone()).await.unwrap_err(),
+        OpenError::Unsupported("prepare_input".into())
+    );
+    let encoded_req = encode(&ToWorker::Prepare(Box::new(input))).unwrap();
+    let decoded_req: ToWorker = serde_json::from_slice(&encoded_req[4..]).unwrap();
+    assert!(matches!(decoded_req, ToWorker::Prepare(_)));
+
+    let output = PreparedOutput {
+        runtime_name: "pi-runtime".into(),
+        runtime_version: "0.1.2".into(),
+        runtime_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+        body_sha256: "b".repeat(64),
+        body_bytes: 256,
+        tool_definitions_json: "[]".into(),
+        tool_names: Vec::new(),
+    };
+    let encoded_res = encode(&ToDevice::Prepared(output.clone())).unwrap();
+    let decoded_res: ToDevice = serde_json::from_slice(&encoded_res[4..]).unwrap();
+    assert!(matches!(decoded_res, ToDevice::Prepared(got) if got == output));
+
+    let empty = RateLimits::default();
+    assert!(empty.is_empty());
+    let populated = RateLimits {
+        requests: Some(RateLimitWindow {
+            limit: Some(100),
+            remaining: Some(0),
+            reset_at: Some("2027-01-01T00:00:00Z".into()),
+            reset_after_seconds: Some(12.5),
+        }),
+        ..RateLimits::default()
+    };
+    assert!(!populated.is_empty());
+    let encoded_ev = encode(&ToDevice::Event(Event::RateLimits(Box::new(
+        populated.clone(),
+    ))))
+    .unwrap();
+    let decoded_ev: ToDevice = serde_json::from_slice(&encoded_ev[4..]).unwrap();
+    assert!(matches!(decoded_ev, ToDevice::Event(Event::RateLimits(got)) if *got == populated));
 }

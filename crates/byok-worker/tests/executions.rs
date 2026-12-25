@@ -212,6 +212,7 @@ impl Workspaces for Seams {
                 skills: Vec::new(),
                 search: None,
                 search_keys: byok_runtime::SearchKeys::default(),
+                prepared: None,
             },
             prompt: prompt.into(),
             host_approves: false,
@@ -220,6 +221,7 @@ impl Workspaces for Seams {
             tools: None,
             message: None,
             memory: None,
+            prepared_pin: None,
         })
     }
 
@@ -633,6 +635,8 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
             failure,
             memory: MemoryEvidence::default(),
             document: None,
+            last_rate_limits: None,
+            prepared_observation: None,
         };
         Some(format!("{:?}", Some(turn)))
     };

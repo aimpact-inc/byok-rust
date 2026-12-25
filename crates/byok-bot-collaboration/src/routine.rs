@@ -6,7 +6,8 @@
 
 use crate::content::{digest_of, name};
 use crate::rules::{
-    Authority, Became, Come, Edit, Lifecycle, OpenRoutines, Prompt, Refusal, Reply, Routine, Start,
+    Authority, Became, Come, Edit, Lifecycle, OpenRoutines, Prompt, ProviderAvailability, Refusal,
+    Reply, Routine, Start, WorkClass, event_work_class,
 };
 use crate::store::rows::{Record, change};
 use crate::store::{Bots, Call, Error as BotError, Intent, NEWEST_FIRST, Request};
@@ -73,6 +74,8 @@ pub struct New {
     pub bot: BotId,
     pub schedule: Schedule,
     pub prompt: Prompt,
+    /// Optional explicit class; `None` resolves to `WorkClass::Maintenance`, never `Required`.
+    pub work_class: Option<WorkClass>,
 }
 
 /// Whether the thread has a routine that has not ended. Such a thread stays open.
@@ -153,8 +156,10 @@ impl Routines {
             bot,
             schedule,
             prompt,
+            work_class,
         } = new;
-        let digest = digest_of(&(bot, schedule, prompt));
+        let work_class = event_work_class(*work_class);
+        let digest = digest_of(&(bot, schedule, prompt, work_class));
         for _ in 0..MAX_CONFLICTS {
             let found = load::<OpenRoutines>(self.store(), tenant, bot.as_str()).await?;
             let basis = found.iter().map(|(open, revision)| check(open, *revision));
@@ -172,7 +177,15 @@ impl Routines {
             let (schedule, prompt) = (schedule.clone(), prompt.clone());
             let title = prompt.title();
             let owner = Authority::Owner;
-            let routine = Routine::new(id.clone(), bot.clone(), schedule, prompt, owner, now);
+            let routine = Routine::new(
+                id.clone(),
+                bot.clone(),
+                schedule,
+                prompt,
+                owner,
+                work_class,
+                now,
+            );
             let call = Call {
                 request: Some(Request {
                     key: format!("routine/{id}"),
@@ -186,6 +199,7 @@ impl Routines {
                     routine: true,
                     title,
                     provider: None,
+                    availability: ProviderAvailability::Available,
                 },
             };
             match self.bots.execute(tenant, &call, now).await {
@@ -312,6 +326,7 @@ impl Routines {
                 request: request(routine, start),
                 authority: routine.authority,
                 audience: crate::rules::Audience::DirectOwner,
+                work_class: routine.work_class,
             })
         };
         let Reply::Turn(_) = self.bots.execute(tenant, &call, now).await? else {

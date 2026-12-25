@@ -70,7 +70,15 @@ fn planned() -> Routine {
         BotId::new("bot").unwrap(),
     );
     let prompt = Prompt::new("Report").unwrap();
-    Routine::new(id, bot, schedule, prompt, Authority::Owner, NOW)
+    Routine::new(
+        id,
+        bot,
+        schedule,
+        prompt,
+        Authority::Owner,
+        WorkClass::Maintenance,
+        NOW,
+    )
 }
 
 fn slots(holders: &[&ThreadId]) -> [Slots; 2] {
@@ -125,6 +133,7 @@ impl World {
             provider: "fast".into(),
             reason: "It is small".into(),
             request: "Work".into(),
+            work_class: None,
         }
     }
 
@@ -133,6 +142,7 @@ impl World {
             thread: thread.clone(),
             turn: self.new_turn(more),
             text: "More".into(),
+            work_class: None,
         }
     }
 
@@ -143,6 +153,7 @@ impl World {
             turn: self.new_turn(more),
             message: "m".into(),
             note: None,
+            work_class: None,
         };
         vec![forward(0), forward(1)]
     }
@@ -304,6 +315,7 @@ impl World {
                 request: "event".into(),
                 authority: *authority,
                 audience: Audience::DirectOwner,
+                work_class: WorkClass::Maintenance,
             },
             Step::Mode(mode) => Command::SetMode { bot, mode: *mode },
             Step::Stop => Command::SetStanding {
@@ -906,6 +918,7 @@ fn a_new_occurrence_of_a_routine_leaves_the_work_of_another_thread() {
             request: "event".into(),
             authority: Authority::Owner,
             audience: Audience::DirectOwner,
+            work_class: WorkClass::Maintenance,
         };
         let rows = commit(decide(command, NOW).unwrap());
         world = world.after(&Step::Event(Authority::Owner), rows);

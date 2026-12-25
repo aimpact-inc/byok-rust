@@ -471,6 +471,7 @@ fn batch_turn(state: &Value, batch: &Value) -> Turn {
         ordinal: 1,
         authority: Authority::Owner,
         audience: Audience::DirectOwner,
+        work_class: WorkClass::Required,
         source: Source::Owner {
             sender: text(&inputs.first().unwrap()["sender"]).to_owned(),
             messages: messages.collect(),
@@ -1049,6 +1050,7 @@ fn add_turn(case: &Value) -> Result<(String, String), &'static str> {
             request: text(&turn["request"]).to_owned(),
             authority: Authority::Owner,
             audience: Audience::DirectOwner,
+            work_class: WorkClass::Maintenance,
         },
         "answer" | "action_result" => return Ok(follow_up(case, &row)),
         "thread_open" | "thread_message" | "continuation" | "forward" => {
@@ -1225,6 +1227,7 @@ fn user_first(case: &Value) -> Result<(String, String), &'static str> {
                 request: String::new(),
                 authority: Authority::Owner,
                 audience: Audience::DirectOwner,
+                work_class: WorkClass::Maintenance,
             }
         } else {
             let input = json!({ "key": "k", "request": "" });
@@ -1511,6 +1514,7 @@ fn seal_at_boundary(case: &Value) -> (String, String) {
                 request: String::new(),
                 authority: Authority::Owner,
                 audience: Audience::DirectOwner,
+                work_class: WorkClass::Maintenance,
             };
             row = apply(decide(command, 1300).unwrap()).thread.unwrap();
         }
@@ -2371,12 +2375,14 @@ fn handed(case: &Value, row: &Thread) -> (String, String) {
                 turn: new,
                 message: "by".into(),
                 note: None,
+                work_class: None,
             }
         } else {
             Deed::Message {
                 thread: thread_id,
                 turn: new,
                 text: request,
+                work_class: None,
             }
         };
         (runs(&thread(&main, "main", &Value::Null), &by), deed)
@@ -2426,6 +2432,7 @@ fn deeds(case: &Value) -> Result<(String, String), &'static str> {
         ordinal: 1,
         authority: serde_json::from_value(turn["authority"].clone()).unwrap(),
         audience: Audience::DirectOwner,
+        work_class: WorkClass::Required,
         source: match text(&turn["source"]) {
             _ if by_said.is_some() => Ok(who_said(by_said.unwrap())),
             "user" => serde_json::from_value(json!({ "from": "owner", "sender": "owner",
@@ -2956,11 +2963,13 @@ fn deed(rule: &str, place: usize, item: &Value, said: &[&Value]) -> Option<Deed>
             provider: string("provider"),
             reason: string("reason"),
             request: string("request"),
+            work_class: None,
         },
         "applyMessageThread" => Deed::Message {
             thread: id(),
             turn,
             text: string("text"),
+            work_class: None,
         },
         "applyContinueThread" => Deed::Continue {
             turn,
@@ -2975,6 +2984,7 @@ fn deed(rule: &str, place: usize, item: &Value, said: &[&Value]) -> Option<Deed>
             turn,
             message: string("messageRef"),
             note: item["note"].as_str().map(str::to_owned),
+            work_class: None,
         },
         "applyBotReact" => {
             let of = said.iter().find(|row| {

@@ -843,6 +843,7 @@ async fn questions_go_out_too_and_other_threads_only_say_that_they_need_the_owne
         bot: bot(),
         schedule: serde_json::from_str(r#"{"minute":0,"hour":12,"tz":"UTC"}"#).unwrap(),
         prompt: Prompt::new("Report").unwrap(),
+        work_class: None,
     };
     let routines = stage.routines();
     let made = routines.create(&tenant(), &owner(), &routine, NOW).await;

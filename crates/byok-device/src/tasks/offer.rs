@@ -8,8 +8,8 @@ use byok_runtime::SessionRef;
 use byok_wire::v9::common::{AgentRef, InputImages, NonEmpty, SkillId, ToolsetId, Uuid};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{
-    AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, SealedOffer,
-    SessionSelection, TaskLimits, TerminalProjection,
+    AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, PreparationBinding,
+    SealedOffer, SessionSelection, TaskLimits, TerminalProjection,
 };
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::{Envelope, Payload, ResultContract};
@@ -21,7 +21,12 @@ use std::time::Duration;
 #[derive(Clone, PartialEq)]
 pub struct Assignment {
     pub agent: AgentRef,
-    pub instruction: Instruction,
+    /// `None` only on prepared offers (`ADR-0015`).
+    pub instruction: Option<Instruction>,
+    /// Set on prepared offers (`ADR-0015`).
+    pub preparation: Option<PreparationBinding>,
+    /// Policy revision from `egressPolicy.policyRevision` (verified against prepared artifacts).
+    pub policy_revision: Option<String>,
     /// Without it the task begins a session.
     pub resume: Option<SessionRef>,
     pub target: ExecutionTarget,
@@ -52,6 +57,7 @@ impl fmt::Debug for Assignment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Assignment")
             .field("agent", &self.agent)
+            .field("has_preparation", &self.preparation.is_some())
             .field("resume", &self.resume)
             .field("target", &self.target)
             .field("is_reader", &self.is_reader)
@@ -72,8 +78,14 @@ impl Assignment {
     /// cannot do is declined here, before a claim. This knows no keys, so it declines every sealed
     /// offer. [`TaskOutbox::assignment`](super::TaskOutbox::assignment) has them.
     pub fn read(content: &str) -> Result<Self, Declined> {
+        Self::read_with_preparations(content, false)
+    }
+
+    pub fn read_with_preparations(content: &str, has_preparations: bool) -> Result<Self, Declined> {
         match Stored::read(content).offer {
-            Offer::Plain(offer) => Self::plain(offer.into_inner()),
+            Offer::Plain(offer) => {
+                Self::plain_with_preparations(offer.into_inner(), has_preparations)
+            }
             Offer::Sealed(offer) => {
                 supported(&offer)?;
                 Err(Declined::Unopenable(OpenFault::KeyUnavailable))
@@ -84,6 +96,13 @@ impl Assignment {
     /// Names every field of an offer, so that a new one does not compile until somebody has decided
     /// about it.
     pub fn plain(offer: PlainOffer) -> Result<Self, Declined> {
+        Self::plain_with_preparations(offer, false)
+    }
+
+    pub fn plain_with_preparations(
+        offer: PlainOffer,
+        has_preparations: bool,
+    ) -> Result<Self, Declined> {
         let PlainOffer {
             instruction,
             coordinator,
@@ -104,7 +123,7 @@ impl Assignment {
             terminal_projection,
             limits,
             // Its limits hold for progress. The Host may read nothing here, whatever it allows.
-            egress_policy: _,
+            egress_policy,
             message_egress,
         } = terms;
         if native_sessions.is_some() {
@@ -114,8 +133,49 @@ impl Assignment {
             return Err(never(code, reason));
         }
         if preparation.is_some() {
-            let code = DeclineCode::InputPreparationUnconfigured;
-            return Err(never(code, "this device prepares no input"));
+            if !has_preparations {
+                let code = DeclineCode::InputPreparationUnconfigured;
+                return Err(never(code, "this device prepares no input"));
+            }
+            if matches!(
+                terminal_projection,
+                Some(TerminalProjection::ResultDocument { .. })
+            ) {
+                return Err(never(
+                    DeclineCode::PreparationResultSchemaMismatch,
+                    "prepared offers do not support structured result documents",
+                ));
+            }
+            if images.is_some() {
+                return Err(never(
+                    DeclineCode::UnsupportedInput,
+                    "prepared offers do not support input images",
+                ));
+            }
+            if !matches!(agent_memory, Some(AgentMemory::None)) {
+                return Err(never(
+                    DeclineCode::AgentMemoryMismatch,
+                    "prepared offers require agentMemory to be none",
+                ));
+            }
+            if matches!(session, SessionSelection::Resume { .. }) {
+                return Err(never(
+                    DeclineCode::InvalidRequest,
+                    "prepared offers cannot resume an existing session",
+                ));
+            }
+            if coordinator.is_some() {
+                return Err(never(
+                    DeclineCode::CoordinatorUnsupported,
+                    "a prepared offer cannot run as a coordinator",
+                ));
+            }
+            if instruction.is_some() {
+                return Err(never(
+                    DeclineCode::InvalidRequest,
+                    "prepared offers must not carry an instruction",
+                ));
+            }
         }
         let is_reader = home_access.is_some();
         let memory = match agent_memory {
@@ -149,13 +209,18 @@ impl Assignment {
                 Some(result.map_err(|unknown| never(code, unknown.to_string()))?)
             }
         };
-        let Some(instruction) = instruction else {
+        if preparation.is_none() && instruction.is_none() {
             unreachable!("only a prepared offer has no instruction")
-        };
+        }
+        let policy_revision = egress_policy
+            .as_ref()
+            .map(|policy| policy.policy_revision.as_str().to_owned());
         let limit = limits.and_then(|TaskLimits { max_duration_ms }| max_duration_ms);
         Ok(Self {
             agent: agent_ref,
             instruction,
+            preparation,
+            policy_revision,
             resume: match session {
                 SessionSelection::Resume { session_ref } => {
                     Some(SessionRef(session_ref.as_str().to_owned()))

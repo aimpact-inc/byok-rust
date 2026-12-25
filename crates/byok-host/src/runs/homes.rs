@@ -65,11 +65,14 @@ enum Taken {
 const CAPABILITY: &str = "agent-home-projection";
 /// One row for each installation, see [`Greeting`].
 const GREETINGS: &str = "agent-home-devices";
+const PREPARATION_CAPABILITY: &str = "agent-input-preparation-v9";
 
 /// What the last hello of an installation said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Greeting {
-    takes_homes: bool,
+pub(crate) struct Greeting {
+    pub(crate) takes_homes: bool,
+    #[serde(default)]
+    pub(crate) takes_preparations: bool,
 }
 
 impl From<HomeProjectionOutcome> for Taken {
@@ -304,6 +307,9 @@ impl Runs {
     ) -> Result<(), StoreError> {
         let said = Greeting {
             takes_homes: capabilities.iter().any(|name| name == CAPABILITY),
+            takes_preparations: capabilities
+                .iter()
+                .any(|name| name == PREPARATION_CAPABILITY),
         };
         for _ in 0..MAX_CONFLICTS {
             let before = self.greeting(tenant, installation).await?;
@@ -326,7 +332,7 @@ impl Runs {
         Err(StoreError::Conflict)
     }
 
-    async fn greeting(
+    pub(crate) async fn greeting(
         &self,
         tenant: &TenantId,
         installation: &InstallationId,

@@ -1,6 +1,7 @@
 use crate::StoreError;
 use async_trait::async_trait;
 use byok_kernel::device::Execution;
+use byok_kernel::preparation::PreparationRecord;
 use byok_kernel::{AttemptId, Digest};
 
 /// One execution, with the content that a device needs to act on it after a restart.
@@ -15,8 +16,18 @@ pub struct Entry {
     pub message: Option<String>,
 }
 
-/// The executions of one installation. It has one writer and holds no rules: only
-/// [`byok_kernel::device::decide`] makes a state to write.
+/// One persisted `agent.input.preparation` record and its fixed Host completion payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparationEntry {
+    pub record: PreparationRecord,
+    /// Exact encoded completion body repeated on retries until the Host settles it.
+    pub completion: String,
+    /// Optional stored context snapshot (dropped after expiry/cleanup).
+    pub context: Option<String>,
+}
+
+/// The executions and input preparations of one installation. It has one writer and holds no rules:
+/// only `byok_kernel::device` and `byok_kernel::preparation` make states to write.
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Every execution, in the order in which they were first stored. One that cannot be read fails the call.
@@ -40,4 +51,28 @@ pub trait Journal: Send + Sync {
     /// removes it before the pairing ends and the whole journal goes: the device never removes the
     /// home of an agent, so a Host can resume every session until then.
     async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError>;
+
+    /// Every preparation record in insertion order.
+    async fn preparations(&self) -> Result<Vec<PreparationRecord>, StoreError>;
+
+    async fn load_preparation(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<PreparationEntry>, StoreError>;
+
+    async fn load_preparation_by_reference(
+        &self,
+        reference: &str,
+    ) -> Result<Option<PreparationEntry>, StoreError>;
+
+    async fn commit_preparation(&self, entry: &PreparationEntry) -> Result<(), StoreError>;
+
+    async fn remove_preparations(&self, request_ids: &[String]) -> Result<(), StoreError>;
+
+    /// Atomically commits an execution transition (e.g. claim) and the preparation record it pins.
+    async fn commit_with_preparation(
+        &self,
+        execution: &Entry,
+        preparation: &PreparationEntry,
+    ) -> Result<(), StoreError>;
 }

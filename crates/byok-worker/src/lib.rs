@@ -11,6 +11,7 @@ mod cli;
 mod gate;
 mod pi;
 mod redact;
+mod search;
 mod skills;
 pub mod tools;
 
@@ -297,6 +298,31 @@ async fn session(
             }
             return Ok(());
         }
+        Some(ToWorker::Prepare(input)) => {
+            let redactor = Redactor::new(None, &input.mcp_servers);
+            let query = async {
+                let driver = drivers
+                    .iter()
+                    .find(|driver| driver.descriptor.prepare_input)
+                    .ok_or_else(|| OpenError::Unsupported("prepare_input".into()))?;
+                let trees = ProcessTrees::open(&input.records)
+                    .map_err(|error| OpenError::Failed(error.to_string()))?;
+                let runtime = (driver.runtime)(Arc::new(trees));
+                runtime.prepare(*input).await
+            };
+            let answer = tokio::select! {
+                answer = query => answer,
+                frame = frames.recv() => return match frame.transpose()? {
+                    None => Ok(()),
+                    Some(_) => Err(PipeError::Unexpected("no session is open")),
+                },
+            };
+            match answer {
+                Ok(prepared) => send(out, ToDevice::Prepared(prepared)).await,
+                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
+            }
+            return Ok(());
+        }
         Some(_) => return Err(PipeError::Unexpected("the launch comes first")),
     };
     let provider_key = if launch.provider_key {
@@ -355,6 +381,7 @@ async fn session(
             skills: launch.skills,
             search: launch.search,
             search_keys,
+            prepared: launch.prepared,
         };
         if is_probe {
             let found = byok_runtime::probe(&*runtime, launch).await;
@@ -431,6 +458,7 @@ async fn session(
                 | ToWorker::ListModels { .. }
                 | ToWorker::AccountStatus { .. }
                 | ToWorker::AccountUsage { .. }
+                | ToWorker::Prepare(_)
                 | ToWorker::Key(_)
                 | ToWorker::SearchKeys(_),
             ) => {
@@ -487,6 +515,7 @@ fn probe_launch(cwd: std::ffi::OsString, executable: Option<std::ffi::OsString>)
         skills: Vec::new(),
         search: None,
         search_keys: byok_runtime::SearchKeys::default(),
+        prepared: None,
     }
 }
 

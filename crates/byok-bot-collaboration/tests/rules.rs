@@ -167,6 +167,7 @@ fn new_thread(bot: &Bot, routine: bool) -> Thread {
         routine,
         title: Title::new("Work").unwrap(),
         provider: None,
+        availability: ProviderAvailability::Available,
     };
     thread_in(&rows(decide(command, NOW).unwrap()).0)
         .unwrap()
@@ -316,6 +317,7 @@ impl World {
                 request: "event".into(),
                 authority: Authority::Bot,
                 audience: Audience::DirectOwner,
+                work_class: WorkClass::Maintenance,
             },
             Step::Start(opening, device) => {
                 let next = thread.next().ok_or(Refusal::NothingToStart)?;
@@ -1015,7 +1017,15 @@ fn every_state_of_the_plan_of_a_routine_keeps_the_rules() {
     );
     let first = |authority| {
         let (id, bot) = (id.clone(), bot.clone());
-        Routine::new(id, bot, daily(9), prompt("Report"), authority, begin)
+        Routine::new(
+            id,
+            bot,
+            daily(9),
+            prompt("Report"),
+            authority,
+            WorkClass::Maintenance,
+            begin,
+        )
     };
     let mut seen = HashSet::new();
     let mut met = BTreeSet::new();
@@ -1140,7 +1150,15 @@ fn a_time_that_was_missed_long_ago_starts_nothing() {
     let (id, bot) = (ThreadId::new("r").unwrap(), BotId::new("bot").unwrap());
     let prompt = Prompt::new("Report").unwrap();
     let begin = 1_767_225_600_000;
-    let routine = Routine::new(id, bot, schedule, prompt, Authority::Owner, begin);
+    let routine = Routine::new(
+        id,
+        bot,
+        schedule,
+        prompt,
+        Authority::Owner,
+        WorkClass::Maintenance,
+        begin,
+    );
     let at = routine.next.unwrap();
     assert_eq!(at, begin + day);
     assert!(matches!(routine.come(at + 7 * day), Some(Come::Start(_))));
@@ -1503,6 +1521,7 @@ fn a_full_queue_refuses_more_work() {
         request: "event".into(),
         authority: Authority::Bot,
         audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
     };
     assert_eq!(decide(command, NOW), Err(Refusal::QueueFull));
 }
@@ -1523,6 +1542,7 @@ fn a_repeated_request_gets_the_first_reply() {
             request: "event".into(),
             authority: Authority::Bot,
             audience: Audience::DirectOwner,
+            work_class: WorkClass::Maintenance,
         };
         decide_once(request, command, NOW)
     };
@@ -1560,6 +1580,7 @@ fn rows_that_do_not_belong_together_are_refused() {
         request: "event".into(),
         authority: Authority::Bot,
         audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
     };
     let start = |root, workers, device| Command::Start {
         bot: &waits.bot,
@@ -1686,6 +1707,7 @@ fn a_bot_that_stops_ends_all_its_work() {
             routine: false,
             title: Title::new("New").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         };
         assert_eq!(decide(open, NOW), Err(Refusal::BotSuspended));
         for step in [Step::Send(false), Step::Trigger] {
@@ -1906,4 +1928,119 @@ fn messages_that_do_not_fit_get_a_turn_of_their_own() {
         let turn = turn(if joins { "t1" } else { "new" });
         assert_eq!(reply, Reply::Turn(turn));
     }
+}
+
+#[test]
+fn open_thread_checks_standing_before_provider_availability_and_keeps_no_receipt_on_refusal() {
+    let (active, _) = new_bot();
+    let suspended = match decide(
+        Command::SetStanding {
+            bot: &active,
+            standing: Standing::Suspended,
+        },
+        NOW,
+    )
+    .unwrap()
+    {
+        Decision::Commit { rows, .. } => rows
+            .into_iter()
+            .find_map(|row| {
+                if let Row::Bot(bot) = row {
+                    Some(bot)
+                } else {
+                    None
+                }
+            })
+            .unwrap(),
+        Decision::Unchanged(_) => panic!("expected commit"),
+    };
+
+    let open = |bot, routine, provider: Option<&str>, availability| Command::OpenThread {
+        bot,
+        id: ThreadId::new("t-open").unwrap(),
+        routine,
+        title: Title::new("Work").unwrap(),
+        provider: provider.map(str::to_owned),
+        availability,
+    };
+
+    // Bot standing is checked before provider availability.
+    for availability in [
+        ProviderAvailability::ToolAuthorizationUnsupported,
+        ProviderAvailability::Unavailable,
+    ] {
+        assert_eq!(
+            decide(open(&suspended, false, Some("fast"), availability), NOW),
+            Err(Refusal::BotSuspended)
+        );
+    }
+
+    // Routine threads and unbound threads bypass named-provider availability checks.
+    assert!(
+        decide(
+            open(
+                &active,
+                true,
+                Some("fast"),
+                ProviderAvailability::ToolAuthorizationUnsupported
+            ),
+            NOW
+        )
+        .is_ok()
+    );
+    assert!(
+        decide(
+            open(&active, false, None, ProviderAvailability::Unavailable),
+            NOW
+        )
+        .is_ok()
+    );
+
+    // Refused named open leaves no receipt so the same request succeeds once available.
+    let request = Request {
+        key: "open-key",
+        digest: "open-digest",
+        receipt: None,
+    };
+    assert_eq!(
+        decide_once(
+            request,
+            open(
+                &active,
+                false,
+                Some("fast"),
+                ProviderAvailability::ToolAuthorizationUnsupported
+            ),
+            NOW
+        ),
+        Err(Refusal::ToolAuthorizationUnsupported)
+    );
+    assert_eq!(
+        decide_once(
+            request,
+            open(
+                &active,
+                false,
+                Some("fast"),
+                ProviderAvailability::Unavailable
+            ),
+            NOW
+        ),
+        Err(Refusal::ProviderUnavailable)
+    );
+    let Decision::Commit { rows, reply, .. } = decide_once(
+        request,
+        open(
+            &active,
+            false,
+            Some("fast"),
+            ProviderAvailability::Available,
+        ),
+        NOW,
+    )
+    .unwrap() else {
+        panic!("expected commit");
+    };
+    assert_eq!(reply, Reply::Thread(ThreadId::new("t-open").unwrap()));
+    assert!(rows.iter().any(|row| matches!(row, Row::Receipt(_))));
 }

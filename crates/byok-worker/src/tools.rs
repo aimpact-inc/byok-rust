@@ -317,6 +317,34 @@ impl Tools {
         })))
     }
 
+    /// Builds a read-only handle solely for inspecting tool definitions during offline input
+    /// preparation (`ADR-0015`), never enabling command execution or carrying credentials.
+    pub(crate) fn for_prepare(
+        cwd: &Path,
+        scratch: &Path,
+        env: &BTreeMap<OsString, OsString>,
+        trees: Arc<ProcessTrees>,
+    ) -> io::Result<Self> {
+        let cwd = std::path::absolute(cwd)?;
+        let scratch = std::path::absolute(scratch)?;
+        let roots = vec![FileRoot {
+            path: cwd.clone(),
+            writable: true,
+        }];
+        Ok(Self(Arc::new(Session {
+            files: Arc::new(Files::new(cwd.clone(), env, Some((By::User, &roots)))?),
+            cwd,
+            runs_commands: false,
+            scratch,
+            env: Arc::new(BTreeMap::new()),
+            trees,
+            changes: Arc::default(),
+            todos: Mutex::default(),
+            calls: watch::Sender::default(),
+            leftovers: Mutex::default(),
+        })))
+    }
+
     /// Shares workspace, file scope, write serialization, command policy, scrubbed env and process
     /// trees with a subagent while giving it an independent call lifecycle and leftover pool so
     /// closing one subagent never closes its parent or siblings.

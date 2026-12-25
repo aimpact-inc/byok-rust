@@ -1,4 +1,5 @@
 use super::channel::Audience;
+use super::work::WorkClass;
 use super::{Quote, Refusal, Refused, Said};
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -6,6 +7,7 @@ use serde::{Deserialize, Serialize};
 /// What was asked for. It is written once, except that a turn of the owner that still waits can
 /// take more messages. [`TurnEnd`] says how it ended.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "TurnRaw")]
 pub struct Turn {
     pub id: TurnId,
     pub thread: ThreadId,
@@ -16,7 +18,39 @@ pub struct Turn {
     pub authority: Authority,
     #[serde(default)]
     pub audience: Audience,
+    pub work_class: WorkClass,
     pub source: Source,
+}
+
+#[derive(Deserialize)]
+struct TurnRaw {
+    id: TurnId,
+    thread: ThreadId,
+    root: TurnId,
+    ordinal: u64,
+    authority: Authority,
+    #[serde(default)]
+    audience: Audience,
+    work_class: Option<WorkClass>,
+    source: Source,
+}
+
+impl From<TurnRaw> for Turn {
+    fn from(raw: TurnRaw) -> Self {
+        let work_class = raw
+            .work_class
+            .unwrap_or_else(|| super::work::default_for_source(&raw.source));
+        Self {
+            id: raw.id,
+            thread: raw.thread,
+            root: raw.root,
+            ordinal: raw.ordinal,
+            authority: raw.authority,
+            audience: raw.audience,
+            work_class,
+            source: raw.source,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

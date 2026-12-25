@@ -4,24 +4,36 @@
 //! non-secret file (`web-search`) in the device root tracks the random key-store slot name and
 //! which key stores may hold an entry (matching [`crate::providers`]).
 
+use crate::gateway::{Definition, Grant, GrantHolder, Listed, Permission, Tools};
 use crate::home::DeviceRoot;
 use crate::identity::Secrets;
+use async_trait::async_trait;
 use byok_platform::directory::{Directory, FileVersion, ReplaceError};
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
+use reqwest::Client;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read as _};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
 pub use crate::providers::{KeyState, Place};
 pub use byok_runtime::{
-    MagpieSearch, Protocol, Provider, ProviderKey, SearchFallback, SearchKeys, SearchPoolStrategy,
-    SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, SearcherModel, WebSearch,
+    BYOK_WEB_SEARCH_SERVER, BYOK_WEB_SEARCH_TOOL, MagpieSearch, Protocol, Provider, ProviderKey,
+    SearchCapability, SearchChannelKind, SearchCitation, SearchCostClass, SearchFallback,
+    SearchKeys, SearchPolicy, SearchPoolStrategy, SearchProvenance, SearchQuery, SearchResponse,
+    SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, SearcherModel, ToolCall,
+    WebSearch,
 };
 
 const INDEX_FILE: &str = "web-search";
@@ -473,7 +485,7 @@ fn slot_targets(search: &WebSearch, slot: &str) -> BTreeSet<SlotTarget> {
             }
         }
         SearchRoute::Auto {
-            fallback: SearchFallback::Magpie(_),
+            fallback: SearchFallback::Magpie(_) | SearchFallback::Host,
             ..
         } => {}
     }
@@ -512,7 +524,403 @@ fn validate_policy(search: &WebSearch) -> Result<()> {
             fallback: SearchFallback::Magpie(magpie),
             ..
         } => validate_magpie(magpie),
+        SearchRoute::Auto {
+            fallback: SearchFallback::Host,
+            ..
+        } => Ok(()),
     }
+}
+
+/// Exposes the device-hosted HTTP Search API pool as a read-only MCP tool (`byok_web_search`)
+/// without sending API keys into any child runtime environment (`ADR-0024` §3.2 Channel 3, `I9`).
+pub struct SearchPoolTools {
+    resolved: ResolvedSearch,
+    allow_extra_fee: bool,
+    calls_used: AtomicU32,
+    gate: Option<Arc<dyn Permission>>,
+    grant: (GrantHolder, Grant),
+    client: Client,
+}
+
+impl fmt::Debug for SearchPoolTools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchPoolTools")
+            .field("allow_extra_fee", &self.allow_extra_fee)
+            .field("max_searches", &self.resolved.search.max_searches)
+            .field("has_gate", &self.gate.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SearchPoolTools {
+    /// Wraps a resolved HTTP search pool backend for mounting on [`crate::gateway::Gateway`].
+    /// Returns an error if `resolved` does not declare a tool backend.
+    pub fn new(
+        resolved: ResolvedSearch,
+        allow_extra_fee: bool,
+        gate: Option<Arc<dyn Permission>>,
+    ) -> Result<Self> {
+        let Some(_) = tool_backend(&resolved.search) else {
+            return Err(SearchError::Invalid(
+                "gateway search pool tool requires a tool backend",
+            ));
+        };
+        validate_policy(&resolved.search)?;
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|_| SearchError::Invalid("failed to build search HTTP client"))?;
+        Ok(Self {
+            resolved,
+            allow_extra_fee,
+            calls_used: AtomicU32::new(0),
+            gate,
+            grant: Grant::new(),
+            client,
+        })
+    }
+
+    /// Cost class of one configured tool target.
+    pub fn target_cost_class(target: &SearchToolTarget) -> SearchCostClass {
+        if target.provider == SearchToolProvider::Searxng {
+            return SearchCostClass::SelfHosted;
+        }
+        let endpoint = target
+            .endpoint
+            .as_deref()
+            .or_else(|| target.provider.default_endpoint())
+            .unwrap_or_default();
+        if Url::parse(endpoint).is_ok_and(|url| is_loopback(&url)) {
+            SearchCostClass::SelfHosted
+        } else {
+            SearchCostClass::MeteredApi
+        }
+    }
+
+    fn take_budget(&self) -> std::result::Result<(), String> {
+        let Some(limit) = self.resolved.search.max_searches else {
+            return Ok(());
+        };
+        let mut current = self.calls_used.load(Ordering::SeqCst);
+        loop {
+            if current >= limit {
+                return Err(format!("search limit reached ({limit})"));
+            }
+            match self.calls_used.compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    async fn run_pool(&self, query: &SearchQuery) -> std::result::Result<SearchResponse, String> {
+        let Some(backend) = tool_backend(&self.resolved.search) else {
+            return Err("search tool backend is not configured".into());
+        };
+        let (targets, count_default) = match backend {
+            SearchToolBackend::Single { target, count } => (vec![target], *count),
+            SearchToolBackend::Pool {
+                strategy,
+                providers,
+                count,
+            } => {
+                let mut list: Vec<&SearchToolTarget> = providers.iter().collect();
+                if matches!(strategy, Some(SearchPoolStrategy::Random)) && list.len() > 1 {
+                    let mut raw = [0u8; 8];
+                    if getrandom::fill(&mut raw).is_ok() {
+                        let start = (u64::from_le_bytes(raw) as usize) % list.len();
+                        list.rotate_left(start);
+                    }
+                }
+                (list, *count)
+            }
+        };
+        let count = query.count.or(count_default).unwrap_or(5).clamp(1, 20);
+        let mut last_error = "no permitted search provider available".to_owned();
+        let mut skipped_paid = false;
+        for target in targets {
+            let cost = Self::target_cost_class(target);
+            if cost.may_incur_extra_fee() && !self.allow_extra_fee {
+                skipped_paid = true;
+                continue;
+            }
+            let endpoint = target
+                .endpoint
+                .as_deref()
+                .or_else(|| target.provider.default_endpoint())
+                .unwrap_or_default();
+            if let Err(err) = check_url(endpoint, true) {
+                last_error = err.to_string();
+                continue;
+            }
+            let key = self
+                .resolved
+                .keys
+                .get(target.credential_slot())
+                .and_then(|keys| keys.first())
+                .map(|secret| Zeroizing::new(secret.expose().to_owned()));
+            match execute_tool_target(
+                &self.client,
+                target.provider,
+                endpoint,
+                key.as_ref(),
+                query,
+                count,
+                cost,
+            )
+            .await
+            {
+                Ok(response) => return Ok(response),
+                Err(err) => {
+                    last_error = redact_secrets(&err, self.resolved.keys.secrets());
+                }
+            }
+        }
+        if skipped_paid && last_error == "no permitted search provider available" {
+            return Err("extra fee search is disabled by policy".into());
+        }
+        Err(last_error)
+    }
+}
+
+impl Search {
+    /// Builds a read-only gateway MCP tool wrapping the currently stored HTTP search pool.
+    pub fn tool_server(
+        &self,
+        allow_extra_fee: bool,
+        gate: Option<Arc<dyn Permission>>,
+    ) -> Result<Option<Arc<SearchPoolTools>>> {
+        let Some(resolved) = self.resolve()? else {
+            return Ok(None);
+        };
+        if tool_backend(&resolved.search).is_none() {
+            return Ok(None);
+        }
+        SearchPoolTools::new(resolved, allow_extra_fee, gate).map(|tools| Some(Arc::new(tools)))
+    }
+}
+
+#[async_trait]
+impl Tools for SearchPoolTools {
+    fn listed(&self) -> Listed {
+        let schema = json!({
+            "type": "object",
+            "required": ["query"],
+            "additionalProperties": false,
+            "properties": {
+                "query": { "type": "string", "minLength": 1, "maxLength": 10000 },
+                "count": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "allowedDomains": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+                },
+                "blockedDomains": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+                },
+                "recencyDays": { "type": "integer", "minimum": 1, "maximum": 3650 }
+            }
+        });
+        let Ok(input_schema) = RawValue::from_string(schema.to_string()) else {
+            unreachable!("schema JSON is valid")
+        };
+        let definition = Definition {
+            name: BYOK_WEB_SEARCH_TOOL.into(),
+            description: "Search the public web through the device-configured search API pool \
+                and return source citations with provenance metadata."
+                .into(),
+            input_schema,
+            only_reads: true,
+            is_harmless: true,
+        };
+        Listed::new(BYOK_WEB_SEARCH_SERVER, vec![definition])
+    }
+
+    fn is_for_read_only(&self, tool: &str) -> bool {
+        tool == BYOK_WEB_SEARCH_TOOL
+    }
+
+    async fn call(&self, tool: &str, arguments: &str) -> std::result::Result<String, String> {
+        if tool != BYOK_WEB_SEARCH_TOOL {
+            return Err(format!("unknown search tool `{tool}`"));
+        }
+        let query: SearchQuery = serde_json::from_str(arguments)
+            .map_err(|error| format!("invalid search arguments: {error}"))?;
+        query.validate().map_err(str::to_owned)?;
+        self.take_budget()?;
+        let response = self.run_pool(&query).await?;
+        let payload = json!({
+            "summary": response.summary,
+            "results": response.provenance.citations,
+            "provenance": response.provenance,
+        });
+        serde_json::to_string(&payload).map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait]
+impl Permission for SearchPoolTools {
+    async fn ask(&self, call: &ToolCall) -> std::result::Result<Grant, String> {
+        if let Some(gate) = &self.gate {
+            gate.ask(call).await
+        } else {
+            Ok(self.grant.1.clone())
+        }
+    }
+}
+
+fn tool_backend(search: &WebSearch) -> Option<&SearchToolBackend> {
+    match &search.route {
+        SearchRoute::Tool(backend)
+        | SearchRoute::Auto {
+            fallback: SearchFallback::Tool(backend),
+            ..
+        } => Some(backend),
+        SearchRoute::Native { .. }
+        | SearchRoute::Searcher(_)
+        | SearchRoute::Auto {
+            fallback: SearchFallback::Searcher(_) | SearchFallback::Magpie(_) | SearchFallback::Host,
+            ..
+        } => None,
+    }
+}
+
+async fn execute_tool_target(
+    client: &Client,
+    provider: SearchToolProvider,
+    endpoint: &str,
+    key: Option<&Zeroizing<String>>,
+    query: &SearchQuery,
+    count: u32,
+    cost: SearchCostClass,
+) -> std::result::Result<SearchResponse, String> {
+    let mut request = if matches!(
+        provider,
+        SearchToolProvider::Brave | SearchToolProvider::Searxng
+    ) {
+        let mut req = client.get(endpoint).header(ACCEPT, "application/json");
+        let mut pairs = vec![("q", query.query.clone())];
+        if provider == SearchToolProvider::Searxng {
+            pairs.push(("format", "json".into()));
+        } else {
+            pairs.push(("count", count.to_string()));
+        }
+        req = req.query(&pairs);
+        if let Some(key) = key {
+            if provider == SearchToolProvider::Brave {
+                req = req.header("X-Subscription-Token", key.as_str());
+            } else {
+                req = req.header(AUTHORIZATION, format!("Bearer {}", key.as_str()));
+            }
+        }
+        req
+    } else {
+        let mut body = json!({
+            "query": query.query,
+            "max_results": count,
+        });
+        if !query.allowed_domains.is_empty() {
+            body["include_domains"] = json!(query.allowed_domains);
+        }
+        if !query.blocked_domains.is_empty() {
+            body["exclude_domains"] = json!(query.blocked_domains);
+        }
+        if let Some(days) = query.recency_days {
+            body["days"] = json!(days);
+        }
+        let mut req = client
+            .post(endpoint)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+        if let Some(key) = key {
+            req = req.header(AUTHORIZATION, format!("Bearer {}", key.as_str()));
+        }
+        req
+    };
+    let _ = &mut request;
+    let response = request
+        .send()
+        .await
+        .map_err(|_| "search provider request failed".to_owned())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("search provider returned HTTP {}", status.as_u16()));
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|_| "failed to read search response".to_owned())?;
+    if body.len() > 1024 * 1024 {
+        return Err("search response exceeded 1 MiB limit".into());
+    }
+    let parsed: Value = serde_json::from_slice(&body)
+        .map_err(|_| "invalid JSON from search provider".to_owned())?;
+    let secret = key.map(|value| value.as_str()).unwrap_or("");
+    let raw_items = parsed["results"]
+        .as_array()
+        .or_else(|| parsed["web"]["results"].as_array())
+        .or_else(|| parsed["data"].as_array());
+    let citations = raw_items
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let url = item["url"].as_str()?;
+            let parsed_url = Url::parse(url).ok()?;
+            if !matches!(parsed_url.scheme(), "https" | "http")
+                || !parsed_url.username().is_empty()
+                || parsed_url.password().is_some()
+                || (!secret.is_empty() && url.contains(secret))
+            {
+                return None;
+            }
+            let text = |key: &str| {
+                item[key]
+                    .as_str()
+                    .map(|value| redact_secrets(value, std::iter::once(secret)))
+            };
+            Some(SearchCitation {
+                url: parsed_url.to_string(),
+                title: text("title"),
+                snippet: text("content")
+                    .or_else(|| text("snippet"))
+                    .or_else(|| text("description")),
+                published_at: text("published_date").or_else(|| text("publishedAt")),
+            })
+        })
+        .take(count as usize)
+        .collect();
+    Ok(SearchResponse {
+        summary: parsed["answer"]
+            .as_str()
+            .map(|value| redact_secrets(value, std::iter::once(secret))),
+        provenance: SearchProvenance {
+            channel: SearchChannelKind::HttpPool,
+            extra_fee_possible: cost.may_incur_extra_fee(),
+            degraded_from: None,
+            degraded_reason: None,
+            citations,
+        },
+    })
+}
+
+fn redact_secrets<'a>(text: &str, secrets: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[redacted]");
+        }
+    }
+    let end = out.floor_char_boundary(4096);
+    out[..end].to_owned()
 }
 
 fn validate_tool_backend(backend: &SearchToolBackend) -> Result<()> {

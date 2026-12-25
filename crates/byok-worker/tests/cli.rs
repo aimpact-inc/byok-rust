@@ -311,6 +311,7 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
             Event::Text { .. }
             | Event::ToolStarted { .. }
             | Event::Usage { .. }
+            | Event::RateLimits(_)
             | Event::TurnEnded(_) => None,
         });
         assert_eq!(ended, Some(failed), "{events:?}");

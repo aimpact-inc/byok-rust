@@ -16,6 +16,9 @@ const LOOK: &str = "mcp__host__look";
 
 pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let args: Vec<_> = args.collect();
+    if args.first().is_some_and(|mode| mode == "prepare") {
+        return run_prepare(&args);
+    }
     let file = args.iter().position(|arg| arg == "--host-config").unwrap() + 1;
     let config: Value = serde_json::from_slice(&fs::read(&args[file]).unwrap()).unwrap();
     let mut key = String::new();
@@ -72,10 +75,14 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         key,
         search_keys,
         active_tools: Vec::new(),
+        configured_tools: json!([]),
+        seeded_history: Vec::new(),
         pending: fs::read(&left).map_or(json!([]), |left| serde_json::from_slice(&left).unwrap()),
         turn: left.exists().then(|| "old".to_owned()),
         left,
         prompt: String::new(),
+        raw_prompt: String::new(),
+        expected_digest: None,
         turns: 0,
         open: 0,
         pending_tools: BTreeMap::new(),
@@ -84,10 +91,11 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         post_tool_text: None,
         results: BTreeMap::new(),
     };
-    let stage = crate::stage();
-    let mut heard = if is_subagent {
+    let is_probe = config["model"] == "probe";
+    let mut heard = if is_subagent || is_probe {
         None
     } else {
+        let stage = crate::stage();
         crate::stage::note(&stage, INSTRUCTIONS, &config["systemPrompt"].to_string());
         Some(
             File::options()
@@ -107,6 +115,58 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_prepare(args: &[std::ffi::OsString]) -> ExitCode {
+    assert!(
+        !args.iter().any(
+            |arg| arg == "--rpc-startup-credential" || arg == "--rpc-startup-search-credential"
+        )
+    );
+    let file = args.iter().position(|arg| arg == "--host-config").unwrap() + 1;
+    let config: Value = serde_json::from_slice(&fs::read(&args[file]).unwrap()).unwrap();
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line).unwrap();
+    let msg: Value = serde_json::from_str(&line).unwrap();
+    let tools = msg.get("tools").cloned().unwrap_or_else(|| json!([]));
+    let history = msg.get("history").cloned().unwrap_or_else(|| json!([]));
+    let message = msg["message"].as_str().unwrap_or_default();
+    let body = synthetic_prepare_body(&config, &tools, &history, message);
+    say(&json!({
+        "type": "prepared_request",
+        "protocol": "rpi",
+        "version": 1,
+        "contractVersion": 1,
+        "bodySha256": sha256_hex(&body),
+        "bodyBytes": body.len() as u64,
+    }));
+    ExitCode::SUCCESS
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn synthetic_prepare_body(
+    config: &Value,
+    tools: &Value,
+    history: &Value,
+    message: &str,
+) -> Vec<u8> {
+    json!({
+        "model": config["model"],
+        "systemPrompt": config["systemPrompt"],
+        "tools": tools,
+        "history": history,
+        "message": message,
+    })
+    .to_string()
+    .into_bytes()
+}
+
 fn say(frame: &Value) {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{frame}").unwrap();
@@ -120,11 +180,15 @@ struct Pi {
     key: String,
     search_keys: serde_json::Map<String, Value>,
     active_tools: Vec<String>,
+    configured_tools: Value,
+    seeded_history: Vec<Value>,
     /// The calls without a result, as in the file that an earlier process left.
     pending: Value,
     left: PathBuf,
     turn: Option<String>,
     prompt: String,
+    raw_prompt: String,
+    expected_digest: Option<String>,
     turns: usize,
     /// How many calls run.
     open: usize,
@@ -145,6 +209,7 @@ impl Pi {
         let data = match kind {
             "get_state" => json!({"turnId": self.turn, "pendingOperations": self.pending}),
             "configure_external_tools" => {
+                self.configured_tools = frame["tools"].clone();
                 let tools = frame["tools"].as_array().unwrap().iter();
                 let mut names: Vec<_> = tools
                     .map(|tool| tool["name"].as_str().unwrap().to_owned())
@@ -153,10 +218,21 @@ impl Pi {
                 self.active_tools = names.clone();
                 json!({"activeTools": names})
             }
+            "seed_history" => {
+                assert!(self.turns == 0 && self.seeded_history.is_empty());
+                let messages = frame["messages"].as_array().unwrap().clone();
+                let count = messages.len();
+                self.seeded_history = messages;
+                json!({"seeded": count})
+            }
             "prompt" => {
                 self.turns += 1;
                 self.turn = Some(format!("turn-{}", self.turns));
                 let prompt = frame["message"].as_str().unwrap();
+                self.raw_prompt = prompt.to_owned();
+                self.expected_digest = frame["expectedRequestBodySha256"]
+                    .as_str()
+                    .map(str::to_owned);
                 // An order in a longer text looks as it does for the model of the tests.
                 let order = prompt.rsplit_once("[[").map(|(_, rest)| rest);
                 let order = order.and_then(|rest| Some(rest.split_once("]]")?.0));
@@ -257,9 +333,37 @@ impl Pi {
     fn begin(&mut self) {
         let user = json!({"role": "user", "content": self.prompt});
         say(&json!({"type": "message_end", "turnId": self.turn, "message": user}));
+        if let Some(expected) = self.expected_digest.take() {
+            let body = synthetic_prepare_body(
+                &self.config,
+                &self.configured_tools,
+                &Value::Array(self.seeded_history.clone()),
+                &self.raw_prompt,
+            );
+            let actual = sha256_hex(&body);
+            if actual != expected {
+                self.settle_with_failure(
+                    "failed",
+                    Some("request body SHA-256 mismatch"),
+                    Some(&json!({"kind": "request_digest_mismatch"})),
+                );
+                return;
+            }
+        }
         let prompt = self.prompt.clone();
         let (verb, rest) = prompt.split_once(' ').unwrap_or((&prompt, ""));
         match verb {
+            "rate_limits" => {
+                let limits: Value = serde_json::from_str(rest).unwrap();
+                say(&json!({
+                    "type": "request_usage",
+                    "turnId": self.turn,
+                    "usage": {"input": 10, "output": 2},
+                    "rateLimits": limits,
+                }));
+                self.write("ok");
+                self.settle("completed", None);
+            }
             "say" => {
                 self.write(&rest.replace("(key)", &self.key));
                 self.settle("completed", None);
@@ -276,6 +380,7 @@ impl Pi {
                     "hasSkills": self.config["skills"].as_array().is_some_and(|s| !s.is_empty()),
                     "systemPrompt": self.config["systemPrompt"],
                     "activeTools": self.active_tools,
+                    "seededHistory": self.seeded_history,
                     "hasKey": self.has_key && !self.key.is_empty(),
                     "hasSearchKeys": self.has_search_keys || !self.search_keys.is_empty(),
                 });
