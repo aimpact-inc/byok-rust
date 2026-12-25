@@ -14,6 +14,7 @@ pub mod identity;
 pub mod images;
 pub mod mailbox;
 pub mod memory;
+pub mod pace;
 pub mod plugins;
 pub mod profiles;
 pub mod providers;
