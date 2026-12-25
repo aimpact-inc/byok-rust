@@ -2,19 +2,21 @@
 
 ## 决定
 
-owner 在 2026-12-24 定下。
+owner 在 2026-12-24 定下，并在 2026-12-25 补充兼容说明。
 
-1. 插件是一个文件夹，格式照公开的 [Agent Plugins 1.1.0](https://agent-plugins.org/specification)，不自己定一份，也不加 byok 专用的字段。TS 版在 2026-12-23 已经这样做，并放弃了自己的 `byok.plugin.json`（[byok-sdk#3400](https://github.com/aimpact-inc/byok-sdk/issues/3400)）。
+1. 插件是一个文件夹，格式优先照公开的 [Agent Plugins 1.1.0](https://agent-plugins.org/specification)，不自己定一份，也不加 byok 专用的字段。根 `plugin.json` 的 `$schema` 可以省略；如果写了，仍必须等于 `https://agent-plugins.org/schemas/1.1.0/plugin.schema.json`。TS 版在 2026-12-23 已经这样做，并放弃了自己的 `byok.plugin.json`（[byok-sdk#3400](https://github.com/aimpact-inc/byok-sdk/issues/3400)）。
+
+   根 `plugin.json` 不存在时，依次检查 `.claude-plugin/plugin.json`、`.codex-plugin/plugin.json` 和 `.cursor-plugin/plugin.json`。优先级更高的 manifest 存在但无效或越界时直接失败，不回退到下一个目录。
 2. 包里能有三样东西，都可以缺后两样：
 
    | 文件 | 内容 |
    | --- | --- |
-   | `plugin.json` | 名字、版本、说明、作者。必填的只有 `$schema` 和 `name` |
-   | `skills/<名字>/SKILL.md` | 技能，格式照 [Agent Skills](https://agentskills.io/specification) |
-   | `mcp.json` | 要用的 MCP server |
+   | `plugin.json`（或 `.claude-plugin/`、`.codex-plugin/`、`.cursor-plugin/` 下的 `plugin.json`） | 名字、版本、说明、作者。必填只有 `name`；`$schema` 可选（写时须为 1.1.0） |
+   | `skills/<名字>/SKILL.md`（vendor manifest 可用 `skills` 指定相对路径） | 技能，格式照 [Agent Skills](https://agentskills.io/specification) |
+   | `mcp.json`（vendor manifest 也认 `.mcp.json` 或内联 `mcpServers`） | 要用的 MCP server |
 
-   标准里的 `hooks.json` 不加载，只报告。
-3. 插件的 MCP server 先只收远端的（`streamable-http`）。`stdio` 和旧的 `sse` 报告为不支持，包里其他的照装。产品自带的和用户自己在设置里加的 stdio server 不受影响，仍由 M4-6 启动。
+   `hooks.json`、`hooks/hooks.json` 和 vendor manifest 里的 `hooks` 字段都不加载，只报告。vendor manifest 里其他未知元数据字段会被忽略，不授予任何权限；`byok` 和 `permissions` 字段仍然拒绝。
+3. 插件的 MCP server 先只收远端的（`streamable-http`；vendor 布局里把 `"type": "http"` 按 `streamable-http` 处理）。`stdio` 和旧的 `sse` 报告为不支持，包里其他的照装。产品自带的和用户自己在设置里加的 stdio server 不受影响，仍由 M4-6 启动。
 4. 装插件不等于授权。设备有一份允许名单：名单上的工具直接跑，不在上面的先问用户。刚装的插件没有一个工具在名单上。工具自称只读不算数：它照样要问，只读的主对话也拿不到它。用户按地址添加的 server 用同一份名单。
 5. 确认卡上有三个选择：允许这一次、一直允许、拒绝这一次。“一直允许”就是把这个工具加进名单，以后不管参数是什么都不再问；在设置里可以从名单上拿掉。只有用户能改名单，Host 不能经 wire 加。少了“一直允许”，定时任务这类没有人看着的任务会停在询问上：等的时间算在这次调用里，到了时间就失败（网关默认 120 秒）。
 6. 名单上的一项是 server 的地址加工具名。地址变了就不再算数，重新问。删掉插件时，它在名单上的工具、登录和 key 一起删。
@@ -53,7 +55,7 @@ equity-research/
 - 名单不看参数。一个工具上了名单，模型给它什么内容都会发给那个 server。
 - 不收 stdio 不等于不跑插件的代码：技能可以带脚本，agent 会用自己的命令工具去跑，受的是命令的权限，不是第 4 条。
 - Codex 的用户设了 `approval_policy = on-request` 时，没有说明只读或无害的工具会被 Codex 拒绝，插件的工具正是这样。TS 版靠 `default_tools_approval_mode` 解决（[byok-sdk#3474](https://github.com/aimpact-inc/byok-sdk/issues/3474)），`oar` 还带不上它。
-- Claude Code 有自己的目录和文件名（`.claude-plugin/plugin.json`、`.mcp.json`），也不在标准的[兼容名单](https://agent-plugins.org/compatible-clients)里。只为它写的插件不能直接装。byok 自己读包，所以装好的插件在 Claude Code 里跑任务时照样能用。
+- Claude Code、Codex 和 Cursor 各自有目录布局（`.claude-plugin/plugin.json` + `.mcp.json`、`.codex-plugin/plugin.json`、`.cursor-plugin/plugin.json`），不在标准的[兼容名单](https://agent-plugins.org/compatible-clients)内也照样按上述规则读取；但各家专有的 hooks、agents、commands 等字段不会执行，只保留技能和受支持的远端 MCP server。
 
 ## 理由
 
