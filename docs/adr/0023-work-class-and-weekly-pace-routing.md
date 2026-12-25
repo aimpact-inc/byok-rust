@@ -8,7 +8,7 @@
 
 多订阅与多包月 API 套餐用户普遍同时持有多个按周/月重置的账号，但当前代码存在三项障碍，无法直接实施安全的多账号弹性调度：
 
-1. **底层多账号尚未落地**：`crates/byok-device/src/runtimes.rs:329-331` 当前直接拒绝 `target.account.is_some()`，且 `runtimes.rs:458` 固定上报 `accounts: None`。在 `M4-13` 完成隔离配置目录与真实账号切换之前，任何跨账号路由都无底层支撑。
+1. **账号选择与执行隔离**。设备已有 `Accounts` 和 `Runtimes::with_accounts`。只有已接入账号库、声明支持且通过 M4-13 验收的执行路径才可参与调度。
 2. **`Lane::Background` 语义混杂，不能表达弹性任务**：`crates/byok-bot-collaboration/src/rules/thread.rs:138-143` 仅定义了 `Lane::{Foreground, Background}`；`crates/byok-bot-collaboration/src/rules/deed.rs:254`（`Deed::Open`）、`deed.rs:268`（`Deed::Message`）与 `deed.rs:298`（`Deed::Forward`）把主对话派发的必要子任务全部标为 `Lane::Background`，而 `crates/byok-bot-collaboration/src/rules/report.rs:169` 回报主线程时又切回 `Lane::Foreground`。若直接用 `Lane::Background` 判断能否挂起或限流，会误杀用户正等待结果的必要子任务。
 3. **缺少调用前的零额外费用硬门控**：部分订阅或套餐在额度越界后会自动进入按量超额计费。响应头里的超额标记只在**事后**到达，无法阻止跨界的第一笔请求产生费用。
 
@@ -16,7 +16,7 @@
 
 本 ADR 仅在满足以下 `M4-13` 验收条件后进入实施：
 
-1. `byok-device` 托管各 CLI 的隔离配置目录（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`）与多 API/Plan Profile，去掉 `runtimes.rs:329` 对 `target.account` 的无条件拒绝并上报真实 `accounts`。
+1. `byok-device` 隔离每个 CLI 账号目录，按真实能力上报 `accounts`。指定账号不可用时明确拒绝，重登探测失败保留已有账号和目录，绝不改用默认账号。
 2. `byok-device` 按账号提供带时间戳与新鲜度的只读额度快照（`AccountCapacitySnapshot`），OAuth Token 字节始终不出 `byok-worker`（`I9`、`ADR-0066 D8.1`）。
 3. 现有 `Thread.account: Option<Account>`（`crates/byok-bot-collaboration/src/rules/thread.rs:45`）继续作为会话粘性载体工作。
 
@@ -84,7 +84,9 @@ Admit(task, account) =
 | `Capacity` | `byok-device` | 账号可用态、冷却期、短窗口限速阀、周期剩余额度快照 | 换同桶/更优可用账号或延后排队（不误报永久失败） |
 | `CostConstraint` | `byok-device`（前置硬门控） | `allow_overage` 策略 × 服务商超额计费状态 × 安全边际 | **Fail-closed 挂起**（`CostGateBlocked`），绝不冒险发送首笔可能超额的请求 |
 
-依赖方向守卫：`byok-bot-collaboration` 不依赖 `byok-device`（`architecture.toml`）。`Authorization × Necessity × RootBudget` 在 `byok-bot-collaboration` 判定，`Capacity × CostConstraint` 在 `byok-device` 调用前强制复核（唯一真源），防止调度与执行之间出现 TOCTOU 竞争窗口。
+协作层判定前三项，设备在实际调用前复核容量与费用。选址先于生成绑定账号的 offer，设备只验证已选账号。若复核失败，显式返回阻塞原因，由 Host 重新选址并按账号变更规则重建会话。Worker 不自行换号。
+
+同进程部署由产品在选址时绑定任务类别、允许的账号和费用约束。远程设备需有可验证、绑定到本次工作的同等策略来源。wire v9 只传 `target.account` 不能证明费用授权。无法获取完整策略时不启用该路由，禁止从 `Lane`、模型文本或账号名推断。
 
 ### 4.3 零额外费用前置硬门控
 
@@ -102,7 +104,7 @@ pub enum OverageBilling {
 
 pub enum QuotaKnowledge {
     Known {
-        cycle_remaining: f64,       // 归一化的周期剩余单位（与 estimated_cost 同量纲）
+        cycle_remaining: u64,       // 套餐定义的最小计量单位，与预扣量一致
         cycle_reset_at: u64,
         observed_at: u64,
         max_age_ms: u64,
@@ -111,15 +113,18 @@ pub enum QuotaKnowledge {
 }
 ```
 
-前置放行条件（满足其一才放行，否则 **fail-closed 挂起**）：
+对受配速管理的账号，先判定容量，再判定费用。每个请求（含重试、工具子调用和改道）必须同时通过两项检查。直连按量 API 的普通请求不因限流窗口尚有余量而获得免费资格。
 
-1. `overage == OverageBilling::ConfirmedDisabled` 且账号未处于硬停机/冷却态；**或**
-2. `overage` 非 `ConfirmedDisabled`，**且** `quota` 为 `Known` 且未过期（`now - observed_at <= max_age_ms`），**且** `cycle_remaining >= estimated_request_cost + safety_margin(work_class)`。
+| 调用前的证据 | 禁止额外费用 | 已明确允许该项费用 |
+| --- | --- | --- |
+| 周期额度未知、过期、已重置未刷新、扣除在途预留后不足安全边际，或处于冷却 | 挂起 | 挂起 |
+| 额度有效且充足，服务商确认该请求在套餐内且超额计费已关闭 | 放行 | 放行 |
+| 额度有效且充足，超额计费开启 | 仅有下述硬上限证明才放行 | 在授权预算内放行 |
+| 额度有效且充足，计费状态未知 | 挂起 | 在授权明确覆盖该计费方式且预算可执行时放行，否则挂起 |
 
-硬约束：
-- `safety_margin` 按设备配置设定（`Backlog > Maintenance > Verification > Required`），并随并发在途请求预扣（in-flight reservation），避免 N 个并发请求同时读到同一份剩余额度一起击穿边界。
-- 一旦响应头出现超额/接近上限信号，立即刷新该账号状态为 `Exhausted` 或 `Unknown` 并中止后续准入；**但这只是事后止损，不能替代上述前置硬门控**。
-- 当所有允许账号均被零额外费用门控拦截时，返回可区分的阻塞原因（`NoEligibleZeroFeeAccount`），不得静默退回按量 API 账户，也不得把 `allow_overage` 隐式翻转为 `true`。
+硬上限证明要求服务商强制执行整次调用的最大扣量，且共享额度池的全部并发消费都计入同一项原子预留，或服务商提供等效的免费额度保留。按同一单位检查 `remaining - reserved >= maximum_charge + margin`，同事务预扣。未覆盖其他客户端、无法限制多轮 CLI 的总消耗或缺少上限时，证明不成立。估算只用于排序和容量规划。
+
+响应后按实际扣量结算一次。明确未发出才可释放全部预留。超时、重启或结果未知时保留占用，直至权威对账。新快照与已结算请求不得重复扣减。若所有授权账号均不满足零费用条件，返回 `NoEligibleZeroFeeAccount`，不得切换到按量账户或修改用户授权。
 
 ### 4.4 `PaceDrain` 周/月配速主轴、短窗口限速阀与分桶粘性
 
@@ -170,16 +175,21 @@ pub enum PaceBucket {
 
 ### 4.5 `Access::Api` 套餐与直连 API 的额度采集路径
 
-直连 API 与以独立 API Key 分发的包月 Coding Plan 的剩余额度与重置窗口位于模型 HTTP 响应头中，只有 `pi-runtime` 能观测到。由 `pi-runtime` 在 `request_usage`（`src/usage.rs:354-367`，跟踪于 [pi-runtime#42](https://github.com/aimpact-inc/pi-runtime/issues/42)）透传标准化的脱敏限流/配额响应头快照（如 `rateLimits`），经 `byok-worker` 汇入 `byok-device` 的 `AccountCapacitySnapshot`，与 `oar` CLI 的 `account_usage` 共用同一套 `PaceDrain` 判定。`pi-runtime` 内部不保存任何配速策略、分桶状态或账户选择逻辑。
+对 `Access::Api`，由 `pi-runtime` 在 `request_usage` 中提供可选的脱敏观测值（[pi-runtime#42](https://github.com/aimpact-inc/pi-runtime/issues/42)）。Worker 保留来源、计量单位、额度池、窗口类别、观测时刻和重置时刻。设备区分两类数据。
+
+- RPM、TPM、突发窗口和 `Retry-After` 只用于短期限流。剩余请求数不能换算成套餐余额。
+- 只有能证明所属账号或共享池、周期和计费单位的套餐数据才能更新周期余额。缺项、过期或单位不一致时保持未知。普通直连 API 不自动加入套餐池。
+
+`request_usage` 是调用后的证据。首次准入必须已有独立的有效快照，不得为探测额度先发送模型请求。
 
 ### 4.6 设备配置边界（无 SDK 硬编码）
 
 `PaceConfig` 存放在 `byok-device` 本地配置（非密钥，与 `ADR-0066` 账号配置分离），包含：
 
-- 每个账号/套餐 profile 的 `cycle_duration_ms`、`overage_billing` 声明、`quota_max_age_ms`；
+- 周期时长、快照有效期上限和额度池标识。关闭超额计费一项只能来自有效的服务商证据，本地配置不得自行宣称 `ConfirmedDisabled`。
 - 按 `WorkClass` 的 `min_pace_ratio`、`safety_margin_fraction`、`allow_overage`（默认 `false`）；
 - 分桶边界与迟滞回差 `hysteresis`；
-- 默认并发预扣估算规则（`estimated_cost`）。
+- 仅供排序用的成本估计。调用上限按 §4.3 验证。
 
 任何缺失配置项的账号一律按 `OverageBilling::Unknown` 与 `QuotaKnowledge::Unknown` 处理（fail-closed）。
 
@@ -201,7 +211,8 @@ pub enum PaceBucket {
    - `Source::Reports` 保留 `root.work_class`；
    - `Source::Dream` 固定 `Maintenance`，且在余量 `100%` 富余时未启用 `Dream` 仍绝不触发。
 2. **零额外费用前置硬门控穷举测试（`byok-device`）**：
-   - `OverageBilling::{ConfirmedDisabled, Enabled, Unknown} × QuotaKnowledge::{KnownFreshAboveMargin, KnownFreshBelowMargin, KnownStale, Unknown} × allow_overage::{false, true}` 全矩阵断言（重点验证 `Unknown` 与 `KnownStale` 与 `BelowMargin` 在 `allow_overage == false` 时全部 fail-closed）；
+   - 穷举 §4.3 的计费状态、额度新鲜度和余量、用户授权及硬上限证明。无有效容量一律拒绝。禁止额外费用时，计费未知一律拒绝。超额开启且只有估算值时，即使余量 10、估算 8、边际 2，也不能发送可能扣 11 的请求。
+   - 仅回传 RPM、TPM、重试时间或单位不明的窗口时，断言周期额度仍未知，首次请求数为零。
    - 并发预扣测试：remaining 仅够 1 次请求时，并发 2 个请求只有 1 个放行、第 2 个挂起。
 3. **`PaceDrain` 与粘性测试（`byok-device`）**：
    - 两个都健康且即将重置不同的账号，弹性任务优先选 `pace_ratio` 更高且更早重置者；
@@ -210,7 +221,7 @@ pub enum PaceBucket {
 
 ## 7. 没有选
 
-- **在 `M4-13` 之前先上线跨账号路由**：`runtimes.rs:329` 直接拒绝 `target.account`，没有底层隔离目录就无法验证与上线。
+- **未验证账号隔离就启用跨账号路由**。需先验收真实登录、重登、账号选择和不可用账号拒绝。
 - **直接用 `Lane::Background` 表示可挂起弹性任务**：会把 `deed.rs:254/268/298` 中用户主对话派发的必要子任务误挂起。
 - **依赖响应头的事后超额标记来做零额外费用控制**：第一笔越界请求本身就会计费，事后拦截无法防止首笔扣费。
 - **把具体套餐公式、窗口秒数和权重写进 SDK 常量**：厂商策略变化快，且硬编码违反 `AGENTS.md` 第 4 条。
@@ -219,6 +230,6 @@ pub enum PaceBucket {
 
 ## 8. 代价与限制
 
-- 多账号额度快照依赖各厂商 CLI / API 的可见额度接口；若某账号不暴露剩余额度且未确认关闭超额计费，则零额外费用门控会保守挂起弹性任务（用户需显式确认关闭超额计费或允许按量）。
-- 并发在途预扣采用保守估算值（`estimated_request_cost`），可能在高并发临界处提前留出少量未用完余量，换取零首笔超额风险。
+- 新账号若没有权威周期快照，无法参与配速调度。用户可继续使用已配置的普通执行路径，调度器不得自动切换。
+- 结果未知时保留额度可能使任务暂时排队，直到服务商确认实际用量。
 - 在同一可用桶内维持粘性意味着不会瞬时榨干全账号池的微小差额，换取会话连贯与 Prompt Cache 命中率。

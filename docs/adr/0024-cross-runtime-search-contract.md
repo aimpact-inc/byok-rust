@@ -97,11 +97,18 @@ pub struct SearchProvenance {
 
 1. **为什么合规**：OpenAI 官方允许第三方 Coding Agent 使用 ChatGPT OAuth 且开源了 `codex-rs`。本通道严格复用 `oar` 托管的隔离 `CODEX_HOME`，不建立第二套 OAuth 登录器或独立 refresh token 存储，避免旋转 Refresh Token 双端互踢（`refresh_token_reused`）。
 2. **串行化刷新保护**：`byok-worker` 针对每个 `CODEX_HOME` 路径持有单飞锁（mutex / 文件锁），确保并发委派与正常 `codex` 会话不并发刷新同一份凭据。
-3. **快路径与自动降级链**：
-   - **Fast-path（零模型轮次）**：`byok-worker` 调用 `codex-rs` 的 `web.run`（`/alpha/search`）执行只读网页检索；因 `/alpha/search` 属非 SemVer 内部路径，**明确声明为可降级快路径，不作永久 SLA 承诺**。
-   - **一级降级**：一旦快路径返回 `404` / `4xx` / 响应结构不匹配 / 超时，自动降级为 `oar` 官方 `codex` CLI 只读单轮 `web_search`（沿用 `cli.rs:158-168` 的 `OAR_CODEX_SANDBOX=read-only` 且关闭 `shell_tool` / `plugins` / `apps`），并在 `SearchProvenance` 记录 `degraded_from = DelegatedNative` 与原因。
-   - **二级降级**：若 `codex` CLI 亦不可用、未登录或额度门控拦截（[ADR-0023](0023-work-class-and-weekly-pace-routing.md) §4.3），按 `SearchPolicy.allow_extra_fee` 决定是否继续回退至通道 ③ 或通道 ④；若 `allow_extra_fee == false`，立即返回明确的不可用错误，绝不越界扣费。
-4. **零 Token 泄露与 `pi-runtime` `Mode::Host` 桥接**：本机网关与 `pi-runtime` 只接收结构化检索结果与 `SearchProvenance`，绝不接触 ChatGPT access/refresh token 字节；`pi-runtime` 自身仍保持 `subscription = false`。内置 `pi-runtime` 通过其已有的 `Host search`（`"fallback": {"type": "host"}`，`pi-runtime/src/external_tools.rs:285`）配合 `byok-runtime` 新增 `SearchFallback::Host`（`crates/byok-runtime/src/lib.rs:599-603`）接入本通道，既由 `pi-runtime` 合法持有保留名 `web_search`（`web_fetch.rs:43`）与 `sources` 引用账本，又保持 `pi-runtime` 100% 零 OAuth；过滤参数 `count / allowedDomains / blockedDomains / recencyDays` 的 `Mode::Host` 暴露与透传见 [pi-runtime#41](https://github.com/aimpact-inc/pi-runtime/issues/41)（补齐 `pi-runtime/src/search/tools.rs:38-57`）。TS 版在 M5 阶段 0 移除 `pi-rpc-host.ts:28` 遗留的 `'pi-auth-store'` 凭据源，并按 `ADR-0007` 对齐本搜索契约。
+3. **按失败原因处理**。原生检索受委派许可、账号、数据去向、过滤条件、预算和费用约束。下表同时适用于首次调用和后续候选。每次实际发送计入调用上限。
+
+   | 结果 | 处理 |
+   | --- | --- |
+   | 明确不支持该能力，例如适配器确认端点不存在 | 允许尝试一次已授权的只读 CLI 检索。仅当该能力也不可用且 `allow_extra_fee` 为真，才可考虑用户已选的 ③/④ |
+   | 参数错误（400、422）、无法保留查询条件 | 返回参数或能力错误，不删参数重试 |
+   | 身份或权限拒绝（401、403） | 立即停止并报告原错误，不换账号或通道 |
+   | 限流（429） | 记录对应范围的冷却和可用的重试时间，当前调用返回限流 |
+   | 超时、响应不完整、非预期格式、原因不明的 404 或其他错误 | 返回明确错误，不重复提交，不推断未计费 |
+
+   HTTP 状态码本身不能证明能力缺失。候选必须重新通过 `SearchPolicy`、用户授权和 [ADR-0023](0023-work-class-and-weekly-pace-routing.md) §4.3 的适用费用检查，保持查询、域名、时效、结果数和引用要求。取消、额度不足或没有符合要求的候选时停止。记录实际通道、费用属性和脱敏后的改道原因。
+4. **零 Token 泄露与 `pi-runtime` `Mode::Host` 桥接**：本机网关与 `pi-runtime` 只接收结构化检索结果与 `SearchProvenance`，绝不接触 ChatGPT access/refresh token 字节；`pi-runtime` 自身仍保持 `subscription = false`。内置 `pi-runtime` 通过其已有的 `Host search`（`"fallback": {"type": "host"}`，`pi-runtime/src/external_tools.rs:285`）配合 `byok-runtime` 新增 `SearchFallback::Host`（`crates/byok-runtime/src/lib.rs:599-603`）接入本通道，既由 `pi-runtime` 合法持有保留名 `web_search`（`web_fetch.rs:43`）与 `sources` 引用账本，又保持 `pi-runtime` 100% 零 OAuth；过滤参数 `count / allowedDomains / blockedDomains / recencyDays` 的 `Mode::Host` 暴露与透传见 [pi-runtime#41](https://github.com/aimpact-inc/pi-runtime/issues/41)（补齐 `pi-runtime/src/search/tools.rs:38-57`）。TS 凭据来源的迁移按 [M5](../plan.md) 单独验收。
 
 #### 通道 ③ 细则：向非 `pi` Runtime 暴露只读工具
 
@@ -138,9 +145,9 @@ pub struct SearchProvenance {
    - 断言 `pi.rs` 的 `Descriptor.subscription == false`，拒绝向 `Access::Api` 槽位注入 OAuth 凭据；
    - 断言通道 ② 响应结构、日志与网关 IPC 帧中不包含任何 Token 字节（`I9`）。
 2. **通道 ② 降级链测试（真实或本地 mock HTTP + CLI harness）**：
-   - `web.run` 返回 `404`、`422`、非 JSON 或超时 → 自动降级至 `oar` `codex` CLI 只读单轮 `web_search`，`SearchProvenance.degraded_from == Some(DelegatedNative)`；
-   - `codex` CLI 也失败且 `allow_extra_fee == false` → 返回明确不可用错误，**断言通道 ③/④ 调用计数为 `0`**；
-   - `allow_extra_fee == true` → 才允许回退至通道 ③/④；
+   - 确认能力缺失且授权、预算和过滤能力满足时，CLI 只调用一次，检验全部过滤条件与 `SearchProvenance`。仅返回 404、400、422、401、403、429、超时或无效响应时，其他通道调用数为零。429 另验冷却范围。
+   - CLI 确认能力缺失且 `allow_extra_fee == false` 时返回不可用，③/④ 调用数为零。
+   - 即使允许额外费用，未授权的通道、无法保持过滤条件或超预算的候选调用数仍为零。成功时核对实际来源和费用标记。
    - 并发 2 次通道 ② 委派共用同一 `CODEX_HOME` 时按单飞锁串行化刷新。
 3. **通道 ③ 跨 Runtime 与安全测试**：
    - 构造无原生搜索但 `mcp_servers: true` 的测试 runtime，验证可调用只读 HTTP 搜索池工具且 Key 不出现在子进程环境或输出；
@@ -163,5 +170,5 @@ pub struct SearchProvenance {
 ## 7. 代价与限制
 
 - 未登录 ChatGPT 账号且未启用原生检索的 `pi-runtime`，在放弃 Claude / Antigravity 跨进程 OAuth 代搜后，必须依赖用户自配的 HTTP Search API 池（通道 ③）或显式 API-Key 小模型代搜（通道 ④）。
-- 通道 ② 在 `web.run` 上游变动触发 `404/4xx` 时会回退到 `codex` CLI 只读单轮 `web_search`，延迟与模型轮次开销高于零轮次快路径。
+- 能力缺失时改用已授权的 CLI 可能增加模型调用。结果未知时保留错误和预算占用，避免重复提交。
 - 扩展 `byok-runtime` 的 `SearchCapability` 与调整 `runtimes.rs` `host_approves` 行为属于公开契约演进，实施 PR 需同步更新 `api.tsv`。
