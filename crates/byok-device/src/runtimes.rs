@@ -235,6 +235,16 @@ impl Runtimes {
         Ok(self.with_accounts(Arc::new(accounts)))
     }
 
+    /// Returns the attached multi-account store, if any.
+    pub fn accounts(&self) -> Option<&Arc<Accounts>> {
+        self.accounts.as_ref()
+    }
+
+    /// Returns the configured runtime candidates in selection order.
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+
     /// Returns the first configured candidate that supports `ADR-0015` input preparation.
     pub fn preparer(&self) -> Option<&Candidate> {
         self.candidates

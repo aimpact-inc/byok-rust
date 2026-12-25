@@ -737,6 +737,13 @@ async fn multi_account_routes_isolated_env_fails_closed_and_projects_hello() {
     // Without `.with_accounts(...)`, hello does not advertise accounts and named accounts fail closed.
     let homes = root.recover().await;
     let unwired = device.runtimes(vec![multi.clone(), single.clone()]);
+    assert!(unwired.accounts().is_none());
+    let unwired_ids: Vec<&str> = unwired
+        .candidates()
+        .iter()
+        .map(|candidate| candidate.runtime.descriptor().id.as_str())
+        .collect();
+    assert_eq!(unwired_ids, ["multi", "single"]);
     let unwired_scan = unwired.scan(&homes, BTreeMap::new(), false).await.unwrap();
     let unwired_multi = unwired_scan
         .usable
@@ -754,12 +761,24 @@ async fn multi_account_routes_isolated_env_fails_closed_and_projects_hello() {
     .await;
     assert_eq!(why(refused), lasting("bad_request"));
 
+    let explicit = device
+        .runtimes(vec![multi.clone(), single.clone()])
+        .with_accounts(accounts.clone());
+    assert!(Arc::ptr_eq(explicit.accounts().unwrap(), &accounts));
+
     // Startup reopens managed accounts under the recovered device root. The capability
     // advertises support without exposing the registry's identity metadata.
     let runtimes = device
         .runtimes(vec![multi.clone(), single.clone()])
         .with_device_accounts(&homes)
         .unwrap();
+    assert!(runtimes.accounts().is_some());
+    let configured_ids: Vec<&str> = runtimes
+        .candidates()
+        .iter()
+        .map(|candidate| candidate.runtime.descriptor().id.as_str())
+        .collect();
+    assert_eq!(configured_ids, ["multi", "single"]);
     let scan = runtimes.scan(&homes, BTreeMap::new(), false).await.unwrap();
     let multi_info = scan
         .usable

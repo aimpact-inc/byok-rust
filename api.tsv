@@ -3455,6 +3455,8 @@ byok-device	byok_device::runtimes::Refusal::code	field	code	pub byok_device::run
 byok-device	byok_device::runtimes::Refusal::reason	field	reason	pub byok_device::runtimes::Refusal::reason: alloc::string::String	all	-
 byok-device	byok_device::runtimes::Refusal::retryable	field	retryable	pub byok_device::runtimes::Refusal::retryable: bool	all	-
 byok-device	byok_device::runtimes::Runtimes	struct	Runtimes	pub struct byok_device::runtimes::Runtimes	all	-
+byok-device	byok_device::runtimes::Runtimes::accounts	method	accounts	pub fn byok_device::runtimes::Runtimes::accounts(&self) -> core::option::Option<&alloc::sync::Arc<byok_device::accounts::Accounts>>	all	-
+byok-device	byok_device::runtimes::Runtimes::candidates	method	candidates	pub fn byok_device::runtimes::Runtimes::candidates(&self) -> &[byok_device::runtimes::Candidate]	all	-
 byok-device	byok_device::runtimes::Runtimes::choose	method	choose	pub async fn byok_device::runtimes::Runtimes::choose(&self, &byok_wire::v9::offer::ExecutionTarget, byok_runtime::Launch, bool) -> core::result::Result<byok_device::runtimes::Chosen, byok_device::runtimes::Refusal>	all	-
 byok-device	byok_device::runtimes::Runtimes::new	method	new	pub fn byok_device::runtimes::Runtimes::new(alloc::vec::Vec<byok_device::runtimes::Candidate>, alloc::sync::Arc<byok_device::providers::Providers>) -> Self	all	-
 byok-device	byok_device::runtimes::Runtimes::preparer	method	preparer	pub fn byok_device::runtimes::Runtimes::preparer(&self) -> core::option::Option<&byok_device::runtimes::Candidate>	all	-
