@@ -54,6 +54,9 @@ pub struct Descriptor {
     pub skills: bool,
     /// The runtime executes configurable BYOK web search declared by [`Launch::search`].
     pub search: bool,
+    /// Vendor-neutral search capability declaration (`ADR-0024`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_capability: Option<SearchCapability>,
     /// How the runtime isolates multiple managed sign-ins on one device (`ADR-0066`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<AccountConfig>,
@@ -766,6 +769,163 @@ pub struct MagpieSearch {
     pub max_calls: Option<u32>,
 }
 
+/// Reserved MCP server name used when exposing the device HTTP search API pool as a read-only
+/// tool (`ADR-0024` Channel 3).
+pub const BYOK_WEB_SEARCH_SERVER: &str = "byokwebsearch";
+/// Tool name exposed by [`BYOK_WEB_SEARCH_SERVER`]. Avoids `web_read` and `web_search` reserved by
+/// `pi-runtime`.
+pub const BYOK_WEB_SEARCH_TOOL: &str = "byok_web_search";
+
+/// Cost classification of a web search channel (`ADR-0024`, `ADR-0023`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchCostClass {
+    IncludedInSubscription,
+    MeteredApi,
+    SelfHosted,
+    #[default]
+    Unknown,
+}
+
+impl SearchCostClass {
+    /// Whether calling this channel can incur charges beyond the user's existing subscription.
+    pub fn may_incur_extra_fee(self) -> bool {
+        matches!(self, Self::MeteredApi | Self::Unknown)
+    }
+}
+
+/// Compliant execution channel that answered a web search request (`ADR-0024` §3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchChannelKind {
+    NativeCli,
+    DelegatedNative,
+    HttpPool,
+    ApiSearcher,
+    LoopbackGateway,
+}
+
+/// Vendor-neutral search capability declared on [`Descriptor`] (`ADR-0024` §3.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchCapability {
+    pub native_search: bool,
+    pub tool_channel: bool,
+    pub domain_filter: bool,
+    pub time_filter: bool,
+    pub verifiable_citations: bool,
+    #[serde(default)]
+    pub cost_class: SearchCostClass,
+}
+
+/// Full search routing and fee-gating policy (`ADR-0024` §3.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPolicy {
+    pub route: SearchRoute,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_searches: Option<u32>,
+    /// Whether falling back to potentially metered channels (`HttpPool` / `ApiSearcher`) is allowed.
+    #[serde(default)]
+    pub allow_extra_fee: bool,
+    /// Whether local `oar`-managed ChatGPT native search delegation (Channel 2) is allowed.
+    #[serde(default)]
+    pub allow_delegated_native: bool,
+}
+
+impl From<WebSearch> for SearchPolicy {
+    fn from(search: WebSearch) -> Self {
+        Self {
+            route: search.route,
+            max_searches: search.max_searches,
+            allow_extra_fee: false,
+            allow_delegated_native: false,
+        }
+    }
+}
+
+/// One structured source citation returned by a search channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchCitation {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+}
+
+/// Source and fee attribution carried by every search result (`ADR-0024` §3.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchProvenance {
+    pub channel: SearchChannelKind,
+    pub extra_fee_possible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_from: Option<SearchChannelKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub citations: Vec<SearchCitation>,
+}
+
+/// Validated search query parameters shared across Channel 2 and Channel 3.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchQuery {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recency_days: Option<u32>,
+}
+
+impl SearchQuery {
+    /// Checks query bounds matching `pi-runtime`'s `web_search` schema contract (`pi-runtime#41`).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let len = self.query.trim().len();
+        if len == 0 || self.query.len() > 10_000 {
+            return Err("query must be 1 to 10000 bytes and not blank");
+        }
+        if self.count.is_some_and(|n| !(1..=20).contains(&n)) {
+            return Err("count must be between 1 and 20");
+        }
+        if self.allowed_domains.len() > 20 || self.blocked_domains.len() > 20 {
+            return Err("domain filters must contain at most 20 entries");
+        }
+        if self
+            .allowed_domains
+            .iter()
+            .chain(&self.blocked_domains)
+            .any(|domain| domain.trim().is_empty() || domain.len() > 256)
+        {
+            return Err("domain filter entries must be non-empty and at most 256 bytes");
+        }
+        if self
+            .recency_days
+            .is_some_and(|days| !(1..=3650).contains(&days))
+        {
+            return Err("recencyDays must be between 1 and 3650");
+        }
+        Ok(())
+    }
+}
+
+/// Normalized result returned by a search execution channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub provenance: SearchProvenance,
+}
+
 /// Fallback backend selected when the primary model route lacks native web search.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -773,6 +933,8 @@ pub enum SearchFallback {
     Tool(SearchToolBackend),
     Searcher(SearcherModel),
     Magpie(MagpieSearch),
+    /// Delegates `web_search` requests back to the host/worker (Channel 2 / gated fallback).
+    Host,
 }
 
 /// Explicit search routing policy (non-secret; keys travel in [`SearchKeys`]).
@@ -847,7 +1009,7 @@ impl WebSearch {
                 ..
             } => add(model.credential_slot(), !model.local),
             SearchRoute::Auto {
-                fallback: SearchFallback::Magpie(_),
+                fallback: SearchFallback::Magpie(_) | SearchFallback::Host,
                 ..
             } => {}
         }

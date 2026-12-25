@@ -6,7 +6,7 @@ use super::subagent::{self, SUBAGENT_TOOL, SubagentRunner};
 use crate::tools::{Answer, Definition, Image, Tools, definitions};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use byok_runtime::McpServer;
+use byok_runtime::{McpServer, SearchQuery};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response};
@@ -53,6 +53,8 @@ pub(super) struct PiTools {
     pub(super) host: HostTools,
     /// Present only on parent sessions; structurally absent on subagents (depth = 1).
     pub(super) subagent: Option<Arc<SubagentRunner>>,
+    /// Channel 2 host-delegated `web_search` handler (only when `SearchFallback::Host` is active).
+    pub(super) host_search: Option<crate::search::DelegatedSearchConfig>,
 }
 
 impl PiTools {
@@ -72,7 +74,13 @@ impl PiTools {
             built_in,
             host,
             subagent,
+            host_search: None,
         }
+    }
+
+    pub(super) fn with_host_search(mut self, config: crate::search::DelegatedSearchConfig) -> Self {
+        self.host_search = Some(config);
+        self
     }
 
     pub(super) fn subagent(
@@ -89,6 +97,7 @@ impl PiTools {
             built_in,
             host: host.for_subagent(allow_mcp),
             subagent: None,
+            host_search: None,
         }
     }
 
@@ -195,6 +204,42 @@ impl PiTools {
                 return Ok(result(runner.call(arguments, cancelled).await));
             }
             return Err("there is no such tool".into());
+        }
+        if name == "web_search"
+            && let Some(config) = &self.host_search
+        {
+            let query: SearchQuery = serde_json::from_value(arguments)
+                .map_err(|error| format!("invalid web_search arguments: {error}"))?;
+            let response = tokio::select! {
+                biased;
+                () = cancelled => return Err("the call was cancelled".into()),
+                res = crate::search::execute_delegated_search(
+                    config,
+                    &query,
+                    &crate::search::OarCodexFallback,
+                    None,
+                ) => res,
+            }
+            .map_err(|error| error.to_string())?;
+            let mut text = response.summary.clone().unwrap_or_default();
+            if text.is_empty() && !response.provenance.citations.is_empty() {
+                text = response
+                    .provenance
+                    .citations
+                    .iter()
+                    .map(|citation| citation.url.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            let details = json!({
+                "results": response.provenance.citations,
+                "provenance": response.provenance,
+            });
+            return Ok(json!({
+                "content": [{"type": "text", "text": text}],
+                "isError": false,
+                "details": details,
+            }));
         }
         if self.definitions_of_built_in().any(|tool| tool.name == name) {
             return Ok(result(self.built_in.call(name, arguments, cancelled).await));
