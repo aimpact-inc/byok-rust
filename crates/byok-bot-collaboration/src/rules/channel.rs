@@ -804,3 +804,161 @@ impl Delivery {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn base_delivery(state: State) -> Delivery {
+        let mut delivery = Delivery::new_for_turn(
+            "d-1".into(),
+            TurnId::new("t-1").unwrap(),
+            BotId::new("bot").unwrap(),
+            Content::Answer {
+                text: "hello".into(),
+            },
+            (Route::Reply("in".into()), "chat".into()),
+            500,
+        );
+        delivery.state = state;
+        delivery
+    }
+
+    #[test]
+    fn exhaustive_retraction_and_cancellation_transitions() {
+        // State::Sending { until } carries no platform message ID by construction; message() is
+        // Some(_) exclusively on State::Arrived { message: Some(_) }.
+        let states = [
+            State::Waiting { at: 500 },
+            State::Sending { until: 5_000 },
+            State::Arrived { message: None },
+            State::Arrived {
+                message: Some("msg-1".into()),
+            },
+            State::Refused(Refused::Lost),
+            State::Refused(Refused::TooLate),
+            State::Refused(Refused::SwitchedOff),
+            State::Refused(Refused::Platform {
+                code: "err".into(),
+                words: "failed".into(),
+            }),
+            State::Superseded { at: 1_000 },
+        ];
+        let mut saw_claimable = 0usize;
+        let mut saw_waiting_cancel = 0usize;
+        let mut saw_in_flight_cancel = 0usize;
+        let mut saw_arrived_cancel = 0usize;
+
+        for state in &states {
+            for is_replaced in [false, true] {
+                for superseded_at in [None, Some(1_000)] {
+                    for retract_started in [false, true] {
+                        for now in [999, 1_000, 1_001] {
+                            let mut delivery = base_delivery(state.clone());
+                            delivery.is_replaced = is_replaced;
+                            delivery.superseded_at = superseded_at;
+                            delivery.retract_started = retract_started;
+
+                            let expected_superseded = matches!(state, State::Superseded { .. })
+                                || superseded_at.is_some();
+                            let expected_open = match state {
+                                State::Waiting { .. } => true,
+                                State::Sending { .. } => !is_replaced,
+                                State::Arrived { .. }
+                                | State::Refused(_)
+                                | State::Superseded { .. } => false,
+                            };
+                            let expected_can_cancel = !expected_superseded
+                                && (expected_open || matches!(state, State::Arrived { .. }));
+                            let expected_message = match state {
+                                State::Arrived { message } => message.as_deref(),
+                                State::Waiting { .. }
+                                | State::Sending { .. }
+                                | State::Refused(_)
+                                | State::Superseded { .. } => None,
+                            };
+                            let expected_retracts_at =
+                                if retract_started || expected_message.is_none() {
+                                    None
+                                } else {
+                                    superseded_at
+                                };
+
+                            assert_eq!(delivery.is_superseded(), expected_superseded);
+                            assert_eq!(delivery.is_open(), expected_open);
+                            assert_eq!(delivery.can_cancel(), expected_can_cancel);
+                            assert_eq!(delivery.message(), expected_message);
+                            assert_eq!(delivery.retracts_at(), expected_retracts_at);
+
+                            match delivery.cancel(1_200) {
+                                None => assert!(!expected_can_cancel),
+                                Some(cancelled) => {
+                                    assert!(expected_can_cancel);
+                                    assert!(cancelled.is_superseded());
+                                    assert!(!cancelled.can_cancel());
+                                    assert_eq!(cancelled.superseded_at, Some(1_200));
+                                    assert_eq!(cancelled.retract_started, retract_started);
+                                    assert_eq!(cancelled.cancel(1_300), None);
+                                    match state {
+                                        State::Waiting { .. } => {
+                                            saw_waiting_cancel += 1;
+                                            assert_eq!(
+                                                cancelled.state,
+                                                State::Superseded { at: 1_200 }
+                                            );
+                                            assert_eq!(cancelled.retracts_at(), None);
+                                        }
+                                        State::Sending { .. } => {
+                                            saw_in_flight_cancel += 1;
+                                            assert_eq!(cancelled.state, *state);
+                                            assert_eq!(cancelled.retracts_at(), None);
+                                        }
+                                        State::Arrived { message } => {
+                                            saw_arrived_cancel += 1;
+                                            assert_eq!(cancelled.state, *state);
+                                            let expected = if retract_started || message.is_none() {
+                                                None
+                                            } else {
+                                                Some(1_200)
+                                            };
+                                            assert_eq!(cancelled.retracts_at(), expected);
+                                        }
+                                        State::Refused(_) | State::Superseded { .. } => {
+                                            panic!("cannot cancel {state:?}")
+                                        }
+                                    }
+                                }
+                            }
+
+                            let expected_claim = expected_retracts_at.filter(|at| *at <= now);
+                            match delivery.start_retraction(now) {
+                                None => assert_eq!(expected_claim, None),
+                                Some(claimed) => {
+                                    saw_claimable += 1;
+                                    assert_eq!(expected_claim, Some(1_000));
+                                    assert!(claimed.retract_started);
+                                    assert_eq!(claimed.retracts_at(), None);
+                                    assert_eq!(claimed.start_retraction(now), None);
+                                    assert_eq!(claimed.start_retraction(now + 1), None);
+                                    assert_eq!(claimed.start_retraction(u64::MAX), None);
+                                    assert_eq!(claimed.state, delivery.state);
+                                    assert_eq!(claimed.superseded_at, delivery.superseded_at);
+                                    assert_eq!(claimed.is_superseded(), delivery.is_superseded());
+                                    assert_eq!(claimed.can_cancel(), delivery.can_cancel());
+                                    assert_eq!(claimed.message(), delivery.message());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Guard against vacuously skipped branches across the 9 * 2 * 2 * 2 * 3 = 216 cases.
+        assert_eq!(saw_claimable, 4);
+        assert_eq!(saw_waiting_cancel, 12);
+        assert_eq!(saw_in_flight_cancel, 6);
+        assert_eq!(saw_arrived_cancel, 24);
+    }
+}
