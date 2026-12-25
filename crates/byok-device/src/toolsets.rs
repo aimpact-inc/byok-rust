@@ -126,6 +126,8 @@ pub enum BadToolset {
     Path(String),
     #[error("{0} is not an absolute path")]
     Absolute(String),
+    #[error("stdio toolsets require initializing process supervision via Toolsets::with_stdio")]
+    StdioNotEnabled,
     #[error("remote MCP toolset error: {0}")]
     Remote(String),
 }
@@ -242,9 +244,12 @@ impl State {
 
     fn insert_stdio(
         &mut self,
-        homes: &Homes,
+        homes: Option<&Homes>,
         toolsets: Vec<StdioToolset>,
     ) -> Result<ConfiguredToolsets, BadToolset> {
+        if homes.is_none() && self.processes.is_none() {
+            return Err(BadToolset::StdioNotEnabled);
+        }
         let mut next_servers = self.servers.clone();
         let mut next_ids: Vec<ToolsetId> = self.ids.to_vec();
         let mut staged: Vec<(String, String, Arc<StdioToolset>)> =
@@ -280,7 +285,9 @@ impl State {
         let configured = ConfiguredToolsets::new(next_ids).map_err(|_| BadToolset::Id(last))?;
         self.servers = next_servers;
         self.ids = configured;
-        self.processes = Some((homes.trees(), homes.restart().clone()));
+        if let Some(homes) = homes {
+            self.processes = Some((homes.trees(), homes.restart().clone()));
+        }
         for (id, server, toolset) in staged {
             if let Some(plugins) = &self.plugins {
                 plugins.plugins.reserve_toolset(&id, &server);
@@ -419,21 +426,20 @@ impl Toolsets {
         homes: &Homes,
         toolsets: Vec<StdioToolset>,
     ) -> Result<Self, BadToolset> {
-        write_state(&self.0).insert_stdio(homes, toolsets)?;
+        write_state(&self.0).insert_stdio(Some(homes), toolsets)?;
         Ok(self)
     }
 
     /// Dynamically registers one local stdio MCP server at runtime without restarting the device.
     ///
+    /// Requires [`Self::stdio`] or [`Self::with_stdio`] to have initialized process supervision
+    /// before [`Executions::open`](crate::executions::Executions::open) consumed [`Homes`].
+    ///
     /// Returns the updated active [`ConfiguredToolsets`] to re-advertise via
     /// [`Introduction::with_toolsets`](crate::connection::Introduction::with_toolsets) and
     /// [`HttpTransport::introduce`](crate::connection::HttpTransport::introduce).
-    pub fn add_stdio(
-        &self,
-        homes: &Homes,
-        toolset: StdioToolset,
-    ) -> Result<ConfiguredToolsets, BadToolset> {
-        write_state(&self.0).insert_stdio(homes, vec![toolset])
+    pub fn add_stdio(&self, toolset: StdioToolset) -> Result<ConfiguredToolsets, BadToolset> {
+        write_state(&self.0).insert_stdio(None, vec![toolset])
     }
 
     /// Creates a toolset registry containing only remote `streamable-http` MCP servers backed by
@@ -1122,6 +1128,24 @@ mod tests {
         let homes = root.recover().await;
 
         let toolsets = Toolsets::plugins(plugins.clone(), None, None);
+
+        // Calling add_stdio before process supervision is initialized fails closed.
+        let program = dir.path().join("bin-calc");
+        let stdio_id = ToolsetId::new("local.calc").unwrap();
+        let before_init = toolsets.add_stdio(StdioToolset {
+            id: stdio_id.clone(),
+            server: "calc".into(),
+            program: program.clone(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            gate: None,
+        });
+        assert!(matches!(before_init, Err(BadToolset::StdioNotEnabled)));
+
+        // Bind process supervision once before `homes` is consumed by `Executions::open`.
+        let toolsets = toolsets.with_stdio(&homes, Vec::new()).unwrap();
+        drop(homes);
         let shared = toolsets.clone();
 
         // Register a remote server in the store and add it dynamically.
@@ -1162,22 +1186,17 @@ mod tests {
         );
         assert!(matches!(dup, Err(BadToolset::Id(_))));
 
-        // Add a local stdio server dynamically and verify both clones see it.
-        let stdio_id = ToolsetId::new("local.calc").unwrap();
-        let program = dir.path().join("bin-calc");
+        // Add a local stdio server dynamically after `homes` was consumed and verify both clones see it.
         let active = toolsets
-            .add_stdio(
-                &homes,
-                StdioToolset {
-                    id: stdio_id.clone(),
-                    server: "calc".into(),
-                    program: program.clone(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    cwd: None,
-                    gate: None,
-                },
-            )
+            .add_stdio(StdioToolset {
+                id: stdio_id.clone(),
+                server: "calc".into(),
+                program: program.clone(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                gate: None,
+            })
             .unwrap();
         assert_eq!(active.to_vec(), vec![remote_id.clone(), stdio_id.clone()]);
         shared
@@ -1185,18 +1204,15 @@ mod tests {
             .unwrap();
 
         // Relative stdio program fails closed without mutating the registry.
-        let bad_stdio = toolsets.add_stdio(
-            &homes,
-            StdioToolset {
-                id: ToolsetId::new("local.rel").unwrap(),
-                server: "rel".into(),
-                program: PathBuf::from("relative/bin"),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: None,
-                gate: None,
-            },
-        );
+        let bad_stdio = toolsets.add_stdio(StdioToolset {
+            id: ToolsetId::new("local.rel").unwrap(),
+            server: "rel".into(),
+            program: PathBuf::from("relative/bin"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            gate: None,
+        });
         assert!(matches!(bad_stdio, Err(BadToolset::Absolute(_))));
         assert_eq!(
             shared.ids().to_vec(),
