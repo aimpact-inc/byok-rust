@@ -522,7 +522,68 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
     let launch = rig.launch();
     let runtime = rig.runtime(&launch).await;
     let found = probe(&runtime, launch.clone()).await.unwrap();
-    assert_eq!(found.version.as_deref(), Some("0.1.2"));
+    assert_eq!(found.version.as_deref(), Some("0.1.3"));
+
+    #[cfg(target_os = "macos")]
+    {
+        let original = launch.executable.as_ref().unwrap();
+        let original_bytes = fs::read(original).unwrap();
+        let resigned = rig.stage.path("pi-resigned");
+        fs::copy(original, &resigned).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--options",
+                "runtime",
+                "--identifier",
+                "com.aimpact.byok.pi-runtime.test",
+                "--sign",
+                "-",
+            ])
+            .arg(&resigned)
+            .status()
+            .unwrap();
+        assert!(status.success(), "codesign re-sign failed");
+        let resigned_bytes = fs::read(&resigned).unwrap();
+        assert_ne!(
+            original_bytes, resigned_bytes,
+            "codesign did not mutate Mach-O bytes"
+        );
+        let mut ok_signed = launch.clone();
+        ok_signed.executable = Some(resigned.clone());
+        let found_signed = probe(&runtime, ok_signed.clone()).await.unwrap();
+        assert_eq!(found_signed.version.as_deref(), Some("0.1.3"));
+        let session = open(&runtime, ok_signed).await.unwrap();
+        session.control.close().await.unwrap();
+
+        let tampered_signed = rig.stage.path("pi-tampered-signed");
+        let mut bytes = resigned_bytes;
+        bytes[0x4000] ^= 0x01;
+        fs::write(&tampered_signed, bytes).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&tampered_signed)
+            .status()
+            .unwrap();
+        assert!(status.success(), "codesign tampered binary failed");
+        let mut bad_signed = launch.clone();
+        bad_signed.executable = Some(tampered_signed);
+        for result in [
+            probe(&runtime, bad_signed.clone()).await.map(drop),
+            open(&runtime, bad_signed).await.map(drop),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(OpenError::Unavailable(Unavailable {
+                        cause: UnavailableCause::Unrecognized,
+                        ..
+                    }))
+                ),
+                "{result:?}"
+            );
+        }
+    }
 
     let tampered = rig.stage.path("pi-tampered");
     fs::copy(launch.executable.as_ref().unwrap(), &tampered).unwrap();
