@@ -161,6 +161,7 @@ contract! {
     a_run_needs_an_installation_until_its_commit: runs::registered_until_the_commit;
     a_reader_misses_no_message_of_concurrent_writers: runs::one_stream;
     a_row_is_told_in_its_commit: runs::a_row_with_its_message;
+    a_row_is_told_with_checks_and_extra_rows: runs::a_row_with_checks_and_extra_rows;
     a_row_that_was_only_read_is_checked: runs::checked_rows;
     who_listens_to_a_tenant_hears_of_each_change: actions::told_changes;
     a_row_is_found_where_its_last_write_put_it: runs::indexed_rows;

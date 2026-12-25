@@ -2957,6 +2957,15 @@ byok-host	byok_host::runs::ApprovalError::InvalidId	variant	InvalidId	pub byok_h
 byok-host	byok_host::runs::ApprovalError::NotFound	variant	NotFound	pub byok_host::runs::ApprovalError::NotFound	all	-
 byok-host	byok_host::runs::ApprovalError::Refused	variant	Refused	pub byok_host::runs::ApprovalError::Refused(byok_kernel::approval::Refusal)	all	-
 byok-host	byok_host::runs::ApprovalError::Store	variant	Store	pub byok_host::runs::ApprovalError::Store(byok_store::StoreError)	all	-
+byok-host	byok_host::runs::ApprovalEvent	enum	ApprovalEvent	pub enum byok_host::runs::ApprovalEvent<'a>	all	-
+byok-host	byok_host::runs::ApprovalEvent::Closed	variant	Closed	pub byok_host::runs::ApprovalEvent::Closed	all	-
+byok-host	byok_host::runs::ApprovalEvent::Decided	variant	Decided	pub byok_host::runs::ApprovalEvent::Decided	all	-
+byok-host	byok_host::runs::ApprovalEvent::Decided::approval_id	field	approval_id	pub byok_host::runs::ApprovalEvent::Decided::approval_id: &'a byok_kernel::ids::ApprovalId	all	-
+byok-host	byok_host::runs::ApprovalEvent::ResolvedLocal	variant	ResolvedLocal	pub byok_host::runs::ApprovalEvent::ResolvedLocal	all	-
+byok-host	byok_host::runs::ApprovalEvent::ResolvedLocal::approval_id	field	approval_id	pub byok_host::runs::ApprovalEvent::ResolvedLocal::approval_id: &'a byok_kernel::ids::ApprovalId	all	-
+byok-host	byok_host::runs::ApprovalEvent::Waiting	variant	Waiting	pub byok_host::runs::ApprovalEvent::Waiting	all	-
+byok-host	byok_host::runs::ApprovalEvent::Waiting::approval_id	field	approval_id	pub byok_host::runs::ApprovalEvent::Waiting::approval_id: &'a byok_kernel::ids::ApprovalId	all	-
+byok-host	byok_host::runs::ApprovalEvent::Waiting::asked_at	field	asked_at	pub byok_host::runs::ApprovalEvent::Waiting::asked_at: u64	all	-
 byok-host	byok_host::runs::ApprovalVerdict	use	ApprovalVerdict	pub use approvals::ApprovalVerdict	all	-
 byok-host	byok_host::runs::Followed	struct	Followed	pub struct byok_host::runs::Followed<'a>	all	-
 byok-host	byok_host::runs::Followed::added	field	added	pub byok_host::runs::Followed::added: &'a byok_host::runs::Added	all	-
@@ -2967,6 +2976,7 @@ byok-host	byok_host::runs::Followed::step	field	step	pub byok_host::runs::Follow
 byok-host	byok_host::runs::Followed::store	field	store	pub byok_host::runs::Followed::store: &'a dyn byok_store::runs::RunStore	all	-
 byok-host	byok_host::runs::Followed::tenant	field	tenant	pub byok_host::runs::Followed::tenant: &'a byok_kernel::ids::TenantId	all	-
 byok-host	byok_host::runs::Follower	trait	Follower	pub trait byok_host::runs::Follower: core::marker::Send + core::marker::Sync	all	-
+byok-host	byok_host::runs::Follower::approval	method	approval	pub fn byok_host::runs::Follower::approval<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 dyn byok_store::runs::RunStore, &'life2 byok_kernel::ids::TenantId, &'life3 byok_kernel::ids::AttemptId, byok_host::runs::ApprovalEvent<'life4>, u64) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_host::runs::Added, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait	all	-
 byok-host	byok_host::runs::Follower::follow	method	follow	pub fn byok_host::runs::Follower::follow<'life0, 'life1, 'async_trait>(&'life0 self, byok_host::runs::Followed<'life1>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_host::runs::Added, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
 byok-host	byok_host::runs::Follower::home	method	home	pub fn byok_host::runs::Follower::home<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 dyn byok_store::runs::RunStore, &'life2 byok_kernel::ids::TenantId, &'life3 byok_host::runs::Home, u64) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<byok_store::runs::RowChange>, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait	all	-
 byok-host	byok_host::runs::Home	struct	Home	pub struct byok_host::runs::Home	all	-
@@ -4289,6 +4299,7 @@ byok-store	byok_store::runs::forget	function	forget	pub async fn byok_store::run
 byok-store	byok_store::runs::report	function	report	pub async fn byok_store::runs::report(&dyn byok_store::runs::RunStore, &byok_kernel::ids::TenantId, &byok_kernel::ids::AttemptId, byok_kernel::attempt::Command, u64) -> core::result::Result<byok_store::Applied, byok_store::runs::RunError>	all	-
 byok-store	byok_store::runs::submit	function	submit	pub async fn byok_store::runs::submit(&dyn byok_store::runs::RunStore, &byok_kernel::ids::TenantId, byok_kernel::run::Submission, alloc::string::String, u64) -> core::result::Result<byok_store::Applied, byok_store::runs::RunError>	all	-
 byok-store	byok_store::runs::tell	function	tell	pub async fn byok_store::runs::tell(&dyn byok_store::runs::RunStore, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, byok_store::runs::RowChange, alloc::string::String) -> core::result::Result<(), byok_store::StoreError>	all	-
+byok-store	byok_store::runs::tell_with	function	tell_with	pub async fn byok_store::runs::tell_with(&dyn byok_store::runs::RunStore, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, byok_store::runs::RowChange, alloc::string::String, alloc::vec::Vec<byok_store::runs::RowCheck>, alloc::vec::Vec<byok_store::runs::RowChange>) -> core::result::Result<(), byok_store::StoreError>	all	-
 byok-store	byok_store::runs::write_rows	function	write_rows	pub async fn byok_store::runs::write_rows(&dyn byok_store::runs::RunStore, &byok_kernel::ids::TenantId, alloc::vec::Vec<byok_store::runs::RowCheck>, alloc::vec::Vec<byok_store::runs::RowChange>) -> core::result::Result<(), byok_store::StoreError>	all	-
 byok-store	byok_store::testing	module	testing	pub mod byok_store::testing	all	testing
 byok-store	byok_store::testing::Meter	struct	Meter	pub struct byok_store::testing::Meter	all	testing
