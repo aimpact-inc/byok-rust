@@ -1822,6 +1822,87 @@ byok-cli	byok_cli::keys	module	keys	pub mod byok_cli::keys	all	-
 byok-cli	byok_cli::keys::open	function	open	pub fn byok_cli::keys::open(core::option::Option<&std::path::Path>) -> core::result::Result<alloc::boxed::Box<dyn byok_device::identity::Secrets>, byok_platform::key_store::KeyStoreError>	all	-
 byok-cli	byok_cli::run	function	run	pub fn byok_cli::run(byok_cli::OpenKeys, byok_cli::SealedTasks) -> std::process::ExitCode	all	-
 byok-device	byok_device	module	byok_device	pub mod byok_device	all	-
+byok-device	byok_device::accounts	module	accounts	pub mod byok_device::accounts	all	-
+byok-device	byok_device::accounts::ACCOUNT_LABEL_MAX	constant	ACCOUNT_LABEL_MAX	pub const byok_device::accounts::ACCOUNT_LABEL_MAX: usize	all	-
+byok-device	byok_device::accounts::AccountEntry	enum	AccountEntry	pub enum byok_device::accounts::AccountEntry	all	-
+byok-device	byok_device::accounts::AccountEntry::Default	variant	Default	pub byok_device::accounts::AccountEntry::Default	all	-
+byok-device	byok_device::accounts::AccountEntry::Managed	variant	Managed	pub byok_device::accounts::AccountEntry::Managed(byok_device::accounts::ManagedAccount)	all	-
+byok-device	byok_device::accounts::AccountError	enum	AccountError	pub enum byok_device::accounts::AccountError	all	-
+byok-device	byok_device::accounts::AccountError::DefaultImmutable	variant	DefaultImmutable	pub byok_device::accounts::AccountError::DefaultImmutable	all	-
+byok-device	byok_device::accounts::AccountError::Duplicate	variant	Duplicate	pub byok_device::accounts::AccountError::Duplicate(alloc::string::String)	all	-
+byok-device	byok_device::accounts::AccountError::InvalidIdentity	variant	InvalidIdentity	pub byok_device::accounts::AccountError::InvalidIdentity(&'static str)	all	-
+byok-device	byok_device::accounts::AccountError::InvalidPath	variant	InvalidPath	pub byok_device::accounts::AccountError::InvalidPath	all	-
+byok-device	byok_device::accounts::AccountError::Io	variant	Io	pub byok_device::accounts::AccountError::Io(core::io::error::Error)	all	-
+byok-device	byok_device::accounts::AccountError::KeyStore	variant	KeyStore	pub byok_device::accounts::AccountError::KeyStore(byok_platform::key_store::KeyStoreError)	all	-
+byok-device	byok_device::accounts::AccountError::LoginUnsupported	variant	LoginUnsupported	pub byok_device::accounts::AccountError::LoginUnsupported	all	-
+byok-device	byok_device::accounts::AccountError::MissingIdentity	variant	MissingIdentity	pub byok_device::accounts::AccountError::MissingIdentity	all	-
+byok-device	byok_device::accounts::AccountError::NotFound	variant	NotFound	pub byok_device::accounts::AccountError::NotFound(alloc::string::String, alloc::string::String)	all	-
+byok-device	byok_device::accounts::AccountError::Runtime	variant	Runtime	pub byok_device::accounts::AccountError::Runtime(byok_runtime::OpenError)	all	-
+byok-device	byok_device::accounts::AccountError::StoreInvalid	variant	StoreInvalid	pub byok_device::accounts::AccountError::StoreInvalid(&'static str)	all	-
+byok-device	byok_device::accounts::AccountError::Unsupported	variant	Unsupported	pub byok_device::accounts::AccountError::Unsupported(alloc::string::String)	all	-
+byok-device	byok_device::accounts::AccountLookupError	enum	AccountLookupError	pub enum byok_device::accounts::AccountLookupError	all	-
+byok-device	byok_device::accounts::AccountLookupError::DirectoryMissing	variant	DirectoryMissing	pub byok_device::accounts::AccountLookupError::DirectoryMissing	all	-
+byok-device	byok_device::accounts::AccountLookupError::NotFound	variant	NotFound	pub byok_device::accounts::AccountLookupError::NotFound	all	-
+byok-device	byok_device::accounts::AccountLookupError::Paused	variant	Paused	pub byok_device::accounts::AccountLookupError::Paused	all	-
+byok-device	byok_device::accounts::AccountLookupError::Unsupported	variant	Unsupported	pub byok_device::accounts::AccountLookupError::Unsupported	all	-
+byok-device	byok_device::accounts::AccountLookupError::public_reason	method	public_reason	pub fn byok_device::accounts::AccountLookupError::public_reason(self) -> &'static str	all	-
+byok-device	byok_device::accounts::Accounts	struct	Accounts	pub struct byok_device::accounts::Accounts	all	-
+byok-device	byok_device::accounts::Accounts::account_dir	method	account_dir	pub fn byok_device::accounts::Accounts::account_dir(&self, &str, &str) -> core::option::Option<std::path::PathBuf>	all	-
+byok-device	byok_device::accounts::Accounts::allocate	method	allocate	pub fn byok_device::accounts::Accounts::allocate(&self, &str) -> byok_device::accounts::Result<byok_device::accounts::PendingAccount>	all	-
+byok-device	byok_device::accounts::Accounts::commit	method	commit	pub fn byok_device::accounts::Accounts::commit(&self, &byok_device::accounts::PendingAccount, byok_runtime::AccountIdentity, core::option::Option<&str>, core::option::Option<&byok_runtime::AccountIdentity>) -> byok_device::accounts::Result<byok_device::accounts::ManagedAccount>	all	-
+byok-device	byok_device::accounts::Accounts::delete	method	delete	pub fn byok_device::accounts::Accounts::delete(&self, &str, &str) -> byok_device::accounts::Result<()>	all	-
+byok-device	byok_device::accounts::Accounts::discard	method	discard	pub fn byok_device::accounts::Accounts::discard(&self, &str, &str) -> byok_device::accounts::Result<()>	all	-
+byok-device	byok_device::accounts::Accounts::get	method	get	pub fn byok_device::accounts::Accounts::get(&self, &str, &str) -> core::option::Option<byok_device::accounts::ManagedAccount>	all	-
+byok-device	byok_device::accounts::Accounts::list	method	list	pub fn byok_device::accounts::Accounts::list(&self, &str) -> alloc::vec::Vec<byok_device::accounts::AccountEntry>	all	-
+byok-device	byok_device::accounts::Accounts::list_managed	method	list_managed	pub fn byok_device::accounts::Accounts::list_managed(&self, core::option::Option<&str>) -> alloc::vec::Vec<byok_device::accounts::ManagedAccount>	all	-
+byok-device	byok_device::accounts::Accounts::open	method	open	pub fn byok_device::accounts::Accounts::open(&byok_device::home::DeviceRoot, &[byok_runtime::Descriptor]) -> byok_device::accounts::Result<Self>	all	-
+byok-device	byok_device::accounts::Accounts::prepare_login	method	prepare_login	pub fn byok_device::accounts::Accounts::prepare_login(&self, &str, &byok_device::accounts::LoginTarget, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> byok_device::accounts::Result<byok_device::accounts::LoginPlan>	all	-
+byok-device	byok_device::accounts::Accounts::probe_status	method	probe_status	pub async fn byok_device::accounts::Accounts::probe_status(&self, &dyn byok_runtime::Runtime, core::option::Option<&str>, byok_runtime::Launch) -> byok_device::accounts::Result<byok_runtime::AccountStatus>	all	-
+byok-device	byok_device::accounts::Accounts::probe_usage	method	probe_usage	pub async fn byok_device::accounts::Accounts::probe_usage(&self, &dyn byok_runtime::Runtime, core::option::Option<&str>, byok_runtime::Launch) -> byok_device::accounts::Result<byok_runtime::AccountUsage>	all	-
+byok-device	byok_device::accounts::Accounts::rename	method	rename	pub fn byok_device::accounts::Accounts::rename(&self, &str, &str, &str) -> byok_device::accounts::Result<byok_device::accounts::ManagedAccount>	all	-
+byok-device	byok_device::accounts::Accounts::resolve_for_launch	method	resolve_for_launch	pub fn byok_device::accounts::Accounts::resolve_for_launch(&self, &str, &str) -> core::result::Result<std::path::PathBuf, byok_device::accounts::AccountLookupError>	all	-
+byok-device	byok_device::accounts::Accounts::run_login	method	run_login	pub async fn byok_device::accounts::Accounts::run_login(&self, &dyn byok_runtime::Runtime, &std::path::Path, byok_device::accounts::LoginTarget, byok_runtime::Launch, core::time::Duration) -> byok_device::accounts::Result<byok_device::accounts::LoginOutcome>	all	-
+byok-device	byok_device::accounts::Accounts::set_paused	method	set_paused	pub fn byok_device::accounts::Accounts::set_paused(&self, &str, &str, bool) -> byok_device::accounts::Result<byok_device::accounts::ManagedAccount>	all	-
+byok-device	byok_device::accounts::Accounts::supports	method	supports	pub fn byok_device::accounts::Accounts::supports(&self, &str) -> bool	all	-
+byok-device	byok_device::accounts::Accounts::update_identity	method	update_identity	pub fn byok_device::accounts::Accounts::update_identity(&self, &str, &str, byok_runtime::AccountIdentity, core::option::Option<&byok_runtime::AccountIdentity>) -> byok_device::accounts::Result<byok_device::accounts::ManagedAccount>	all	-
+byok-device	byok_device::accounts::DEFAULT_ACCOUNT_ID	constant	DEFAULT_ACCOUNT_ID	pub const byok_device::accounts::DEFAULT_ACCOUNT_ID: &str	all	-
+byok-device	byok_device::accounts::LoginOutcome	enum	LoginOutcome	pub enum byok_device::accounts::LoginOutcome	all	-
+byok-device	byok_device::accounts::LoginOutcome::DefaultSignedIn	variant	DefaultSignedIn	pub byok_device::accounts::LoginOutcome::DefaultSignedIn(byok_runtime::AccountStatus)	all	-
+byok-device	byok_device::accounts::LoginOutcome::Failed	variant	Failed	pub byok_device::accounts::LoginOutcome::Failed	all	-
+byok-device	byok_device::accounts::LoginOutcome::Failed::challenge	field	challenge	pub byok_device::accounts::LoginOutcome::Failed::challenge: byok_device::accounts::SignInChallenge	all	-
+byok-device	byok_device::accounts::LoginOutcome::Failed::reason	field	reason	pub byok_device::accounts::LoginOutcome::Failed::reason: &'static str	all	-
+byok-device	byok_device::accounts::LoginOutcome::Registered	variant	Registered	pub byok_device::accounts::LoginOutcome::Registered(byok_device::accounts::ManagedAccount)	all	-
+byok-device	byok_device::accounts::LoginOutcome::TimedOut	variant	TimedOut	pub byok_device::accounts::LoginOutcome::TimedOut	all	-
+byok-device	byok_device::accounts::LoginOutcome::TimedOut::challenge	field	challenge	pub byok_device::accounts::LoginOutcome::TimedOut::challenge: byok_device::accounts::SignInChallenge	all	-
+byok-device	byok_device::accounts::LoginOutcome::Updated	variant	Updated	pub byok_device::accounts::LoginOutcome::Updated(byok_device::accounts::ManagedAccount)	all	-
+byok-device	byok_device::accounts::LoginPlan	struct	LoginPlan	pub struct byok_device::accounts::LoginPlan	all	-
+byok-device	byok_device::accounts::LoginPlan::args	field	args	pub byok_device::accounts::LoginPlan::args: alloc::vec::Vec<alloc::string::String>	all	-
+byok-device	byok_device::accounts::LoginPlan::env	field	env	pub byok_device::accounts::LoginPlan::env: alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>	all	-
+byok-device	byok_device::accounts::LoginPlan::pending	field	pending	pub byok_device::accounts::LoginPlan::pending: core::option::Option<byok_device::accounts::PendingAccount>	all	-
+byok-device	byok_device::accounts::LoginTarget	enum	LoginTarget	pub enum byok_device::accounts::LoginTarget	all	-
+byok-device	byok_device::accounts::LoginTarget::Account	variant	Account	pub byok_device::accounts::LoginTarget::Account(alloc::string::String)	all	-
+byok-device	byok_device::accounts::LoginTarget::Default	variant	Default	pub byok_device::accounts::LoginTarget::Default	all	-
+byok-device	byok_device::accounts::LoginTarget::New	variant	New	pub byok_device::accounts::LoginTarget::New	all	-
+byok-device	byok_device::accounts::ManagedAccount	struct	ManagedAccount	pub struct byok_device::accounts::ManagedAccount	all	-
+byok-device	byok_device::accounts::ManagedAccount::created_at	field	created_at	pub byok_device::accounts::ManagedAccount::created_at: alloc::string::String	all	-
+byok-device	byok_device::accounts::ManagedAccount::id	field	id	pub byok_device::accounts::ManagedAccount::id: alloc::string::String	all	-
+byok-device	byok_device::accounts::ManagedAccount::identity	field	identity	pub byok_device::accounts::ManagedAccount::identity: byok_runtime::AccountIdentity	all	-
+byok-device	byok_device::accounts::ManagedAccount::label	field	label	pub byok_device::accounts::ManagedAccount::label: alloc::string::String	all	-
+byok-device	byok_device::accounts::ManagedAccount::paused	field	paused	pub byok_device::accounts::ManagedAccount::paused: bool	all	-
+byok-device	byok_device::accounts::ManagedAccount::runtime	field	runtime	pub byok_device::accounts::ManagedAccount::runtime: alloc::string::String	all	-
+byok-device	byok_device::accounts::PendingAccount	struct	PendingAccount	pub struct byok_device::accounts::PendingAccount	all	-
+byok-device	byok_device::accounts::PendingAccount::config_dir	field	config_dir	pub byok_device::accounts::PendingAccount::config_dir: std::path::PathBuf	all	-
+byok-device	byok_device::accounts::PendingAccount::id	field	id	pub byok_device::accounts::PendingAccount::id: alloc::string::String	all	-
+byok-device	byok_device::accounts::PendingAccount::runtime	field	runtime	pub byok_device::accounts::PendingAccount::runtime: alloc::string::String	all	-
+byok-device	byok_device::accounts::Result	type_alias	Result	pub type byok_device::accounts::Result<T, E> = core::result::Result<T, E>	all	-
+byok-device	byok_device::accounts::SignInChallenge	struct	SignInChallenge	pub struct byok_device::accounts::SignInChallenge	all	-
+byok-device	byok_device::accounts::SignInChallenge::needs_code	field	needs_code	pub byok_device::accounts::SignInChallenge::needs_code: bool	all	-
+byok-device	byok_device::accounts::SignInChallenge::url	field	url	pub byok_device::accounts::SignInChallenge::url: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::accounts::SignInChallenge::user_code	field	user_code	pub byok_device::accounts::SignInChallenge::user_code: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::accounts::account_dir_hash_prefix	function	account_dir_hash_prefix	pub fn byok_device::accounts::account_dir_hash_prefix(&str) -> alloc::string::String	all	-
+byok-device	byok_device::accounts::extract_sign_in_challenge	function	extract_sign_in_challenge	pub fn byok_device::accounts::extract_sign_in_challenge(&str, &[alloc::string::String]) -> byok_device::accounts::SignInChallenge	all	-
+byok-device	byok_device::accounts::keychain_service_for_dir	function	keychain_service_for_dir	pub fn byok_device::accounts::keychain_service_for_dir(&str, &str) -> alloc::string::String	all	-
+byok-device	byok_device::accounts::sign_in_url	function	sign_in_url	pub fn byok_device::accounts::sign_in_url(&str, &[alloc::string::String]) -> core::option::Option<alloc::string::String>	all	-
 byok-device	byok_device::admission	module	admission	pub mod byok_device::admission	all	-
 byok-device	byok_device::admission::TaskAdmission	struct	TaskAdmission	pub struct byok_device::admission::TaskAdmission	all	-
 byok-device	byok_device::admission::TaskAdmission::new	method	new	pub fn byok_device::admission::TaskAdmission::new(byok_device::runtimes::Runtimes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, bool, alloc::sync::Arc<dyn byok_device::blobs::Download>, alloc::sync::Arc<byok_device::tasks::TaskOutbox>) -> Self	all	-
@@ -2500,6 +2581,7 @@ byok-device	byok_device::runtimes::Runtimes	struct	Runtimes	pub struct byok_devi
 byok-device	byok_device::runtimes::Runtimes::choose	method	choose	pub async fn byok_device::runtimes::Runtimes::choose(&self, &byok_wire::v9::offer::ExecutionTarget, byok_runtime::Launch, bool) -> core::result::Result<byok_device::runtimes::Chosen, byok_device::runtimes::Refusal>	all	-
 byok-device	byok_device::runtimes::Runtimes::new	method	new	pub fn byok_device::runtimes::Runtimes::new(alloc::vec::Vec<byok_device::runtimes::Candidate>, alloc::sync::Arc<byok_device::providers::Providers>) -> Self	all	-
 byok-device	byok_device::runtimes::Runtimes::scan	method	scan	pub async fn byok_device::runtimes::Runtimes::scan(&self, &byok_device::home::Homes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, bool) -> core::io::error::Result<byok_device::runtimes::Scan>	all	-
+byok-device	byok_device::runtimes::Runtimes::with_accounts	method	with_accounts	pub fn byok_device::runtimes::Runtimes::with_accounts(self, alloc::sync::Arc<byok_device::accounts::Accounts>) -> Self	all	-
 byok-device	byok_device::runtimes::Runtimes::with_search	method	with_search	pub fn byok_device::runtimes::Runtimes::with_search(self, alloc::sync::Arc<byok_device::search::Search>) -> Self	all	-
 byok-device	byok_device::runtimes::Scan	struct	Scan	pub struct byok_device::runtimes::Scan	all	-
 byok-device	byok_device::runtimes::Scan::unavailable	field	unavailable	pub byok_device::runtimes::Scan::unavailable: alloc::vec::Vec<byok_wire::v9::conn::UnavailableHarness>	all	-
@@ -3542,6 +3624,7 @@ byok-platform	byok_platform::key_store::KeyStoreError::System	variant	System	pub
 byok-platform	byok_platform::key_store::KeyStoreError::TimedOut	variant	TimedOut	pub byok_platform::key_store::KeyStoreError::TimedOut	all	-
 byok-platform	byok_platform::key_store::KeyStoreError::Unavailable	variant	Unavailable	pub byok_platform::key_store::KeyStoreError::Unavailable(&'static str)	all	-
 byok-platform	byok_platform::key_store::MAX_SECRET_BYTES	constant	MAX_SECRET_BYTES	pub const byok_platform::key_store::MAX_SECRET_BYTES: usize	all	-
+byok-platform	byok_platform::key_store::delete_scoped_generic_passwords	function	delete_scoped_generic_passwords	pub fn byok_platform::key_store::delete_scoped_generic_passwords(&str, &str) -> core::result::Result<usize, byok_platform::key_store::KeyStoreError>	all	-
 byok-platform	byok_platform::login_shell	module	login_shell	pub mod byok_platform::login_shell	linux,macos	-
 byok-platform	byok_platform::login_shell::LoginShellError	enum	LoginShellError	pub enum byok_platform::login_shell::LoginShellError	linux,macos	-
 byok-platform	byok_platform::login_shell::LoginShellError::Garbled	variant	Garbled	pub byok_platform::login_shell::LoginShellError::Garbled	linux,macos	-
@@ -3631,6 +3714,58 @@ byok-platform	byok_platform::shell::bash	function	bash	pub fn byok_platform::she
 byok-platform	byok_platform::shell::exit_code	function	exit_code	pub fn byok_platform::shell::exit_code(std::process::ExitStatus) -> i32	all	-
 byok-platform	byok_platform::shell::native_path	function	native_path	pub fn byok_platform::shell::native_path(&str) -> alloc::borrow::Cow<'_, str>	all	-
 byok-runtime	byok_runtime	module	byok_runtime	pub mod byok_runtime	all	-
+byok-runtime	byok_runtime::AccountConfig	struct	AccountConfig	pub struct byok_runtime::AccountConfig	all	-
+byok-runtime	byok_runtime::AccountConfig::apply_env	method	apply_env	pub fn byok_runtime::AccountConfig::apply_env(&self, &mut alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, &std::path::Path) -> core::result::Result<(), byok_runtime::OpenError>	all	-
+byok-runtime	byok_runtime::AccountConfig::config_dir_env	field	config_dir_env	pub byok_runtime::AccountConfig::config_dir_env: alloc::string::String	all	-
+byok-runtime	byok_runtime::AccountConfig::keychain_service_prefix	field	keychain_service_prefix	pub byok_runtime::AccountConfig::keychain_service_prefix: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountConfig::login_args	field	login_args	pub byok_runtime::AccountConfig::login_args: alloc::vec::Vec<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountConfig::login_origins	field	login_origins	pub byok_runtime::AccountConfig::login_origins: alloc::vec::Vec<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountConfig::usage_probe	field	usage_probe	pub byok_runtime::AccountConfig::usage_probe: bool	all	-
+byok-runtime	byok_runtime::AccountCredits	struct	AccountCredits	pub struct byok_runtime::AccountCredits	all	-
+byok-runtime	byok_runtime::AccountCredits::available	field	available	pub byok_runtime::AccountCredits::available: bool	all	-
+byok-runtime	byok_runtime::AccountCredits::balance	field	balance	pub byok_runtime::AccountCredits::balance: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountCredits::unlimited	field	unlimited	pub byok_runtime::AccountCredits::unlimited: core::option::Option<bool>	all	-
+byok-runtime	byok_runtime::AccountIdentity	struct	AccountIdentity	pub struct byok_runtime::AccountIdentity	all	-
+byok-runtime	byok_runtime::AccountIdentity::email	field	email	pub byok_runtime::AccountIdentity::email: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountIdentity::organization	field	organization	pub byok_runtime::AccountIdentity::organization: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountIdentity::organization_name	field	organization_name	pub byok_runtime::AccountIdentity::organization_name: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountIdentity::plan	field	plan	pub byok_runtime::AccountIdentity::plan: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountIdentity::same_account	method	same_account	pub fn byok_runtime::AccountIdentity::same_account(&self, &Self) -> bool	all	-
+byok-runtime	byok_runtime::AccountStatus	enum	AccountStatus	pub enum byok_runtime::AccountStatus	all	-
+byok-runtime	byok_runtime::AccountStatus::SignedIn	variant	SignedIn	pub byok_runtime::AccountStatus::SignedIn	all	-
+byok-runtime	byok_runtime::AccountStatus::SignedIn::identity	field	identity	pub byok_runtime::AccountStatus::SignedIn::identity: core::option::Option<byok_runtime::AccountIdentity>	all	-
+byok-runtime	byok_runtime::AccountStatus::SignedIn::subscription	field	subscription	pub byok_runtime::AccountStatus::SignedIn::subscription: bool	all	-
+byok-runtime	byok_runtime::AccountStatus::SignedOut	variant	SignedOut	pub byok_runtime::AccountStatus::SignedOut	all	-
+byok-runtime	byok_runtime::AccountStatus::SignedOut::reason	field	reason	pub byok_runtime::AccountStatus::SignedOut::reason: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountStatus::Unknown	variant	Unknown	pub byok_runtime::AccountStatus::Unknown	all	-
+byok-runtime	byok_runtime::AccountStatus::Unknown::reason	field	reason	pub byok_runtime::AccountStatus::Unknown::reason: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountUsage	enum	AccountUsage	pub enum byok_runtime::AccountUsage	all	-
+byok-runtime	byok_runtime::AccountUsage::Available	variant	Available	pub byok_runtime::AccountUsage::Available	all	-
+byok-runtime	byok_runtime::AccountUsage::Available::credits	field	credits	pub byok_runtime::AccountUsage::Available::credits: core::option::Option<byok_runtime::AccountCredits>	all	-
+byok-runtime	byok_runtime::AccountUsage::Available::display_name	field	display_name	pub byok_runtime::AccountUsage::Available::display_name: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountUsage::Available::email	field	email	pub byok_runtime::AccountUsage::Available::email: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountUsage::Available::plan	field	plan	pub byok_runtime::AccountUsage::Available::plan: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountUsage::Available::rate_limited	field	rate_limited	pub byok_runtime::AccountUsage::Available::rate_limited: bool	all	-
+byok-runtime	byok_runtime::AccountUsage::Available::windows	field	windows	pub byok_runtime::AccountUsage::Available::windows: alloc::vec::Vec<byok_runtime::AccountUsageWindow>	all	-
+byok-runtime	byok_runtime::AccountUsage::ReauthRequired	variant	ReauthRequired	pub byok_runtime::AccountUsage::ReauthRequired	all	-
+byok-runtime	byok_runtime::AccountUsage::ReauthRequired::reason	field	reason	pub byok_runtime::AccountUsage::ReauthRequired::reason: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountUsage::Unavailable	variant	Unavailable	pub byok_runtime::AccountUsage::Unavailable	all	-
+byok-runtime	byok_runtime::AccountUsage::Unavailable::reason	field	reason	pub byok_runtime::AccountUsage::Unavailable::reason: alloc::string::String	all	-
+byok-runtime	byok_runtime::AccountUsage::Unsupported	variant	Unsupported	pub byok_runtime::AccountUsage::Unsupported	all	-
+byok-runtime	byok_runtime::AccountUsage::Unsupported::reason	field	reason	pub byok_runtime::AccountUsage::Unsupported::reason: alloc::string::String	all	-
+byok-runtime	byok_runtime::AccountUsageScope	enum	AccountUsageScope	pub enum byok_runtime::AccountUsageScope	all	-
+byok-runtime	byok_runtime::AccountUsageScope::Account	variant	Account	pub byok_runtime::AccountUsageScope::Account	all	-
+byok-runtime	byok_runtime::AccountUsageScope::Model	variant	Model	pub byok_runtime::AccountUsageScope::Model	all	-
+byok-runtime	byok_runtime::AccountUsageScope::Model::name	field	name	pub byok_runtime::AccountUsageScope::Model::name: alloc::string::String	all	-
+byok-runtime	byok_runtime::AccountUsageScope::Models	variant	Models	pub byok_runtime::AccountUsageScope::Models	all	-
+byok-runtime	byok_runtime::AccountUsageScope::Models::name	field	name	pub byok_runtime::AccountUsageScope::Models::name: alloc::string::String	all	-
+byok-runtime	byok_runtime::AccountUsageWindow	struct	AccountUsageWindow	pub struct byok_runtime::AccountUsageWindow	all	-
+byok-runtime	byok_runtime::AccountUsageWindow::duration_ms	field	duration_ms	pub byok_runtime::AccountUsageWindow::duration_ms: core::option::Option<u64>	all	-
+byok-runtime	byok_runtime::AccountUsageWindow::id	field	id	pub byok_runtime::AccountUsageWindow::id: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountUsageWindow::label	field	label	pub byok_runtime::AccountUsageWindow::label: alloc::string::String	all	-
+byok-runtime	byok_runtime::AccountUsageWindow::resets_at	field	resets_at	pub byok_runtime::AccountUsageWindow::resets_at: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::AccountUsageWindow::scope	field	scope	pub byok_runtime::AccountUsageWindow::scope: core::option::Option<byok_runtime::AccountUsageScope>	all	-
+byok-runtime	byok_runtime::AccountUsageWindow::used_ratio	field	used_ratio	pub byok_runtime::AccountUsageWindow::used_ratio: f64	all	-
 byok-runtime	byok_runtime::CacheRetention	enum	CacheRetention	pub enum byok_runtime::CacheRetention	all	-
 byok-runtime	byok_runtime::CacheRetention::Long	variant	Long	pub byok_runtime::CacheRetention::Long	all	-
 byok-runtime	byok_runtime::CacheRetention::Off	variant	Off	pub byok_runtime::CacheRetention::Off	all	-
@@ -3648,6 +3783,7 @@ byok-runtime	byok_runtime::ControlError::NotRunning	variant	NotRunning	pub byok_
 byok-runtime	byok_runtime::ControlError::TooLong	variant	TooLong	pub byok_runtime::ControlError::TooLong	all	-
 byok-runtime	byok_runtime::ControlError::Unsupported	variant	Unsupported	pub byok_runtime::ControlError::Unsupported	all	-
 byok-runtime	byok_runtime::Descriptor	struct	Descriptor	pub struct byok_runtime::Descriptor	all	-
+byok-runtime	byok_runtime::Descriptor::accounts	field	accounts	pub byok_runtime::Descriptor::accounts: core::option::Option<byok_runtime::AccountConfig>	all	-
 byok-runtime	byok_runtime::Descriptor::effort	field	effort	pub byok_runtime::Descriptor::effort: bool	all	-
 byok-runtime	byok_runtime::Descriptor::file_scope	field	file_scope	pub byok_runtime::Descriptor::file_scope: bool	all	-
 byok-runtime	byok_runtime::Descriptor::id	field	id	pub byok_runtime::Descriptor::id: byok_kernel::ids::Executor	all	-
@@ -3790,6 +3926,8 @@ byok-runtime	byok_runtime::ProviderRoute::base_url	field	base_url	pub byok_runti
 byok-runtime	byok_runtime::ProviderRoute::native_search	field	native_search	pub byok_runtime::ProviderRoute::native_search: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::ProviderRoute::protocol	field	protocol	pub byok_runtime::ProviderRoute::protocol: byok_runtime::Protocol	all	-
 byok-runtime	byok_runtime::Runtime	trait	Runtime	pub trait byok_runtime::Runtime: core::marker::Send + core::marker::Sync	all	-
+byok-runtime	byok_runtime::Runtime::account_status	method	account_status	pub fn byok_runtime::Runtime::account_status<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::AccountStatus, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
+byok-runtime	byok_runtime::Runtime::account_usage	method	account_usage	pub fn byok_runtime::Runtime::account_usage<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::AccountUsage, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::descriptor	method	descriptor	pub fn byok_runtime::Runtime::descriptor(&self) -> &byok_runtime::Descriptor	all	-
 byok-runtime	byok_runtime::Runtime::probe	method	probe	pub fn byok_runtime::Runtime::probe<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::Found, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::start	method	start	pub fn byok_runtime::Runtime::start<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::Session, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
@@ -3949,6 +4087,8 @@ byok-runtime	byok_runtime::pipe::PipeError::TooLong	variant	TooLong	pub byok_run
 byok-runtime	byok_runtime::pipe::PipeError::Unexpected	variant	Unexpected	pub byok_runtime::pipe::PipeError::Unexpected(&'static str)	all	-
 byok-runtime	byok_runtime::pipe::QUESTIONS	constant	QUESTIONS	pub const byok_runtime::pipe::QUESTIONS: usize	all	-
 byok-runtime	byok_runtime::pipe::ToDevice	enum	ToDevice	pub enum byok_runtime::pipe::ToDevice	all	-
+byok-runtime	byok_runtime::pipe::ToDevice::AccountStatus	variant	AccountStatus	pub byok_runtime::pipe::ToDevice::AccountStatus(byok_runtime::AccountStatus)	all	-
+byok-runtime	byok_runtime::pipe::ToDevice::AccountUsage	variant	AccountUsage	pub byok_runtime::pipe::ToDevice::AccountUsage(byok_runtime::AccountUsage)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Ask	variant	Ask	pub byok_runtime::pipe::ToDevice::Ask	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Ask::call	field	call	pub byok_runtime::pipe::ToDevice::Ask::call: byok_runtime::ToolCall	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Ask::id	field	id	pub byok_runtime::pipe::ToDevice::Ask::id: u64	all	-
@@ -3964,6 +4104,16 @@ byok-runtime	byok_runtime::pipe::ToDevice::Reply::id	field	id	pub byok_runtime::
 byok-runtime	byok_runtime::pipe::ToDevice::Reply::result	field	result	pub byok_runtime::pipe::ToDevice::Reply::result: core::result::Result<(), byok_runtime::ControlError>	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Runtimes	variant	Runtimes	pub byok_runtime::pipe::ToDevice::Runtimes(alloc::vec::Vec<byok_runtime::Descriptor>)	all	-
 byok-runtime	byok_runtime::pipe::ToWorker	enum	ToWorker	pub enum byok_runtime::pipe::ToWorker	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountStatus	variant	AccountStatus	pub byok_runtime::pipe::ToWorker::AccountStatus	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountStatus::cwd	field	cwd	pub byok_runtime::pipe::ToWorker::AccountStatus::cwd: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountStatus::executable	field	executable	pub byok_runtime::pipe::ToWorker::AccountStatus::executable: core::option::Option<std::ffi::os_str::OsString>	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountStatus::records	field	records	pub byok_runtime::pipe::ToWorker::AccountStatus::records: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountStatus::runtime	field	runtime	pub byok_runtime::pipe::ToWorker::AccountStatus::runtime: byok_kernel::ids::Executor	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountUsage	variant	AccountUsage	pub byok_runtime::pipe::ToWorker::AccountUsage	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountUsage::cwd	field	cwd	pub byok_runtime::pipe::ToWorker::AccountUsage::cwd: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountUsage::executable	field	executable	pub byok_runtime::pipe::ToWorker::AccountUsage::executable: core::option::Option<std::ffi::os_str::OsString>	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountUsage::records	field	records	pub byok_runtime::pipe::ToWorker::AccountUsage::records: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::AccountUsage::runtime	field	runtime	pub byok_runtime::pipe::ToWorker::AccountUsage::runtime: byok_kernel::ids::Executor	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Call	variant	Call	pub byok_runtime::pipe::ToWorker::Call	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Call::call	field	call	pub byok_runtime::pipe::ToWorker::Call::call: byok_runtime::pipe::Call	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Call::id	field	id	pub byok_runtime::pipe::ToWorker::Call::id: u64	all	-

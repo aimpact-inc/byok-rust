@@ -11,9 +11,9 @@ use byok_runtime::pipe::{
     self, CLOSE_WITHIN, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker,
 };
 use byok_runtime::{
-    Control, ControlError, Descriptor, DiscoveredModel, Event, Evidence, FailureClass, Found,
-    Launch, OpenError, Provider, ProviderKey, ProviderPreset, Runtime, Session, SessionRef,
-    StillRunning, ToolGate, TurnEnd, UserInput, Verdict,
+    AccountStatus, AccountUsage, Control, ControlError, Descriptor, DiscoveredModel, Event,
+    Evidence, FailureClass, Found, Launch, OpenError, Provider, ProviderKey, ProviderPreset,
+    Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd, UserInput, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -414,6 +414,56 @@ impl Runtime for WorkerRuntime {
             }
         }
     }
+
+    async fn account_status(&self, launch: Launch) -> Result<AccountStatus, OpenError> {
+        let Parts {
+            env,
+            launch,
+            provider_key,
+            search_keys,
+            ..
+        } = self.parts(launch);
+        drop(provider_key);
+        drop(search_keys);
+        let frame = ToWorker::AccountStatus {
+            runtime: launch.runtime,
+            records: launch.records,
+            cwd: launch.cwd.clone(),
+            executable: launch.executable,
+        };
+        let mut worker = self.workers.start(env, launch.cwd.into()).await?;
+        let answer = worker.ask(std::iter::once(frame), &self.descriptor).await;
+        worker.tree.end().await?;
+        let ToDevice::AccountStatus(status) = answer? else {
+            return Err(unexpected());
+        };
+        Ok(status)
+    }
+
+    async fn account_usage(&self, launch: Launch) -> Result<AccountUsage, OpenError> {
+        let Parts {
+            env,
+            launch,
+            provider_key,
+            search_keys,
+            ..
+        } = self.parts(launch);
+        drop(provider_key);
+        drop(search_keys);
+        let frame = ToWorker::AccountUsage {
+            runtime: launch.runtime,
+            records: launch.records,
+            cwd: launch.cwd.clone(),
+            executable: launch.executable,
+        };
+        let mut worker = self.workers.start(env, launch.cwd.into()).await?;
+        let answer = worker.ask(std::iter::once(frame), &self.descriptor).await;
+        worker.tree.end().await?;
+        let ToDevice::AccountUsage(usage) = answer? else {
+            return Err(unexpected());
+        };
+        Ok(usage)
+    }
 }
 
 /// A launch in the ways that it takes to a worker.
@@ -685,6 +735,8 @@ impl Link {
                 | ToDevice::Found(_)
                 | ToDevice::Providers(_)
                 | ToDevice::Models(_)
+                | ToDevice::AccountStatus(_)
+                | ToDevice::AccountUsage(_)
                 | ToDevice::Opened(_)
                 | ToDevice::Refused(_) => Err(PipeError::Unexpected("the session is already open")),
             };

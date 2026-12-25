@@ -15,9 +15,9 @@
 //! everything it started.
 
 use crate::{
-    ControlError, Descriptor, DiscoveredModel, Event, FileRoot, Found, McpServer, OpenError,
-    Provider, ProviderKey, ProviderPreset, SearchKeys, SessionRef, Skill, ToolCall, UserInput,
-    Verdict, WebSearch,
+    AccountStatus, AccountUsage, ControlError, Descriptor, DiscoveredModel, Event, FileRoot, Found,
+    McpServer, OpenError, Provider, ProviderKey, ProviderPreset, SearchKeys, SessionRef, Skill,
+    ToolCall, UserInput, Verdict, WebSearch,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -85,6 +85,20 @@ pub enum ToWorker {
         /// The next frame is [`ToWorker::Key`].
         provider_key: bool,
     },
+    /// Ask the runtime driver for non-secret sign-in status using the worker's environment.
+    AccountStatus {
+        runtime: Executor,
+        records: OsString,
+        cwd: OsString,
+        executable: Option<OsString>,
+    },
+    /// Ask the runtime driver for non-secret account usage/quota using the worker's environment.
+    AccountUsage {
+        runtime: Executor,
+        records: OsString,
+        cwd: OsString,
+        executable: Option<OsString>,
+    },
     Key(#[serde(with = "key")] ProviderKey),
     SearchKeys(#[serde(with = "search_keys")] SearchKeys),
     Call {
@@ -113,6 +127,10 @@ pub enum ToDevice {
     Providers(Vec<ProviderPreset>),
     /// The answer to [`ToWorker::ListModels`], and the last frame then.
     Models(Vec<DiscoveredModel>),
+    /// The answer to [`ToWorker::AccountStatus`], and the last frame then.
+    AccountStatus(AccountStatus),
+    /// The answer to [`ToWorker::AccountUsage`], and the last frame then.
+    AccountUsage(AccountUsage),
     Opened(SessionRef),
     Refused(OpenError),
     Event(Event),

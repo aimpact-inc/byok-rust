@@ -57,6 +57,10 @@ impl Store {
     }
 }
 
+pub(super) fn delete_scoped_generic_passwords(_service: &str) -> Result<usize> {
+    Ok(0)
+}
+
 fn system(error: io::Error) -> KeyStoreError {
     KeyStoreError::System(error.raw_os_error().unwrap_or(libc::EIO))
 }

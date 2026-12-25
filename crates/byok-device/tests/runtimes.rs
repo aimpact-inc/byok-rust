@@ -656,3 +656,174 @@ async fn search_attaches_only_to_capable_candidates_without_host_gate() {
     assert!(cli_chosen.launch.search.is_none());
     assert!(cli_chosen.launch.search_keys.is_empty());
 }
+
+#[tokio::test]
+async fn multi_account_routes_isolated_env_fails_closed_and_projects_hello() {
+    use HarnessSelection::DeviceDefault;
+    use byok_device::accounts::Accounts;
+    use byok_runtime::{AccountConfig, AccountIdentity};
+
+    let device = Device::new();
+    let root_path = device
+        ._directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("accounts-root");
+    let root = DeviceRoot::open(&root_path).unwrap();
+    let multi_desc = Descriptor {
+        id: Executor::new("multi").unwrap(),
+        effort: true,
+        subscription: true,
+        accounts: Some(AccountConfig {
+            config_dir_env: "MULTI_CONFIG_DIR".into(),
+            keychain_service_prefix: Some("Multi-creds-".into()),
+            login_args: vec!["login".into()],
+            login_origins: vec!["https://auth.example".into()],
+            usage_probe: true,
+        }),
+        ..ScriptedRuntime::plain().descriptor().clone()
+    };
+    let single = cli("single", None);
+    let multi = Candidate {
+        runtime: Arc::new(Agent {
+            descriptor: multi_desc.clone(),
+            lacks: None,
+        }),
+        executable: None,
+    };
+    let accounts = Arc::new(Accounts::open(&root, &[multi_desc]).unwrap());
+    let pending = accounts.allocate("multi").unwrap();
+    let managed = accounts
+        .commit(
+            &pending,
+            AccountIdentity {
+                email: Some("acct@example.com".into()),
+                organization: Some("org-1".into()),
+                organization_name: None,
+                plan: Some("max".into()),
+            },
+            Some("Work"),
+            None,
+        )
+        .unwrap();
+    let managed_uuid = Uuid::new(&managed.id).unwrap();
+
+    // Without `.with_accounts(...)`, hello does not advertise accounts and named accounts fail closed.
+    let homes = root.recover().await;
+    let unwired = device.runtimes(vec![multi.clone(), single.clone()]);
+    let unwired_scan = unwired.scan(&homes, BTreeMap::new(), false).await.unwrap();
+    let unwired_multi = unwired_scan
+        .usable
+        .iter()
+        .find(|info| info.id.as_str() == "multi")
+        .unwrap();
+    assert_eq!(unwired_multi.capabilities.selection.accounts, None);
+    let refused = choose(
+        &unwired,
+        HarnessTarget {
+            account: Some(managed_uuid.clone()),
+            ..of("multi", DeviceDefault {})
+        },
+    )
+    .await;
+    assert_eq!(why(refused), lasting("bad_request"));
+
+    // With `.with_accounts(...)`, hello advertises `accounts: true` only for multi-account runtimes
+    // and never includes private email metadata.
+    let runtimes = device
+        .runtimes(vec![multi, single])
+        .with_accounts(accounts.clone());
+    let scan = runtimes.scan(&homes, BTreeMap::new(), false).await.unwrap();
+    let multi_info = scan
+        .usable
+        .iter()
+        .find(|info| info.id.as_str() == "multi")
+        .unwrap();
+    let single_info = scan
+        .usable
+        .iter()
+        .find(|info| info.id.as_str() == "single")
+        .unwrap();
+    assert_eq!(multi_info.capabilities.selection.accounts, Some(true));
+    assert_eq!(single_info.capabilities.selection.accounts, None);
+    assert!(!format!("{scan:?}").contains("acct@example.com"));
+
+    // Default (`account: None`) preserves caller env without injecting managed directory.
+    let mut default_launch = launch();
+    default_launch
+        .env
+        .insert("MULTI_CONFIG_DIR".into(), "/user/default".into());
+    let target = ExecutionTarget::Harness(Checked::new(of("multi", DeviceDefault {})).unwrap());
+    let chosen_default = runtimes
+        .choose(&target, default_launch, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        chosen_default
+            .launch
+            .env
+            .get(std::ffi::OsStr::new("MULTI_CONFIG_DIR"))
+            .unwrap(),
+        "/user/default"
+    );
+
+    // Named managed account replaces any existing case-insensitive binding with its isolated dir.
+    let mut named_launch = launch();
+    named_launch
+        .env
+        .insert("multi_config_dir".into(), "/user/default".into());
+    let target = ExecutionTarget::Harness(
+        Checked::new(HarnessTarget {
+            account: Some(managed_uuid.clone()),
+            ..of("multi", DeviceDefault {})
+        })
+        .unwrap(),
+    );
+    let chosen = runtimes.choose(&target, named_launch, false).await.unwrap();
+    assert_eq!(
+        chosen
+            .launch
+            .env
+            .get(std::ffi::OsStr::new("MULTI_CONFIG_DIR"))
+            .unwrap(),
+        pending.config_dir.as_os_str()
+    );
+    assert!(
+        !chosen
+            .launch
+            .env
+            .contains_key(std::ffi::OsStr::new("multi_config_dir"))
+    );
+
+    // Paused account fails closed with `bad_request` and never falls back to default.
+    accounts.set_paused("multi", &managed.id, true).unwrap();
+    let paused = runtimes.choose(&target, launch(), false).await;
+    assert_eq!(why(paused), lasting("bad_request"));
+
+    // Unknown account fails closed with `bad_request`.
+    let unknown_target = HarnessTarget {
+        account: Some(Uuid::new("00000000-0000-4000-8000-000000000077").unwrap()),
+        ..of("multi", DeviceDefault {})
+    };
+    assert_eq!(
+        why(choose(&runtimes, unknown_target).await),
+        lasting("bad_request")
+    );
+
+    // Deleted account fails closed with `bad_request`.
+    accounts.set_paused("multi", &managed.id, false).unwrap();
+    accounts.delete("multi", &managed.id).unwrap();
+    let deleted = runtimes.choose(&target, launch(), false).await;
+    assert_eq!(why(deleted), lasting("bad_request"));
+
+    // Non-multi-account runtime fails closed with `offer_capability_missing`.
+    let single_target = HarnessTarget {
+        account: Some(managed_uuid),
+        ..of("single", DeviceDefault {})
+    };
+    assert_eq!(
+        why(choose(&runtimes, single_target).await),
+        lasting("offer_capability_missing")
+    );
+}

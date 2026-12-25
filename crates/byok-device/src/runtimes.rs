@@ -4,6 +4,7 @@
 //! the launch with it. So this module only fills the launch, and gives a refusal its name on the
 //! wire.
 
+use crate::accounts::Accounts;
 use crate::home::Homes;
 use crate::providers::{KeyState, ProviderError, Providers};
 use crate::search::{ResolvedSearch, Search, SearchError};
@@ -58,6 +59,7 @@ pub struct Runtimes {
     candidates: Vec<Candidate>,
     providers: Arc<Providers>,
     search: Option<Arc<Search>>,
+    accounts: Option<Arc<Accounts>>,
 }
 
 impl fmt::Debug for Runtimes {
@@ -161,6 +163,7 @@ impl Runtimes {
             })
             .collect();
         let deadline = Instant::now() + LOOK_WITHIN;
+        let has_accounts = self.accounts.is_some();
         let mut scan = Scan::default();
         for (candidate, look) in self.candidates.iter().zip(looks) {
             let descriptor = candidate.runtime.descriptor();
@@ -175,8 +178,8 @@ impl Runtimes {
             };
             match looked {
                 Ok(found) => {
-                    let info =
-                        info(id, descriptor, found, host_approves).map_err(io::Error::other)?;
+                    let info = info(id, descriptor, found, host_approves, has_accounts)
+                        .map_err(io::Error::other)?;
                     scan.usable.push(info);
                 }
                 Err(cause) => scan.unavailable.push(UnavailableHarness {
@@ -198,12 +201,19 @@ impl Runtimes {
             candidates,
             providers,
             search: None,
+            accounts: None,
         }
     }
 
     /// Attaches device-local BYOK web search configuration for search-capable runtimes.
     pub fn with_search(mut self, search: Arc<Search>) -> Self {
         self.search = Some(search);
+        self
+    }
+
+    /// Attaches device-managed multi-account isolation storage for account-capable runtimes.
+    pub fn with_accounts(mut self, accounts: Arc<Accounts>) -> Self {
+        self.accounts = Some(accounts);
         self
     }
 
@@ -254,7 +264,9 @@ impl Runtimes {
         let candidate = candidates
             .find(|one| one.runtime.descriptor().id.as_str() == id)
             .ok_or_else(|| Refusal::unavailable(RuntimeUnavailableCause::RuntimeNotConfigured))?;
-        let (mut launch, sees_images) = self.fill(launch, target).await?;
+        let (mut launch, sees_images) = self
+            .fill(launch, target, candidate.runtime.descriptor())
+            .await?;
         if candidate.runtime.descriptor().search
             && let Some(resolved) = self.resolve_search(host_approves).await?
         {
@@ -319,15 +331,48 @@ impl Runtimes {
         &self,
         mut launch: Launch,
         target: &HarnessTarget,
+        descriptor: &Descriptor,
     ) -> Result<(Launch, bool), Refusal> {
         let mut sees_images = true;
         let absent = |what: &str| Refusal::of(&OpenError::Unsupported(what.into()));
-        // No runtime has these yet.
+        // No runtime has this yet.
         if target.service_tier.is_some() {
             return Err(absent("service_tier"));
         }
-        if target.account.is_some() {
-            return Err(absent("account"));
+        // ADR-0066 D4 & I11: route strictly to the named isolated account directory, never falling
+        // back to the system default sign-in.
+        if let Some(account_id) = &target.account {
+            let Some(account_cfg) = &descriptor.accounts else {
+                return Err(Refusal {
+                    reason: format!(
+                        "account_unavailable: runtime \"{}\" does not support multiple accounts",
+                        descriptor.id.as_str()
+                    ),
+                    code: Some(DeclineCode::OfferCapabilityMissing),
+                    cause: None,
+                    retryable: false,
+                });
+            };
+            let Some(accounts) = &self.accounts else {
+                return Err(Refusal::account_unavailable(format!(
+                    "account_unavailable: runtime \"{}\" has no account {} on this device",
+                    descriptor.id.as_str(),
+                    account_id.as_str()
+                )));
+            };
+            let dir = accounts
+                .resolve_for_launch(descriptor.id.as_str(), account_id.as_str())
+                .map_err(|error| {
+                    Refusal::account_unavailable(format!(
+                        "account_unavailable: runtime \"{}\" account {} {}",
+                        descriptor.id.as_str(),
+                        account_id.as_str(),
+                        error.public_reason()
+                    ))
+                })?;
+            account_cfg
+                .apply_env(&mut launch.env, &dir)
+                .map_err(|error| Refusal::account_unavailable(error.to_string()))?;
         }
         launch.effort = target.effort.as_ref().map(|word| word.as_str().to_owned());
         match &target.selection {
@@ -437,6 +482,7 @@ fn info(
     can: &Descriptor,
     found: Found,
     host_approves: bool,
+    has_accounts: bool,
 ) -> Result<HarnessInfo, PayloadError> {
     let (modes, defaults) = if can.provider {
         // An offer without a model gets the one of the profile.
@@ -455,7 +501,7 @@ fn info(
             effort: can.effort,
             service_tier: None,
             service_tier_fallback: None,
-            accounts: None,
+            accounts: (can.accounts.is_some() && has_accounts).then_some(true),
             byok_provider_id: None,
         },
     };
@@ -540,6 +586,15 @@ impl Refusal {
         Self {
             reason,
             code: Some(DeclineCode::OfferCapabilityMissing),
+            cause: None,
+            retryable: false,
+        }
+    }
+
+    fn account_unavailable(reason: String) -> Self {
+        Self {
+            reason,
+            code: Some(DeclineCode::BadRequest),
             cause: None,
             retryable: false,
         }

@@ -286,3 +286,48 @@ async fn search_is_refused_when_a_tool_gate_is_active_or_policy_is_missing() {
         serde_json::from_str(&serde_json::to_string(&search).unwrap()).unwrap();
     assert_eq!(roundtrip, search);
 }
+
+#[test]
+fn account_config_apply_env_and_identity_matching() {
+    use byok_runtime::{AccountConfig, AccountIdentity};
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    let cfg = AccountConfig {
+        config_dir_env: "RUNTIME_CONFIG_DIR".into(),
+        keychain_service_prefix: None,
+        login_args: Vec::new(),
+        login_origins: Vec::new(),
+        usage_probe: true,
+    };
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("runtime_config_dir".into(), "/old".into());
+    assert!(cfg.apply_env(&mut env, Path::new("relative/dir")).is_err());
+    cfg.apply_env(&mut env, Path::new("/isolated/dir")).unwrap();
+    assert!(!env.contains_key(OsStr::new("runtime_config_dir")));
+    assert_eq!(
+        env.get(OsStr::new("RUNTIME_CONFIG_DIR")).unwrap(),
+        "/isolated/dir"
+    );
+
+    let a = AccountIdentity {
+        email: Some("User@Example.com".into()),
+        organization: Some("org-1".into()),
+        organization_name: None,
+        plan: None,
+    };
+    let b = AccountIdentity {
+        email: Some("user@example.com".into()),
+        organization: Some("org-1".into()),
+        organization_name: Some("Org".into()),
+        plan: Some("pro".into()),
+    };
+    let c = AccountIdentity {
+        email: Some("user@example.com".into()),
+        organization: Some("org-2".into()),
+        organization_name: None,
+        plan: None,
+    };
+    assert!(a.same_account(&b));
+    assert!(!a.same_account(&c));
+}
