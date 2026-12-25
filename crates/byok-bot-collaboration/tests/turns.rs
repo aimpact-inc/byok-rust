@@ -662,6 +662,7 @@ async fn a_message_that_joins_a_turn_while_it_starts_reaches_the_agent() {
         request: "the plan".into(),
         authority: Authority::Owner,
         audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
     });
     let host = stage.host();
     let bots = Bots::new(host.runs().clone());

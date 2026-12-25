@@ -1148,6 +1148,7 @@ mod tests {
             ordinal: 1,
             authority: Authority::Owner,
             audience: Audience::DirectOwner,
+            work_class: crate::rules::WorkClass::Maintenance,
             source: Source::Event {
                 request: "go".into(),
             },

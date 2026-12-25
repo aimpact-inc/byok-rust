@@ -125,6 +125,7 @@ pub(super) fn forward(
         lane: Lane::Foreground,
         authority: quote.authority,
         audience,
+        work_class: super::work::WorkClass::Required,
         source: Source::Forward { quote, note },
         joins_until: None,
     };

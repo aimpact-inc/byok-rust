@@ -389,12 +389,18 @@ fn hands_out(to: &str, new: &str) -> Deed {
         provider: "provider".into(),
         reason: "reason".into(),
         request: "request".into(),
+        work_class: None,
     }
 }
 
 fn tells(to: &str, new: &str) -> Deed {
     let (thread, turn, text) = (thread(to), turn(new), "text".into());
-    Deed::Message { thread, turn, text }
+    Deed::Message {
+        thread,
+        turn,
+        text,
+        work_class: None,
+    }
 }
 
 fn forwards(to: &str, new: &str, message: &str) -> Deed {
@@ -403,6 +409,7 @@ fn forwards(to: &str, new: &str, message: &str) -> Deed {
         turn: turn(new),
         message: message.into(),
         note: None,
+        work_class: None,
     }
 }
 
@@ -506,6 +513,7 @@ fn story() -> Vec<Do> {
         request: "event".into(),
         authority: Authority::Owner,
         audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
     };
     let (main, work) = (thread("main"), thread("work"));
     vec![

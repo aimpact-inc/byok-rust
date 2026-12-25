@@ -294,6 +294,7 @@ fn deeds(of: &Turn, requests: Requests, unfit_items: &mut Vec<String>) -> Result
             provider: open.provider,
             reason: open.reason,
             request: open.request,
+            work_class: None,
         });
     }
     let mut planned = Vec::new();
@@ -357,6 +358,7 @@ fn deeds(of: &Turn, requests: Requests, unfit_items: &mut Vec<String>) -> Result
                 turn: new_turn("forward", index)?,
                 message,
                 note: item.note,
+                work_class: None,
             });
         }
     }
@@ -374,6 +376,7 @@ fn deeds(of: &Turn, requests: Requests, unfit_items: &mut Vec<String>) -> Result
             thread: named(item.thread_id)?,
             turn: new_turn("message", index)?,
             text: item.text,
+            work_class: None,
         });
     }
     if let Some(next) = requests.continue_thread {

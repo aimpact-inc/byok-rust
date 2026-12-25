@@ -209,6 +209,7 @@ impl World {
             request: "event".into(),
             authority,
             audience: Audience::DirectOwner,
+            work_class: WorkClass::Maintenance,
         };
         self.after(&Move::Reopen, decide(command, NOW).unwrap())
     }
@@ -1257,6 +1258,7 @@ fn an_open_ask_keeps_a_place_for_its_answer() {
             request: "event".into(),
             authority: Authority::Bot,
             audience: Audience::DirectOwner,
+            work_class: WorkClass::Maintenance,
         };
         let decision = decide(command, NOW)?;
         world = world.after(&Move::Reopen, decision);
