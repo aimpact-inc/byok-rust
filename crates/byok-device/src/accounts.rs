@@ -396,6 +396,17 @@ impl Accounts {
         identity: AccountIdentity,
         default_identity: Option<&AccountIdentity>,
     ) -> Result<ManagedAccount> {
+        self.update_verified_account(runtime, id, identity, default_identity, None)
+    }
+
+    fn update_verified_account(
+        &self,
+        runtime: &str,
+        id: &str,
+        identity: AccountIdentity,
+        default_identity: Option<&AccountIdentity>,
+        paused: Option<bool>,
+    ) -> Result<ManagedAccount> {
         if id == DEFAULT_ACCOUNT_ID {
             return Err(AccountError::DefaultImmutable);
         }
@@ -431,6 +442,9 @@ impl Accounts {
             return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()));
         };
         entry.identity = identity;
+        if let Some(paused) = paused {
+            entry.paused = paused;
+        }
         let updated = entry.clone();
         save_accounts(&state.directory, &next)?;
         state.accounts = next;
@@ -486,28 +500,24 @@ impl Accounts {
         remove_account_dir(&self.root_path, runtime, id)
     }
 
-    /// Cleans up keychain items and removes an account directory (used for failed/abandoned logins
-    /// or re-login sign-out). Also removes the registry record if present.
+    /// Cleans up the directory and keychain items of an unregistered sign-in.
     pub fn discard(&self, runtime: &str, id: &str) -> Result<()> {
-        let cfg = self.config(runtime)?.clone();
+        let cfg = self.config(runtime)?;
         if !valid_runtime(runtime) || !valid_uuid(id) {
             return Err(AccountError::InvalidIdentity("invalid account identity"));
         }
-        let home = self.home_path(runtime, id);
-        let keychain_result = cleanup_keychain(&self.cleaner, &cfg, &home);
+        let state = self.state();
+        if state
+            .accounts
+            .iter()
+            .any(|account| account.runtime == runtime && account.id == id)
         {
-            let mut state = self.state();
-            if state
-                .accounts
-                .iter()
-                .any(|account| account.runtime == runtime && account.id == id)
-            {
-                let mut next = state.accounts.clone();
-                next.retain(|account| !(account.runtime == runtime && account.id == id));
-                save_accounts(&state.directory, &next)?;
-                state.accounts = next;
-            }
+            return Err(AccountError::InvalidIdentity(
+                "account is already registered",
+            ));
         }
+        let home = self.home_path(runtime, id);
+        let keychain_result = cleanup_keychain(&self.cleaner, cfg, &home);
         let dir_result = remove_account_dir(&self.root_path, runtime, id);
         keychain_result?;
         dir_result
@@ -603,6 +613,13 @@ impl Accounts {
             env,
             args: login_args,
         } = self.prepare_login(runtime_id, &target, base_launch.env.clone())?;
+        // The CLI can replace its credentials before the identity probe runs. Keep the
+        // account paused across failures and restarts until a new login has been verified.
+        let was_paused = if let LoginTarget::Account(id) = &target {
+            Some(self.pause_for_login(runtime_id, id)?)
+        } else {
+            None
+        };
         let mut command = Command::new(executable);
         command
             .env_clear()
@@ -696,40 +713,48 @@ impl Accounts {
                 }
             }
             LoginTarget::Account(id) => {
-                let status = runtime.account_status(Launch { env, ..base_launch }).await;
-                let identity = match status {
-                    Ok(AccountStatus::SignedIn {
-                        identity: Some(identity),
-                        ..
-                    }) => identity,
-                    _ => {
-                        let _ = self.discard(runtime_id, &id);
-                        return Ok(LoginOutcome::Failed {
-                            reason: "no_identity",
-                            challenge,
-                        });
-                    }
+                let status = runtime
+                    .account_status(Launch { env, ..base_launch })
+                    .await?;
+                let AccountStatus::SignedIn {
+                    identity: Some(identity),
+                    ..
+                } = status
+                else {
+                    return Ok(LoginOutcome::Failed {
+                        reason: "no_identity",
+                        challenge,
+                    });
                 };
-                match self.update_identity(runtime_id, &id, identity, default_identity) {
+                match self.update_verified_account(
+                    runtime_id,
+                    &id,
+                    identity,
+                    default_identity,
+                    was_paused,
+                ) {
                     Ok(account) => Ok(LoginOutcome::Updated(account)),
-                    Err(AccountError::Duplicate(_)) => {
-                        let _ = self.discard(runtime_id, &id);
-                        Ok(LoginOutcome::Failed {
-                            reason: "duplicate",
-                            challenge,
-                        })
-                    }
-                    Err(AccountError::MissingIdentity) => {
-                        let _ = self.discard(runtime_id, &id);
-                        Ok(LoginOutcome::Failed {
-                            reason: "no_identity",
-                            challenge,
-                        })
-                    }
+                    Err(AccountError::Duplicate(_)) => Ok(LoginOutcome::Failed {
+                        reason: "duplicate",
+                        challenge,
+                    }),
+                    Err(AccountError::MissingIdentity) => Ok(LoginOutcome::Failed {
+                        reason: "no_identity",
+                        challenge,
+                    }),
                     Err(error) => Err(error),
                 }
             }
         }
+    }
+
+    fn pause_for_login(&self, runtime: &str, id: &str) -> Result<bool> {
+        let mut was_paused = false;
+        self.update_account(runtime, id, |account| {
+            was_paused = account.paused;
+            account.paused = true;
+        })?;
+        Ok(was_paused)
     }
 
     fn apply_probe_env(&self, runtime: &str, id: &str, launch: &mut Launch) -> Result<()> {
@@ -1087,6 +1112,7 @@ mod tests {
         seen_envs: Arc<Mutex<Vec<Option<String>>>>,
         status_by_dir: Arc<BTreeMap<String, AccountStatus>>,
         usage_calls: Arc<AtomicUsize>,
+        managed_status_error: Option<OpenError>,
     }
 
     #[async_trait]
@@ -1122,6 +1148,9 @@ mod tests {
                 .and_then(|v| v.to_str())
                 .map(str::to_owned);
             self.seen_envs.lock().unwrap().push(value.clone());
+            if let (Some(_), Some(error)) = (&value, &self.managed_status_error) {
+                return Err(error.clone());
+            }
             let key = value.unwrap_or_else(|| DEFAULT_ACCOUNT_ID.into());
             let fallback = self
                 .status_by_dir
@@ -1343,6 +1372,7 @@ mod tests {
             seen_envs: seen_envs.clone(),
             status_by_dir: Arc::new(status_by_dir),
             usage_calls: Arc::new(AtomicUsize::new(0)),
+            managed_status_error: None,
         };
 
         let default_status = accounts
@@ -1407,6 +1437,80 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn relogin_keeps_an_existing_account_when_identity_probe_times_out() {
+        use byok_runtime::{Unavailable, UnavailableCause};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = DeviceRoot::open(&dir.path().canonicalize().unwrap().join("root")).unwrap();
+        let desc = multi_descriptor("alpha", "ALPHA_CONFIG_DIR", Some("Alpha-creds-"));
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let cleaner: KeychainCleaner = {
+            let cleaned = cleaned.clone();
+            Arc::new(move |_, _| {
+                cleaned.fetch_add(1, Ordering::SeqCst);
+                Ok(1)
+            })
+        };
+        let accounts =
+            Accounts::open_with_cleaner(&root, std::slice::from_ref(&desc), cleaner).unwrap();
+        let pending = accounts.allocate("alpha").unwrap();
+        let account = accounts
+            .commit(
+                &pending,
+                identity("test@example.com", None),
+                Some("work"),
+                None,
+            )
+            .unwrap();
+        let login = dir.path().join("login");
+        fs::write(&login, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = OpenError::Unavailable(Unavailable {
+            cause: UnavailableCause::TimedOut,
+            reason: "identity probe timed out".into(),
+        });
+        let runtime = StubRuntime {
+            descriptor: desc.clone(),
+            seen_envs: Arc::new(Mutex::new(Vec::new())),
+            status_by_dir: Arc::new(BTreeMap::new()),
+            usage_calls: Arc::new(AtomicUsize::new(0)),
+            managed_status_error: Some(error.clone()),
+        };
+
+        let result = accounts
+            .run_login(
+                &runtime,
+                &login,
+                LoginTarget::Account(account.id.clone()),
+                base_launch(dir.path()),
+                Duration::from_secs(5),
+            )
+            .await;
+        drop(accounts);
+
+        let accounts = Accounts::open(&root, &[desc]).unwrap();
+        let kept = accounts
+            .get("alpha", &account.id)
+            .expect("delete requires an explicit request");
+        assert_eq!(
+            kept,
+            ManagedAccount {
+                paused: true,
+                ..account.clone()
+            }
+        );
+        assert_eq!(
+            accounts.resolve_for_launch("alpha", &account.id),
+            Err(AccountLookupError::Paused)
+        );
+        assert!(pending.config_dir.is_dir());
+        assert_eq!(cleaned.load(Ordering::SeqCst), 0);
+        assert!(matches!(result, Err(AccountError::Runtime(actual)) if actual == error));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn run_login_cleans_up_duplicate_and_failed_attempts() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1461,6 +1565,7 @@ mod tests {
             seen_envs: Arc::new(Mutex::new(Vec::new())),
             status_by_dir: Arc::new(status_by_dir),
             usage_calls: Arc::new(AtomicUsize::new(0)),
+            managed_status_error: None,
         };
 
         let failed = accounts
