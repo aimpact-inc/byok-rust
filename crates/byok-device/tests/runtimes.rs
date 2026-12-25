@@ -754,11 +754,12 @@ async fn multi_account_routes_isolated_env_fails_closed_and_projects_hello() {
     .await;
     assert_eq!(why(refused), lasting("bad_request"));
 
-    // With `.with_accounts(...)`, hello advertises `accounts: true` only for multi-account runtimes
-    // and never includes private email metadata.
+    // Startup reopens managed accounts under the recovered device root. The capability
+    // advertises support without exposing the registry's identity metadata.
     let runtimes = device
-        .runtimes(vec![multi, single])
-        .with_accounts(accounts.clone());
+        .runtimes(vec![multi.clone(), single.clone()])
+        .with_device_accounts(&homes)
+        .unwrap();
     let scan = runtimes.scan(&homes, BTreeMap::new(), false).await.unwrap();
     let multi_info = scan
         .usable
@@ -821,6 +822,11 @@ async fn multi_account_routes_isolated_env_fails_closed_and_projects_hello() {
             .contains_key(std::ffi::OsStr::new("multi_config_dir"))
     );
 
+    // Share one live registry for interactive control changes and execution.
+    drop(runtimes);
+    let runtimes = device
+        .runtimes(vec![multi, single])
+        .with_accounts(accounts.clone());
     // Paused account fails closed with `bad_request` and never falls back to default.
     accounts.set_paused("multi", &managed.id, true).unwrap();
     let paused = runtimes.choose(&target, launch(), false).await;

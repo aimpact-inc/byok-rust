@@ -23,8 +23,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fmt, fs};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
@@ -35,6 +36,7 @@ const INDEX_FILE: &str = "accounts.json";
 const HOME_DIR: &str = "home";
 const FILE_VERSION: u32 = 1;
 const OUTPUT_MAX_BYTES: usize = 64 * 1024;
+const CODE_MAX_BYTES: usize = 4096;
 /// Maximum display label length in Unicode scalar values (mirrors TS `ACCOUNT_LABEL_MAX`).
 pub const ACCOUNT_LABEL_MAX: usize = 64;
 /// Reserved identifier naming the runtime's own system default configuration directory.
@@ -52,6 +54,8 @@ pub enum AccountLookupError {
     NotFound,
     #[error("is paused on this device")]
     Paused,
+    #[error("needs its sign-in verified")]
+    VerificationRequired,
     #[error("has no configuration directory on this device")]
     DirectoryMissing,
 }
@@ -62,6 +66,7 @@ impl AccountLookupError {
             Self::Unsupported => "does not support multiple accounts",
             Self::NotFound => "is not registered on this device",
             Self::Paused => "is paused on this device",
+            Self::VerificationRequired => "needs its sign-in verified",
             Self::DirectoryMissing => "is unavailable on this device",
         }
     }
@@ -85,6 +90,8 @@ pub enum AccountError {
     StoreInvalid(&'static str),
     #[error("the runtime does not declare login arguments")]
     LoginUnsupported,
+    #[error("a sign-in is already running for that account")]
+    LoginBusy,
     #[error("the account configuration directory is not valid UTF-8")]
     InvalidPath,
     #[error(transparent)]
@@ -109,6 +116,9 @@ pub struct ManagedAccount {
     pub label: String,
     pub identity: AccountIdentity,
     pub paused: bool,
+    /// Prevents execution while the CLI could have changed its login without a verified identity.
+    #[serde(default)]
+    pub verification_required: bool,
     pub created_at: String,
 }
 
@@ -151,6 +161,21 @@ pub struct SignInChallenge {
     pub needs_code: bool,
 }
 
+/// Local sign-in controls held by the product. Dropping the cancellation sender stops the sign-in.
+pub struct LoginInteraction {
+    pub challenge: watch::Sender<SignInChallenge>,
+    pub code: oneshot::Receiver<String>,
+    pub cancel: oneshot::Receiver<()>,
+}
+
+impl fmt::Debug for LoginInteraction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoginInteraction")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Outcome of a completed login attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginOutcome {
@@ -162,6 +187,9 @@ pub enum LoginOutcome {
         challenge: SignInChallenge,
     },
     TimedOut {
+        challenge: SignInChallenge,
+    },
+    Cancelled {
         challenge: SignInChallenge,
     },
 }
@@ -176,6 +204,18 @@ struct StoredFile {
 struct State {
     directory: Directory,
     accounts: Vec<ManagedAccount>,
+    logins: BTreeSet<(String, String)>,
+}
+
+struct LoginSlot<'a> {
+    accounts: &'a Accounts,
+    key: (String, String),
+}
+
+impl Drop for LoginSlot<'_> {
+    fn drop(&mut self) {
+        self.accounts.state().logins.remove(&self.key);
+    }
 }
 
 /// Thread-safe registry of isolated per-runtime CLI accounts under one locked [`DeviceRoot`].
@@ -228,6 +268,7 @@ impl Accounts {
             state: Mutex::new(State {
                 directory,
                 accounts,
+                logins: BTreeSet::new(),
             }),
             cleaner,
             _lock: root.share(),
@@ -316,6 +357,9 @@ impl Accounts {
         if account.paused {
             return Err(AccountLookupError::Paused);
         }
+        if account.verification_required {
+            return Err(AccountLookupError::VerificationRequired);
+        }
         let home = self.home_path(runtime, id);
         if !home.is_dir() {
             return Err(AccountLookupError::DirectoryMissing);
@@ -378,6 +422,7 @@ impl Accounts {
             label: sanitize_label(label.unwrap_or("")),
             identity,
             paused: false,
+            verification_required: false,
             created_at: now_rfc3339(),
         };
         let mut next = state.accounts.clone();
@@ -431,6 +476,7 @@ impl Accounts {
             return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()));
         };
         entry.identity = identity;
+        entry.verification_required = false;
         let updated = entry.clone();
         save_accounts(&state.directory, &next)?;
         state.accounts = next;
@@ -470,6 +516,7 @@ impl Accounts {
         if self.get(runtime, id).is_none() {
             return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()));
         }
+        let _slot = self.lock_login(runtime, &LoginTarget::Account(id.to_owned()))?;
         let home = self.home_path(runtime, id);
         cleanup_keychain(&self.cleaner, &cfg, &home)?;
         {
@@ -486,28 +533,24 @@ impl Accounts {
         remove_account_dir(&self.root_path, runtime, id)
     }
 
-    /// Cleans up keychain items and removes an account directory (used for failed/abandoned logins
-    /// or re-login sign-out). Also removes the registry record if present.
+    /// Cleans up the directory and keychain items of an unregistered sign-in.
     pub fn discard(&self, runtime: &str, id: &str) -> Result<()> {
-        let cfg = self.config(runtime)?.clone();
+        let cfg = self.config(runtime)?;
         if !valid_runtime(runtime) || !valid_uuid(id) {
             return Err(AccountError::InvalidIdentity("invalid account identity"));
         }
-        let home = self.home_path(runtime, id);
-        let keychain_result = cleanup_keychain(&self.cleaner, &cfg, &home);
+        let state = self.state();
+        if state
+            .accounts
+            .iter()
+            .any(|account| account.runtime == runtime && account.id == id)
         {
-            let mut state = self.state();
-            if state
-                .accounts
-                .iter()
-                .any(|account| account.runtime == runtime && account.id == id)
-            {
-                let mut next = state.accounts.clone();
-                next.retain(|account| !(account.runtime == runtime && account.id == id));
-                save_accounts(&state.directory, &next)?;
-                state.accounts = next;
-            }
+            return Err(AccountError::InvalidIdentity(
+                "account is already registered",
+            ));
         }
+        let home = self.home_path(runtime, id);
+        let keychain_result = cleanup_keychain(&self.cleaner, cfg, &home);
         let dir_result = remove_account_dir(&self.root_path, runtime, id);
         keychain_result?;
         dir_result
@@ -610,8 +653,7 @@ impl Accounts {
         ))
     }
 
-    /// Runs a runtime's own login command for `target`, verifies the resulting non-secret account
-    /// identity via `runtime.account_status`, and cleans up on failure, duplicate, or timeout.
+    /// Runs the runtime's login command when it can finish without reading a pasted code.
     pub async fn run_login(
         &self,
         runtime: &dyn Runtime,
@@ -620,52 +662,112 @@ impl Accounts {
         base_launch: Launch,
         deadline: Duration,
     ) -> Result<LoginOutcome> {
+        self.login(runtime, executable, target, base_launch, deadline, None)
+            .await
+    }
+
+    /// Publishes the validated challenge while the CLI runs and relays one pasted code to it.
+    ///
+    /// The deadline and cancellation apply while the login process runs. A successful exit
+    /// proceeds to identity verification and updates the registry before reporting success.
+    pub async fn run_login_interactive(
+        &self,
+        runtime: &dyn Runtime,
+        executable: &Path,
+        target: LoginTarget,
+        base_launch: Launch,
+        deadline: Duration,
+        interaction: LoginInteraction,
+    ) -> Result<LoginOutcome> {
+        self.login(
+            runtime,
+            executable,
+            target,
+            base_launch,
+            deadline,
+            Some(interaction),
+        )
+        .await
+    }
+
+    async fn login(
+        &self,
+        runtime: &dyn Runtime,
+        executable: &Path,
+        target: LoginTarget,
+        base_launch: Launch,
+        deadline: Duration,
+        interaction: Option<LoginInteraction>,
+    ) -> Result<LoginOutcome> {
         let runtime_id = runtime.descriptor().id.as_str();
-        let origins = self.config(runtime_id)?.login_origins.clone();
+        let origins = &self.config(runtime_id)?.login_origins;
+        let _slot = self.lock_login(runtime_id, &target)?;
         let LoginPlan {
             pending,
             env,
             args: login_args,
         } = self.prepare_login(runtime_id, &target, base_launch.env.clone())?;
+        if let LoginTarget::Account(id) = &target {
+            // The CLI can replace its credentials before the identity probe runs.
+            self.update_account(runtime_id, id, |account| {
+                account.verification_required = true
+            })?;
+        }
         let mut command = Command::new(executable);
         command
             .env_clear()
             .envs(&env)
             .args(&login_args)
-            .stdin(Stdio::null())
+            .stdin(if interaction.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let run = run_bounded_output(command, deadline).await;
-        let (success, output) = match run {
-            Ok(Some(res)) => res,
-            Ok(None) => {
-                if let Some(pending) = &pending {
-                    let _ = self.discard(runtime_id, &pending.id);
-                }
-                return Ok(LoginOutcome::TimedOut {
-                    challenge: SignInChallenge::default(),
-                });
+        let result = match run_bounded_login(command, deadline, origins, interaction).await {
+            Ok((LoginExit::Exited(true), challenge)) => {
+                self.verify_login(
+                    runtime,
+                    target,
+                    base_launch,
+                    env,
+                    pending.as_ref(),
+                    challenge,
+                )
+                .await
             }
-            Err(error) => {
-                if let Some(pending) = &pending {
-                    let _ = self.discard(runtime_id, &pending.id);
-                }
-                return Err(error.into());
+            Ok((LoginExit::Exited(false), challenge)) => {
+                let reason = if challenge.url.is_none() {
+                    "no_link"
+                } else {
+                    "exited"
+                };
+                Ok(LoginOutcome::Failed { reason, challenge })
             }
+            Ok((LoginExit::TimedOut, challenge)) => Ok(LoginOutcome::TimedOut { challenge }),
+            Ok((LoginExit::Cancelled, challenge)) => Ok(LoginOutcome::Cancelled { challenge }),
+            Err(error) => Err(error.into()),
         };
-        let challenge = extract_sign_in_challenge(&output, &origins);
-        if !success {
-            if let Some(pending) = &pending {
-                let _ = self.discard(runtime_id, &pending.id);
-            }
-            let reason = if challenge.url.is_none() {
-                "no_link"
-            } else {
-                "exited"
-            };
-            return Ok(LoginOutcome::Failed { reason, challenge });
+        if let Some(pending) = pending
+            && !matches!(result, Ok(LoginOutcome::Registered(_)))
+        {
+            self.discard(runtime_id, &pending.id)?;
         }
+        result
+    }
+
+    async fn verify_login(
+        &self,
+        runtime: &dyn Runtime,
+        target: LoginTarget,
+        base_launch: Launch,
+        env: BTreeMap<OsString, OsString>,
+        pending: Option<&PendingAccount>,
+        challenge: SignInChallenge,
+    ) -> Result<LoginOutcome> {
+        let runtime_id = runtime.descriptor().id.as_str();
         let default_status = runtime.account_status(base_launch.clone()).await.ok();
         let default_identity = match &default_status {
             Some(AccountStatus::SignedIn { identity, .. }) => identity.as_ref(),
@@ -683,77 +785,76 @@ impl Accounts {
                 let Some(pending) = pending else {
                     unreachable!("new login always allocates a pending directory");
                 };
-                let status = runtime.account_status(Launch { env, ..base_launch }).await;
-                let identity = match status {
-                    Ok(AccountStatus::SignedIn {
-                        identity: Some(identity),
-                        ..
-                    }) => identity,
-                    _ => {
-                        let _ = self.discard(runtime_id, &pending.id);
-                        return Ok(LoginOutcome::Failed {
-                            reason: "no_identity",
-                            challenge,
-                        });
-                    }
+                let status = runtime
+                    .account_status(Launch { env, ..base_launch })
+                    .await?;
+                let AccountStatus::SignedIn {
+                    identity: Some(identity),
+                    ..
+                } = status
+                else {
+                    return Ok(LoginOutcome::Failed {
+                        reason: "no_identity",
+                        challenge,
+                    });
                 };
-                match self.commit(&pending, identity, None, default_identity) {
+                match self.commit(pending, identity, None, default_identity) {
                     Ok(account) => Ok(LoginOutcome::Registered(account)),
-                    Err(AccountError::Duplicate(_)) => {
-                        let _ = self.discard(runtime_id, &pending.id);
-                        Ok(LoginOutcome::Failed {
-                            reason: "duplicate",
-                            challenge,
-                        })
-                    }
-                    Err(AccountError::MissingIdentity) => {
-                        let _ = self.discard(runtime_id, &pending.id);
-                        Ok(LoginOutcome::Failed {
-                            reason: "no_identity",
-                            challenge,
-                        })
-                    }
-                    Err(error) => {
-                        let _ = self.discard(runtime_id, &pending.id);
-                        Err(error)
-                    }
+                    Err(AccountError::Duplicate(_)) => Ok(LoginOutcome::Failed {
+                        reason: "duplicate",
+                        challenge,
+                    }),
+                    Err(AccountError::MissingIdentity) => Ok(LoginOutcome::Failed {
+                        reason: "no_identity",
+                        challenge,
+                    }),
+                    Err(error) => Err(error),
                 }
             }
             LoginTarget::Account(id) => {
-                let status = runtime.account_status(Launch { env, ..base_launch }).await;
-                let identity = match status {
-                    Ok(AccountStatus::SignedIn {
-                        identity: Some(identity),
-                        ..
-                    }) => identity,
-                    _ => {
-                        let _ = self.discard(runtime_id, &id);
-                        return Ok(LoginOutcome::Failed {
-                            reason: "no_identity",
-                            challenge,
-                        });
-                    }
+                let status = runtime
+                    .account_status(Launch { env, ..base_launch })
+                    .await?;
+                let AccountStatus::SignedIn {
+                    identity: Some(identity),
+                    ..
+                } = status
+                else {
+                    return Ok(LoginOutcome::Failed {
+                        reason: "no_identity",
+                        challenge,
+                    });
                 };
                 match self.update_identity(runtime_id, &id, identity, default_identity) {
                     Ok(account) => Ok(LoginOutcome::Updated(account)),
-                    Err(AccountError::Duplicate(_)) => {
-                        let _ = self.discard(runtime_id, &id);
-                        Ok(LoginOutcome::Failed {
-                            reason: "duplicate",
-                            challenge,
-                        })
-                    }
-                    Err(AccountError::MissingIdentity) => {
-                        let _ = self.discard(runtime_id, &id);
-                        Ok(LoginOutcome::Failed {
-                            reason: "no_identity",
-                            challenge,
-                        })
-                    }
+                    Err(AccountError::Duplicate(_)) => Ok(LoginOutcome::Failed {
+                        reason: "duplicate",
+                        challenge,
+                    }),
+                    Err(AccountError::MissingIdentity) => Ok(LoginOutcome::Failed {
+                        reason: "no_identity",
+                        challenge,
+                    }),
                     Err(error) => Err(error),
                 }
             }
         }
+    }
+
+    fn lock_login(&self, runtime: &str, target: &LoginTarget) -> Result<LoginSlot<'_>> {
+        let id = match target {
+            LoginTarget::New => "new",
+            LoginTarget::Default => DEFAULT_ACCOUNT_ID,
+            LoginTarget::Account(id) => id,
+        };
+        let key = (runtime.to_owned(), id.to_owned());
+        if !self.state().logins.insert(key.clone()) {
+            return Err(AccountError::LoginBusy);
+        }
+        Ok(LoginSlot {
+            accounts: self,
+            key,
+        })
     }
 
     fn apply_probe_env(&self, runtime: &str, id: &str, launch: &mut Launch) -> Result<()> {
@@ -824,11 +925,22 @@ pub fn sign_in_url(target: &str, origins: &[String]) -> Option<String> {
 
 /// Extracts a validated sign-in URL, optional device code, and code-paste hint from bounded CLI output.
 pub fn extract_sign_in_challenge(output: &str, origins: &[String]) -> SignInChallenge {
-    let clean = strip_ansi(output);
+    parse_challenge(&strip_ansi(output), origins, true)
+}
+
+fn challenge_separator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`')
+}
+
+fn parse_challenge(clean: &str, origins: &[String], complete: bool) -> SignInChallenge {
+    let tokens = if complete {
+        clean
+    } else {
+        // A chunk can end midway through a link, right after an allowed origin.
+        &clean[..clean.rfind(challenge_separator).unwrap_or(0)]
+    };
     let mut challenge = SignInChallenge::default();
-    for raw in
-        clean.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`'))
-    {
+    for raw in tokens.split(challenge_separator) {
         let token = raw.trim_end_matches(['.', ',', ';', ':', ')', ']']);
         if challenge.url.is_none()
             && token.starts_with("https://")
@@ -923,52 +1035,141 @@ fn remove_account_dir(accounts_root: &Path, runtime: &str, id: &str) -> Result<(
     }
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(stream: Option<R>) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if let Some(mut reader) = stream {
-        let mut chunk = [0u8; 4096];
-        loop {
-            match reader.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let room = OUTPUT_MAX_BYTES.saturating_sub(buf.len());
-                    if room > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(room)]);
-                    }
+/// Reads both streams without letting a loud CLI block sign-in or fill device memory.
+async fn read_login_output<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+    origins: &[String],
+    challenge: &watch::Sender<SignInChallenge>,
+) -> io::Result<()> {
+    let Some(mut stream) = stream else {
+        return Ok(());
+    };
+    let mut output = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let count = stream.read(&mut chunk).await?;
+        if output.len() < OUTPUT_MAX_BYTES {
+            let room = OUTPUT_MAX_BYTES - output.len();
+            output.extend_from_slice(&chunk[..count.min(room)]);
+            let clean = strip_ansi(&String::from_utf8_lossy(&output));
+            let parsed = parse_challenge(&clean, origins, count == 0);
+            challenge.send_if_modified(|current| {
+                let next = SignInChallenge {
+                    url: current.url.clone().or(parsed.url),
+                    user_code: current.user_code.clone().or(parsed.user_code),
+                    needs_code: current.needs_code || parsed.needs_code,
+                };
+                if *current == next {
+                    return false;
                 }
-            }
+                *current = next;
+                true
+            });
+        }
+        if count == 0 {
+            return Ok(());
         }
     }
-    buf
 }
 
-async fn run_bounded_output(
+async fn send_login_code(
+    code: &mut Option<oneshot::Receiver<String>>,
+    stdin: &mut Option<ChildStdin>,
+    challenge: &watch::Sender<SignInChallenge>,
+) -> io::Result<()> {
+    let Some(incoming) = code.as_mut() else {
+        return std::future::pending().await;
+    };
+    let received = incoming.await;
+    *code = None;
+    let Some(mut input) = stdin.take() else {
+        return Ok(());
+    };
+    let Ok(code) = received else {
+        return Ok(());
+    };
+    if !challenge.borrow().needs_code {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "login is not asking for a code",
+        ));
+    }
+    let code = code.trim();
+    if code.is_empty() || code.len() > CODE_MAX_BYTES || code.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid sign-in code",
+        ));
+    }
+    let line = format!("{code}\n");
+    match input.write_all(line.as_bytes()).await {
+        Ok(()) => {}
+        // A browser callback can finish sign-in before a pasted code arrives.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+enum LoginExit {
+    Exited(bool),
+    TimedOut,
+    Cancelled,
+}
+
+async fn run_bounded_login(
     mut command: Command,
     deadline: Duration,
-) -> io::Result<Option<(bool, String)>> {
-    let mut child = command.spawn()?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let work = async {
-        let (status, out, err) = tokio::join!(
-            child.wait(),
-            read_capped(stdout.take()),
-            read_capped(stderr.take())
-        );
-        let status = status?;
-        let mut combined = String::from_utf8_lossy(&out).into_owned();
-        combined.push('\n');
-        combined.push_str(&String::from_utf8_lossy(&err));
-        Ok::<_, io::Error>((status.success(), combined))
+    origins: &[String],
+    interaction: Option<LoginInteraction>,
+) -> io::Result<(LoginExit, SignInChallenge)> {
+    let (challenge, mut code, cancel) = if let Some(LoginInteraction {
+        challenge,
+        code,
+        cancel,
+    }) = interaction
+    {
+        challenge.send_replace(SignInChallenge::default());
+        (challenge, Some(code), Some(cancel))
+    } else {
+        (watch::channel(SignInChallenge::default()).0, None, None)
     };
-    match timeout(deadline, work).await {
-        Ok(Ok(res)) => Ok(Some(res)),
-        Ok(Err(error)) => Err(error),
-        Err(_) => {
-            let _ = child.kill().await;
-            Ok(None)
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let work = async {
+        let wait = async {
+            loop {
+                tokio::select! {
+                    status = child.wait() => return status,
+                    result = send_login_code(&mut code, &mut stdin, &challenge) => result?,
+                }
+            }
+        };
+        let (status, (), ()) = tokio::try_join!(
+            wait,
+            read_login_output(stdout, origins, &challenge),
+            read_login_output(stderr, origins, &challenge),
+        )?;
+        Ok::<_, io::Error>(LoginExit::Exited(status.success()))
+    };
+    let cancelled = async {
+        if let Some(cancel) = cancel {
+            let _ = cancel.await;
+        } else {
+            std::future::pending().await
         }
+    };
+    let outcome = tokio::select! {
+        outcome = timeout(deadline, work) => outcome.unwrap_or(Ok(LoginExit::TimedOut)),
+        () = cancelled => Ok(LoginExit::Cancelled),
+    };
+    if !matches!(outcome, Ok(LoginExit::Exited(_))) {
+        child.kill().await?;
     }
+    let challenge = challenge.borrow().clone();
+    outcome.map(|exit| (exit, challenge))
 }
 
 fn load_accounts(directory: &Directory) -> Result<Vec<ManagedAccount>> {
@@ -1112,6 +1313,7 @@ mod tests {
         seen_envs: Arc<Mutex<Vec<Option<String>>>>,
         status_by_dir: Arc<BTreeMap<String, AccountStatus>>,
         usage_calls: Arc<AtomicUsize>,
+        managed_status_error: Option<OpenError>,
     }
 
     #[async_trait]
@@ -1147,6 +1349,9 @@ mod tests {
                 .and_then(|v| v.to_str())
                 .map(str::to_owned);
             self.seen_envs.lock().unwrap().push(value.clone());
+            if let (Some(_), Some(error)) = (&value, &self.managed_status_error) {
+                return Err(error.clone());
+            }
             let key = value.unwrap_or_else(|| DEFAULT_ACCOUNT_ID.into());
             let fallback = self
                 .status_by_dir
@@ -1368,6 +1573,7 @@ mod tests {
             seen_envs: seen_envs.clone(),
             status_by_dir: Arc::new(status_by_dir),
             usage_calls: Arc::new(AtomicUsize::new(0)),
+            managed_status_error: None,
         };
 
         let default_status = accounts
@@ -1432,6 +1638,261 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn relogin_keeps_an_existing_account_when_identity_probe_times_out() {
+        use byok_runtime::{Unavailable, UnavailableCause};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = DeviceRoot::open(&dir.path().canonicalize().unwrap().join("root")).unwrap();
+        let desc = multi_descriptor("alpha", "ALPHA_CONFIG_DIR", Some("Alpha-creds-"));
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let cleaner: KeychainCleaner = {
+            let cleaned = cleaned.clone();
+            Arc::new(move |_, _| {
+                cleaned.fetch_add(1, Ordering::SeqCst);
+                Ok(1)
+            })
+        };
+        let accounts =
+            Accounts::open_with_cleaner(&root, std::slice::from_ref(&desc), cleaner).unwrap();
+        let pending = accounts.allocate("alpha").unwrap();
+        let account = accounts
+            .commit(
+                &pending,
+                identity("test@example.com", None),
+                Some("work"),
+                None,
+            )
+            .unwrap();
+        let login = dir.path().join("login");
+        fs::write(&login, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = OpenError::Unavailable(Unavailable {
+            cause: UnavailableCause::TimedOut,
+            reason: "identity probe timed out".into(),
+        });
+        let runtime = StubRuntime {
+            descriptor: desc.clone(),
+            seen_envs: Arc::new(Mutex::new(Vec::new())),
+            status_by_dir: Arc::new(BTreeMap::new()),
+            usage_calls: Arc::new(AtomicUsize::new(0)),
+            managed_status_error: Some(error.clone()),
+        };
+
+        let result = accounts
+            .run_login(
+                &runtime,
+                &login,
+                LoginTarget::Account(account.id.clone()),
+                base_launch(dir.path()),
+                Duration::from_secs(5),
+            )
+            .await;
+        drop(accounts);
+
+        let accounts = Accounts::open(&root, &[desc]).unwrap();
+        let kept = accounts
+            .get("alpha", &account.id)
+            .expect("delete requires an explicit request");
+        assert_eq!(
+            kept,
+            ManagedAccount {
+                verification_required: true,
+                ..account.clone()
+            }
+        );
+        assert_eq!(
+            accounts.resolve_for_launch("alpha", &account.id),
+            Err(AccountLookupError::VerificationRequired)
+        );
+        assert!(pending.config_dir.is_dir());
+        assert_eq!(cleaned.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(&result, Err(AccountError::Runtime(actual)) if actual == &error),
+            "{result:?}"
+        );
+
+        let runtime = successful_managed_probe(runtime.descriptor.clone());
+        for paused in [false, true] {
+            accounts.set_paused("alpha", &account.id, paused).unwrap();
+            let outcome = accounts
+                .run_login(
+                    &runtime,
+                    &login,
+                    LoginTarget::Account(account.id.clone()),
+                    base_launch(dir.path()),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            let LoginOutcome::Updated(verified) = outcome else {
+                panic!("sign-in failed")
+            };
+            assert!(!verified.verification_required);
+            assert_eq!(verified.paused, paused);
+            assert_eq!(
+                accounts.resolve_for_launch("alpha", &account.id).is_ok(),
+                !paused
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_login(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let login = dir.join("login");
+        fs::write(&login, script).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        login
+    }
+
+    #[cfg(unix)]
+    fn successful_managed_probe(descriptor: Descriptor) -> StubRuntime {
+        StubRuntime {
+            descriptor,
+            seen_envs: Arc::new(Mutex::new(Vec::new())),
+            status_by_dir: Arc::new(BTreeMap::from([
+                (
+                    "*".into(),
+                    AccountStatus::SignedIn {
+                        subscription: true,
+                        identity: Some(identity("test@example.com", None)),
+                    },
+                ),
+                (
+                    DEFAULT_ACCOUNT_ID.into(),
+                    AccountStatus::SignedOut { reason: None },
+                ),
+            ])),
+            usage_calls: Arc::new(AtomicUsize::new(0)),
+            managed_status_error: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_sign_in_shows_challenge_and_relays_a_code_before_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DeviceRoot::open(&dir.path().canonicalize().unwrap().join("root")).unwrap();
+        let desc = multi_descriptor("alpha", "ALPHA_CONFIG_DIR", None);
+        let accounts = Accounts::open(&root, std::slice::from_ref(&desc)).unwrap();
+        let runtime = successful_managed_probe(desc);
+        let login = fake_login(
+            dir.path(),
+            r#"#!/bin/sh
+printf 'See https://invalid.example/fake\n'
+printf 'Open https://auth.example/sign-in ABCD-1234\n' >&2
+printf 'Paste the authorization code:'
+IFS= read -r code && [ "$code" = 'browser-result' ]
+"#,
+        );
+        let (challenge, mut observed) = watch::channel(SignInChallenge::default());
+        let (reply, code) = oneshot::channel();
+        let (_stop, cancel) = oneshot::channel();
+        let waiting = async {
+            let prompt = observed
+                .wait_for(|challenge| challenge.needs_code && challenge.url.is_some())
+                .await
+                .unwrap()
+                .clone();
+            assert_eq!(prompt.url.as_deref(), Some("https://auth.example/sign-in"));
+            assert_eq!(prompt.user_code.as_deref(), Some("ABCD-1234"));
+            assert!(accounts.list_managed(Some("alpha")).is_empty());
+            reply.send("browser-result".into()).unwrap();
+        };
+        let (outcome, ()) = tokio::join!(
+            accounts.run_login_interactive(
+                &runtime,
+                &login,
+                LoginTarget::New,
+                base_launch(dir.path()),
+                Duration::from_secs(5),
+                LoginInteraction {
+                    challenge,
+                    code,
+                    cancel
+                },
+            ),
+            waiting,
+        );
+        let LoginOutcome::Registered(account) = outcome.unwrap() else {
+            panic!("sign-in failed")
+        };
+        assert!(accounts.resolve_for_launch("alpha", &account.id).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_or_timing_out_a_live_sign_in_cleans_up_only_the_new_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DeviceRoot::open(&dir.path().canonicalize().unwrap().join("root")).unwrap();
+        let desc = multi_descriptor("alpha", "ALPHA_CONFIG_DIR", None);
+        let accounts = Accounts::open(&root, std::slice::from_ref(&desc)).unwrap();
+        let old = accounts.allocate("alpha").unwrap();
+        accounts
+            .commit(&old, identity("previous@example.com", None), None, None)
+            .unwrap();
+        let runtime = successful_managed_probe(desc);
+        let login = fake_login(
+            dir.path(),
+            "#!/bin/sh\nprintf 'Visit https://auth.example/sign-in\\n'\nIFS= read -r code\n",
+        );
+        for should_cancel in [true, false] {
+            let (challenge, mut observed) = watch::channel(SignInChallenge::default());
+            let (_reply, code) = oneshot::channel();
+            let (stop, cancel) = oneshot::channel();
+            let (outcome, _keep_cancel_open) = tokio::join!(
+                accounts.run_login_interactive(
+                    &runtime,
+                    &login,
+                    LoginTarget::New,
+                    base_launch(dir.path()),
+                    if should_cancel {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(250)
+                    },
+                    LoginInteraction {
+                        challenge,
+                        code,
+                        cancel
+                    },
+                ),
+                async {
+                    if should_cancel {
+                        observed
+                            .wait_for(|challenge| challenge.url.is_some())
+                            .await
+                            .unwrap();
+                        stop.send(()).unwrap();
+                        None
+                    } else {
+                        Some(stop)
+                    }
+                },
+            );
+            match (should_cancel, outcome.unwrap()) {
+                (true, LoginOutcome::Cancelled { challenge }) => {
+                    assert_eq!(
+                        challenge.url.as_deref(),
+                        Some("https://auth.example/sign-in")
+                    );
+                }
+                (false, LoginOutcome::TimedOut { .. }) => {}
+                unexpected => panic!("unexpected sign-in outcome: {unexpected:?}"),
+            }
+            let account_dirs: Vec<_> = fs::read_dir(root.path().join("accounts/alpha"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(account_dirs, vec![OsString::from(&old.id)]);
+            assert!(old.config_dir.is_dir());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn run_login_cleans_up_duplicate_and_failed_attempts() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1486,6 +1947,7 @@ mod tests {
             seen_envs: Arc::new(Mutex::new(Vec::new())),
             status_by_dir: Arc::new(status_by_dir),
             usage_calls: Arc::new(AtomicUsize::new(0)),
+            managed_status_error: None,
         };
 
         let failed = accounts
@@ -1498,13 +1960,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(
-            failed,
-            LoginOutcome::Failed {
-                reason: "no_link",
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                failed,
+                LoginOutcome::Failed {
+                    reason: "no_link",
+                    ..
+                }
+            ),
+            "{failed:?}"
+        );
         assert!(accounts.list_managed(Some("alpha")).is_empty());
         assert_eq!(cleaned.lock().unwrap().len(), 1);
 

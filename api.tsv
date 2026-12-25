@@ -2520,6 +2520,7 @@ byok-device	byok_device::accounts::AccountError::InvalidIdentity	variant	Invalid
 byok-device	byok_device::accounts::AccountError::InvalidPath	variant	InvalidPath	pub byok_device::accounts::AccountError::InvalidPath	all	-
 byok-device	byok_device::accounts::AccountError::Io	variant	Io	pub byok_device::accounts::AccountError::Io(core::io::error::Error)	all	-
 byok-device	byok_device::accounts::AccountError::KeyStore	variant	KeyStore	pub byok_device::accounts::AccountError::KeyStore(byok_platform::key_store::KeyStoreError)	all	-
+byok-device	byok_device::accounts::AccountError::LoginBusy	variant	LoginBusy	pub byok_device::accounts::AccountError::LoginBusy	all	-
 byok-device	byok_device::accounts::AccountError::LoginUnsupported	variant	LoginUnsupported	pub byok_device::accounts::AccountError::LoginUnsupported	all	-
 byok-device	byok_device::accounts::AccountError::MissingIdentity	variant	MissingIdentity	pub byok_device::accounts::AccountError::MissingIdentity	all	-
 byok-device	byok_device::accounts::AccountError::NotFound	variant	NotFound	pub byok_device::accounts::AccountError::NotFound(alloc::string::String, alloc::string::String)	all	-
@@ -2531,6 +2532,7 @@ byok-device	byok_device::accounts::AccountLookupError::DirectoryMissing	variant	
 byok-device	byok_device::accounts::AccountLookupError::NotFound	variant	NotFound	pub byok_device::accounts::AccountLookupError::NotFound	all	-
 byok-device	byok_device::accounts::AccountLookupError::Paused	variant	Paused	pub byok_device::accounts::AccountLookupError::Paused	all	-
 byok-device	byok_device::accounts::AccountLookupError::Unsupported	variant	Unsupported	pub byok_device::accounts::AccountLookupError::Unsupported	all	-
+byok-device	byok_device::accounts::AccountLookupError::VerificationRequired	variant	VerificationRequired	pub byok_device::accounts::AccountLookupError::VerificationRequired	all	-
 byok-device	byok_device::accounts::AccountLookupError::public_reason	method	public_reason	pub fn byok_device::accounts::AccountLookupError::public_reason(self) -> &'static str	all	-
 byok-device	byok_device::accounts::Accounts	struct	Accounts	pub struct byok_device::accounts::Accounts	all	-
 byok-device	byok_device::accounts::Accounts::account_dir	method	account_dir	pub fn byok_device::accounts::Accounts::account_dir(&self, &str, &str) -> core::option::Option<std::path::PathBuf>	all	-
@@ -2549,11 +2551,18 @@ byok-device	byok_device::accounts::Accounts::probe_usage	method	probe_usage	pub 
 byok-device	byok_device::accounts::Accounts::rename	method	rename	pub fn byok_device::accounts::Accounts::rename(&self, &str, &str, &str) -> byok_device::accounts::Result<byok_device::accounts::ManagedAccount>	all	-
 byok-device	byok_device::accounts::Accounts::resolve_for_launch	method	resolve_for_launch	pub fn byok_device::accounts::Accounts::resolve_for_launch(&self, &str, &str) -> core::result::Result<std::path::PathBuf, byok_device::accounts::AccountLookupError>	all	-
 byok-device	byok_device::accounts::Accounts::run_login	method	run_login	pub async fn byok_device::accounts::Accounts::run_login(&self, &dyn byok_runtime::Runtime, &std::path::Path, byok_device::accounts::LoginTarget, byok_runtime::Launch, core::time::Duration) -> byok_device::accounts::Result<byok_device::accounts::LoginOutcome>	all	-
+byok-device	byok_device::accounts::Accounts::run_login_interactive	method	run_login_interactive	pub async fn byok_device::accounts::Accounts::run_login_interactive(&self, &dyn byok_runtime::Runtime, &std::path::Path, byok_device::accounts::LoginTarget, byok_runtime::Launch, core::time::Duration, byok_device::accounts::LoginInteraction) -> byok_device::accounts::Result<byok_device::accounts::LoginOutcome>	all	-
 byok-device	byok_device::accounts::Accounts::set_paused	method	set_paused	pub fn byok_device::accounts::Accounts::set_paused(&self, &str, &str, bool) -> byok_device::accounts::Result<byok_device::accounts::ManagedAccount>	all	-
 byok-device	byok_device::accounts::Accounts::supports	method	supports	pub fn byok_device::accounts::Accounts::supports(&self, &str) -> bool	all	-
 byok-device	byok_device::accounts::Accounts::update_identity	method	update_identity	pub fn byok_device::accounts::Accounts::update_identity(&self, &str, &str, byok_runtime::AccountIdentity, core::option::Option<&byok_runtime::AccountIdentity>) -> byok_device::accounts::Result<byok_device::accounts::ManagedAccount>	all	-
 byok-device	byok_device::accounts::DEFAULT_ACCOUNT_ID	constant	DEFAULT_ACCOUNT_ID	pub const byok_device::accounts::DEFAULT_ACCOUNT_ID: &str	all	-
+byok-device	byok_device::accounts::LoginInteraction	struct	LoginInteraction	pub struct byok_device::accounts::LoginInteraction	all	-
+byok-device	byok_device::accounts::LoginInteraction::cancel	field	cancel	pub byok_device::accounts::LoginInteraction::cancel: tokio::sync::oneshot::Receiver<()>	all	-
+byok-device	byok_device::accounts::LoginInteraction::challenge	field	challenge	pub byok_device::accounts::LoginInteraction::challenge: tokio::sync::watch::Sender<byok_device::accounts::SignInChallenge>	all	-
+byok-device	byok_device::accounts::LoginInteraction::code	field	code	pub byok_device::accounts::LoginInteraction::code: tokio::sync::oneshot::Receiver<alloc::string::String>	all	-
 byok-device	byok_device::accounts::LoginOutcome	enum	LoginOutcome	pub enum byok_device::accounts::LoginOutcome	all	-
+byok-device	byok_device::accounts::LoginOutcome::Cancelled	variant	Cancelled	pub byok_device::accounts::LoginOutcome::Cancelled	all	-
+byok-device	byok_device::accounts::LoginOutcome::Cancelled::challenge	field	challenge	pub byok_device::accounts::LoginOutcome::Cancelled::challenge: byok_device::accounts::SignInChallenge	all	-
 byok-device	byok_device::accounts::LoginOutcome::DefaultSignedIn	variant	DefaultSignedIn	pub byok_device::accounts::LoginOutcome::DefaultSignedIn(byok_runtime::AccountStatus)	all	-
 byok-device	byok_device::accounts::LoginOutcome::Failed	variant	Failed	pub byok_device::accounts::LoginOutcome::Failed	all	-
 byok-device	byok_device::accounts::LoginOutcome::Failed::challenge	field	challenge	pub byok_device::accounts::LoginOutcome::Failed::challenge: byok_device::accounts::SignInChallenge	all	-
@@ -2577,6 +2586,7 @@ byok-device	byok_device::accounts::ManagedAccount::identity	field	identity	pub b
 byok-device	byok_device::accounts::ManagedAccount::label	field	label	pub byok_device::accounts::ManagedAccount::label: alloc::string::String	all	-
 byok-device	byok_device::accounts::ManagedAccount::paused	field	paused	pub byok_device::accounts::ManagedAccount::paused: bool	all	-
 byok-device	byok_device::accounts::ManagedAccount::runtime	field	runtime	pub byok_device::accounts::ManagedAccount::runtime: alloc::string::String	all	-
+byok-device	byok_device::accounts::ManagedAccount::verification_required	field	verification_required	pub byok_device::accounts::ManagedAccount::verification_required: bool	all	-
 byok-device	byok_device::accounts::PendingAccount	struct	PendingAccount	pub struct byok_device::accounts::PendingAccount	all	-
 byok-device	byok_device::accounts::PendingAccount::config_dir	field	config_dir	pub byok_device::accounts::PendingAccount::config_dir: std::path::PathBuf	all	-
 byok-device	byok_device::accounts::PendingAccount::id	field	id	pub byok_device::accounts::PendingAccount::id: alloc::string::String	all	-
@@ -3453,6 +3463,7 @@ byok-device	byok_device::runtimes::Runtimes::resolve_search_tool	method	resolve_
 byok-device	byok_device::runtimes::Runtimes::scan	method	scan	pub async fn byok_device::runtimes::Runtimes::scan(&self, &byok_device::home::Homes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, bool) -> core::io::error::Result<byok_device::runtimes::Scan>	all	-
 byok-device	byok_device::runtimes::Runtimes::search_tool	method	search_tool	pub async fn byok_device::runtimes::Runtimes::search_tool(&self, &byok_runtime::Descriptor, bool, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::Permission>>) -> core::result::Result<core::option::Option<alloc::sync::Arc<byok_device::search::SearchPoolTools>>, byok_device::runtimes::Refusal>	all	-
 byok-device	byok_device::runtimes::Runtimes::with_accounts	method	with_accounts	pub fn byok_device::runtimes::Runtimes::with_accounts(self, alloc::sync::Arc<byok_device::accounts::Accounts>) -> Self	all	-
+byok-device	byok_device::runtimes::Runtimes::with_device_accounts	method	with_device_accounts	pub fn byok_device::runtimes::Runtimes::with_device_accounts(self, &byok_device::home::Homes) -> core::result::Result<Self, byok_device::accounts::AccountError>	all	-
 byok-device	byok_device::runtimes::Runtimes::with_search	method	with_search	pub fn byok_device::runtimes::Runtimes::with_search(self, alloc::sync::Arc<byok_device::search::Search>) -> Self	all	-
 byok-device	byok_device::runtimes::Scan	struct	Scan	pub struct byok_device::runtimes::Scan	all	-
 byok-device	byok_device::runtimes::Scan::unavailable	field	unavailable	pub byok_device::runtimes::Scan::unavailable: alloc::vec::Vec<byok_wire::v9::conn::UnavailableHarness>	all	-

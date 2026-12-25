@@ -280,7 +280,10 @@ async fn begin(
     let known = workers.runtimes(env.clone()).await.map_err(failed)?;
     let candidates = candidates(known, allowed.agents)?;
     let names: Vec<_> = candidates.iter().map(|one| id(one).to_owned()).collect();
-    let runtimes = Runtimes::new(candidates, providers).with_search(search);
+    let runtimes = Runtimes::new(candidates, providers)
+        .with_search(search)
+        .with_device_accounts(&homes)
+        .map_err(failed)?;
     let scan = runtimes
         .scan(&homes, env.clone(), HOST_APPROVES)
         .await
