@@ -2890,6 +2890,7 @@ fn owner_forward(case: &Value) -> Result<(String, String), &'static str> {
         turn: first.id.clone(),
         ending: Ending::Succeeded { note: None },
         at: 0,
+        claimed: true,
         refused: Vec::new(),
     };
     let main = json!({ "threads": { first.thread.as_str(): { "title": "T", "origin": "main",
