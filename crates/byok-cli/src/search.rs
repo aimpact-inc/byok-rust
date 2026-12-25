@@ -518,6 +518,9 @@ fn describe(configured: &ConfiguredSearch) -> String {
                             .unwrap_or("http://127.0.0.1:3425")
                     );
                 }
+                SearchFallback::Host => {
+                    let _ = writeln!(out, "Fallback: host");
+                }
             }
         }
     }

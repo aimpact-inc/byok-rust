@@ -3405,7 +3405,9 @@ byok-device	byok_device::runtimes::Refusal::retryable	field	retryable	pub byok_d
 byok-device	byok_device::runtimes::Runtimes	struct	Runtimes	pub struct byok_device::runtimes::Runtimes	all	-
 byok-device	byok_device::runtimes::Runtimes::choose	method	choose	pub async fn byok_device::runtimes::Runtimes::choose(&self, &byok_wire::v9::offer::ExecutionTarget, byok_runtime::Launch, bool) -> core::result::Result<byok_device::runtimes::Chosen, byok_device::runtimes::Refusal>	all	-
 byok-device	byok_device::runtimes::Runtimes::new	method	new	pub fn byok_device::runtimes::Runtimes::new(alloc::vec::Vec<byok_device::runtimes::Candidate>, alloc::sync::Arc<byok_device::providers::Providers>) -> Self	all	-
+byok-device	byok_device::runtimes::Runtimes::resolve_search_tool	method	resolve_search_tool	pub async fn byok_device::runtimes::Runtimes::resolve_search_tool(&self) -> core::result::Result<core::option::Option<byok_device::search::ResolvedSearch>, byok_device::runtimes::Refusal>	all	-
 byok-device	byok_device::runtimes::Runtimes::scan	method	scan	pub async fn byok_device::runtimes::Runtimes::scan(&self, &byok_device::home::Homes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, bool) -> core::io::error::Result<byok_device::runtimes::Scan>	all	-
+byok-device	byok_device::runtimes::Runtimes::search_tool	method	search_tool	pub async fn byok_device::runtimes::Runtimes::search_tool(&self, &byok_runtime::Descriptor, bool, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::Permission>>) -> core::result::Result<core::option::Option<alloc::sync::Arc<byok_device::search::SearchPoolTools>>, byok_device::runtimes::Refusal>	all	-
 byok-device	byok_device::runtimes::Runtimes::with_accounts	method	with_accounts	pub fn byok_device::runtimes::Runtimes::with_accounts(self, alloc::sync::Arc<byok_device::accounts::Accounts>) -> Self	all	-
 byok-device	byok_device::runtimes::Runtimes::with_search	method	with_search	pub fn byok_device::runtimes::Runtimes::with_search(self, alloc::sync::Arc<byok_device::search::Search>) -> Self	all	-
 byok-device	byok_device::runtimes::Scan	struct	Scan	pub struct byok_device::runtimes::Scan	all	-
@@ -3484,6 +3486,8 @@ byok-device	byok_device::sealed::Why::SharedScope	variant	SharedScope	pub byok_d
 byok-device	byok_device::sealed::Why::Unsupported	variant	Unsupported	pub byok_device::sealed::Why::Unsupported	all	-
 byok-device	byok_device::sealed::Why::is_passing	method	is_passing	pub fn byok_device::sealed::Why::is_passing(&self) -> bool	all	-
 byok-device	byok_device::search	module	search	pub mod byok_device::search	all	-
+byok-device	byok_device::search::BYOK_WEB_SEARCH_SERVER	use	BYOK_WEB_SEARCH_SERVER	pub use byok_runtime::BYOK_WEB_SEARCH_SERVER	all	-
+byok-device	byok_device::search::BYOK_WEB_SEARCH_TOOL	use	BYOK_WEB_SEARCH_TOOL	pub use byok_runtime::BYOK_WEB_SEARCH_TOOL	all	-
 byok-device	byok_device::search::ConfiguredSearch	struct	ConfiguredSearch	pub struct byok_device::search::ConfiguredSearch	all	-
 byok-device	byok_device::search::ConfiguredSearch::search	field	search	pub byok_device::search::ConfiguredSearch::search: byok_runtime::WebSearch	all	-
 byok-device	byok_device::search::ConfiguredSearch::slots	field	slots	pub byok_device::search::ConfiguredSearch::slots: alloc::vec::Vec<byok_device::search::SlotStatus>	all	-
@@ -3513,6 +3517,11 @@ byok-device	byok_device::search::Search::open	method	open	pub fn byok_device::se
 byok-device	byok_device::search::Search::put	method	put	pub fn byok_device::search::Search::put(&self, byok_runtime::WebSearch, alloc::collections::btree::map::BTreeMap<alloc::string::String, byok_device::search::SlotChange>) -> byok_device::search::Result<byok_device::search::ConfiguredSearch>	all	-
 byok-device	byok_device::search::Search::resolve	method	resolve	pub fn byok_device::search::Search::resolve(&self) -> byok_device::search::Result<core::option::Option<byok_device::search::ResolvedSearch>>	all	-
 byok-device	byok_device::search::Search::status	method	status	pub fn byok_device::search::Search::status(&self) -> byok_device::search::Result<core::option::Option<byok_device::search::ConfiguredSearch>>	all	-
+byok-device	byok_device::search::Search::tool_server	method	tool_server	pub fn byok_device::search::Search::tool_server(&self, bool, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::Permission>>) -> byok_device::search::Result<core::option::Option<alloc::sync::Arc<byok_device::search::SearchPoolTools>>>	all	-
+byok-device	byok_device::search::SearchCapability	use	SearchCapability	pub use byok_runtime::SearchCapability	all	-
+byok-device	byok_device::search::SearchChannelKind	use	SearchChannelKind	pub use byok_runtime::SearchChannelKind	all	-
+byok-device	byok_device::search::SearchCitation	use	SearchCitation	pub use byok_runtime::SearchCitation	all	-
+byok-device	byok_device::search::SearchCostClass	use	SearchCostClass	pub use byok_runtime::SearchCostClass	all	-
 byok-device	byok_device::search::SearchError	enum	SearchError	pub enum byok_device::search::SearchError	all	-
 byok-device	byok_device::search::SearchError::Entry	variant	Entry	pub byok_device::search::SearchError::Entry	all	-
 byok-device	byok_device::search::SearchError::Index	variant	Index	pub byok_device::search::SearchError::Index(core::io::error::Error)	all	-
@@ -3529,7 +3538,14 @@ byok-device	byok_device::search::SearchError::TooLong	variant	TooLong	pub byok_d
 byok-device	byok_device::search::SearchError::UnknownSlot	variant	UnknownSlot	pub byok_device::search::SearchError::UnknownSlot(alloc::string::String)	all	-
 byok-device	byok_device::search::SearchFallback	use	SearchFallback	pub use byok_runtime::SearchFallback	all	-
 byok-device	byok_device::search::SearchKeys	use	SearchKeys	pub use byok_runtime::SearchKeys	all	-
+byok-device	byok_device::search::SearchPolicy	use	SearchPolicy	pub use byok_runtime::SearchPolicy	all	-
 byok-device	byok_device::search::SearchPoolStrategy	use	SearchPoolStrategy	pub use byok_runtime::SearchPoolStrategy	all	-
+byok-device	byok_device::search::SearchPoolTools	struct	SearchPoolTools	pub struct byok_device::search::SearchPoolTools	all	-
+byok-device	byok_device::search::SearchPoolTools::new	method	new	pub fn byok_device::search::SearchPoolTools::new(byok_device::search::ResolvedSearch, bool, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::Permission>>) -> byok_device::search::Result<Self>	all	-
+byok-device	byok_device::search::SearchPoolTools::target_cost_class	method	target_cost_class	pub fn byok_device::search::SearchPoolTools::target_cost_class(&byok_runtime::SearchToolTarget) -> byok_runtime::SearchCostClass	all	-
+byok-device	byok_device::search::SearchProvenance	use	SearchProvenance	pub use byok_runtime::SearchProvenance	all	-
+byok-device	byok_device::search::SearchQuery	use	SearchQuery	pub use byok_runtime::SearchQuery	all	-
+byok-device	byok_device::search::SearchResponse	use	SearchResponse	pub use byok_runtime::SearchResponse	all	-
 byok-device	byok_device::search::SearchRoute	use	SearchRoute	pub use byok_runtime::SearchRoute	all	-
 byok-device	byok_device::search::SearchToolBackend	use	SearchToolBackend	pub use byok_runtime::SearchToolBackend	all	-
 byok-device	byok_device::search::SearchToolProvider	use	SearchToolProvider	pub use byok_runtime::SearchToolProvider	all	-
@@ -3543,6 +3559,7 @@ byok-device	byok_device::search::SlotStatus	struct	SlotStatus	pub struct byok_de
 byok-device	byok_device::search::SlotStatus::keys	field	keys	pub byok_device::search::SlotStatus::keys: usize	all	-
 byok-device	byok_device::search::SlotStatus::slot	field	slot	pub byok_device::search::SlotStatus::slot: alloc::string::String	all	-
 byok-device	byok_device::search::SlotStatus::state	field	state	pub byok_device::search::SlotStatus::state: byok_device::search::KeyStateView	all	-
+byok-device	byok_device::search::ToolCall	use	ToolCall	pub use byok_runtime::ToolCall	all	-
 byok-device	byok_device::search::WebSearch	use	WebSearch	pub use byok_runtime::WebSearch	all	-
 byok-device	byok_device::skills	module	skills	pub mod byok_device::skills	all	-
 byok-device	byok_device::skills::PinnedSkill	struct	PinnedSkill	pub struct byok_device::skills::PinnedSkill	all	-
@@ -4592,6 +4609,8 @@ byok-runtime	byok_runtime::AccountUsageWindow::label	field	label	pub byok_runtim
 byok-runtime	byok_runtime::AccountUsageWindow::resets_at	field	resets_at	pub byok_runtime::AccountUsageWindow::resets_at: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::AccountUsageWindow::scope	field	scope	pub byok_runtime::AccountUsageWindow::scope: core::option::Option<byok_runtime::AccountUsageScope>	all	-
 byok-runtime	byok_runtime::AccountUsageWindow::used_ratio	field	used_ratio	pub byok_runtime::AccountUsageWindow::used_ratio: f64	all	-
+byok-runtime	byok_runtime::BYOK_WEB_SEARCH_SERVER	constant	BYOK_WEB_SEARCH_SERVER	pub const byok_runtime::BYOK_WEB_SEARCH_SERVER: &str	all	-
+byok-runtime	byok_runtime::BYOK_WEB_SEARCH_TOOL	constant	BYOK_WEB_SEARCH_TOOL	pub const byok_runtime::BYOK_WEB_SEARCH_TOOL: &str	all	-
 byok-runtime	byok_runtime::CacheRetention	enum	CacheRetention	pub enum byok_runtime::CacheRetention	all	-
 byok-runtime	byok_runtime::CacheRetention::Long	variant	Long	pub byok_runtime::CacheRetention::Long	all	-
 byok-runtime	byok_runtime::CacheRetention::Off	variant	Off	pub byok_runtime::CacheRetention::Off	all	-
@@ -4621,6 +4640,7 @@ byok-runtime	byok_runtime::Descriptor::provider_key	field	provider_key	pub byok_
 byok-runtime	byok_runtime::Descriptor::read_only	field	read_only	pub byok_runtime::Descriptor::read_only: bool	all	-
 byok-runtime	byok_runtime::Descriptor::resume	field	resume	pub byok_runtime::Descriptor::resume: bool	all	-
 byok-runtime	byok_runtime::Descriptor::search	field	search	pub byok_runtime::Descriptor::search: bool	all	-
+byok-runtime	byok_runtime::Descriptor::search_capability	field	search_capability	pub byok_runtime::Descriptor::search_capability: core::option::Option<byok_runtime::SearchCapability>	all	-
 byok-runtime	byok_runtime::Descriptor::skills	field	skills	pub byok_runtime::Descriptor::skills: bool	all	-
 byok-runtime	byok_runtime::Descriptor::steer	field	steer	pub byok_runtime::Descriptor::steer: bool	all	-
 byok-runtime	byok_runtime::Descriptor::subscription	field	subscription	pub byok_runtime::Descriptor::subscription: bool	all	-
@@ -4758,7 +4778,32 @@ byok-runtime	byok_runtime::Runtime::descriptor	method	descriptor	pub fn byok_run
 byok-runtime	byok_runtime::Runtime::probe	method	probe	pub fn byok_runtime::Runtime::probe<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::Found, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::start	method	start	pub fn byok_runtime::Runtime::start<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::Session, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::start_unless	method	start_unless	pub fn byok_runtime::Runtime::start_unless<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch, tokio::sync::watch::Receiver<bool>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::Session, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
+byok-runtime	byok_runtime::SearchCapability	struct	SearchCapability	pub struct byok_runtime::SearchCapability	all	-
+byok-runtime	byok_runtime::SearchCapability::cost_class	field	cost_class	pub byok_runtime::SearchCapability::cost_class: byok_runtime::SearchCostClass	all	-
+byok-runtime	byok_runtime::SearchCapability::domain_filter	field	domain_filter	pub byok_runtime::SearchCapability::domain_filter: bool	all	-
+byok-runtime	byok_runtime::SearchCapability::native_search	field	native_search	pub byok_runtime::SearchCapability::native_search: bool	all	-
+byok-runtime	byok_runtime::SearchCapability::time_filter	field	time_filter	pub byok_runtime::SearchCapability::time_filter: bool	all	-
+byok-runtime	byok_runtime::SearchCapability::tool_channel	field	tool_channel	pub byok_runtime::SearchCapability::tool_channel: bool	all	-
+byok-runtime	byok_runtime::SearchCapability::verifiable_citations	field	verifiable_citations	pub byok_runtime::SearchCapability::verifiable_citations: bool	all	-
+byok-runtime	byok_runtime::SearchChannelKind	enum	SearchChannelKind	pub enum byok_runtime::SearchChannelKind	all	-
+byok-runtime	byok_runtime::SearchChannelKind::ApiSearcher	variant	ApiSearcher	pub byok_runtime::SearchChannelKind::ApiSearcher	all	-
+byok-runtime	byok_runtime::SearchChannelKind::DelegatedNative	variant	DelegatedNative	pub byok_runtime::SearchChannelKind::DelegatedNative	all	-
+byok-runtime	byok_runtime::SearchChannelKind::HttpPool	variant	HttpPool	pub byok_runtime::SearchChannelKind::HttpPool	all	-
+byok-runtime	byok_runtime::SearchChannelKind::LoopbackGateway	variant	LoopbackGateway	pub byok_runtime::SearchChannelKind::LoopbackGateway	all	-
+byok-runtime	byok_runtime::SearchChannelKind::NativeCli	variant	NativeCli	pub byok_runtime::SearchChannelKind::NativeCli	all	-
+byok-runtime	byok_runtime::SearchCitation	struct	SearchCitation	pub struct byok_runtime::SearchCitation	all	-
+byok-runtime	byok_runtime::SearchCitation::published_at	field	published_at	pub byok_runtime::SearchCitation::published_at: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::SearchCitation::snippet	field	snippet	pub byok_runtime::SearchCitation::snippet: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::SearchCitation::title	field	title	pub byok_runtime::SearchCitation::title: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::SearchCitation::url	field	url	pub byok_runtime::SearchCitation::url: alloc::string::String	all	-
+byok-runtime	byok_runtime::SearchCostClass	enum	SearchCostClass	pub enum byok_runtime::SearchCostClass	all	-
+byok-runtime	byok_runtime::SearchCostClass::IncludedInSubscription	variant	IncludedInSubscription	pub byok_runtime::SearchCostClass::IncludedInSubscription	all	-
+byok-runtime	byok_runtime::SearchCostClass::MeteredApi	variant	MeteredApi	pub byok_runtime::SearchCostClass::MeteredApi	all	-
+byok-runtime	byok_runtime::SearchCostClass::SelfHosted	variant	SelfHosted	pub byok_runtime::SearchCostClass::SelfHosted	all	-
+byok-runtime	byok_runtime::SearchCostClass::Unknown	variant	Unknown	pub byok_runtime::SearchCostClass::Unknown	all	-
+byok-runtime	byok_runtime::SearchCostClass::may_incur_extra_fee	method	may_incur_extra_fee	pub fn byok_runtime::SearchCostClass::may_incur_extra_fee(self) -> bool	all	-
 byok-runtime	byok_runtime::SearchFallback	enum	SearchFallback	pub enum byok_runtime::SearchFallback	all	-
+byok-runtime	byok_runtime::SearchFallback::Host	variant	Host	pub byok_runtime::SearchFallback::Host	all	-
 byok-runtime	byok_runtime::SearchFallback::Magpie	variant	Magpie	pub byok_runtime::SearchFallback::Magpie(byok_runtime::MagpieSearch)	all	-
 byok-runtime	byok_runtime::SearchFallback::Searcher	variant	Searcher	pub byok_runtime::SearchFallback::Searcher(byok_runtime::SearcherModel)	all	-
 byok-runtime	byok_runtime::SearchFallback::Tool	variant	Tool	pub byok_runtime::SearchFallback::Tool(byok_runtime::SearchToolBackend)	all	-
@@ -4770,9 +4815,30 @@ byok-runtime	byok_runtime::SearchKeys::len	method	len	pub fn byok_runtime::Searc
 byok-runtime	byok_runtime::SearchKeys::new	method	new	pub fn byok_runtime::SearchKeys::new(alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<byok_runtime::ProviderKey>>) -> Self	all	-
 byok-runtime	byok_runtime::SearchKeys::secrets	method	secrets	pub fn byok_runtime::SearchKeys::secrets(&self) -> impl core::iter::traits::iterator::Iterator<Item = &str>	all	-
 byok-runtime	byok_runtime::SearchKeys::slots	method	slots	pub fn byok_runtime::SearchKeys::slots(&self) -> impl core::iter::traits::iterator::Iterator<Item = (&str, &[byok_runtime::ProviderKey])>	all	-
+byok-runtime	byok_runtime::SearchPolicy	struct	SearchPolicy	pub struct byok_runtime::SearchPolicy	all	-
+byok-runtime	byok_runtime::SearchPolicy::allow_delegated_native	field	allow_delegated_native	pub byok_runtime::SearchPolicy::allow_delegated_native: bool	all	-
+byok-runtime	byok_runtime::SearchPolicy::allow_extra_fee	field	allow_extra_fee	pub byok_runtime::SearchPolicy::allow_extra_fee: bool	all	-
+byok-runtime	byok_runtime::SearchPolicy::max_searches	field	max_searches	pub byok_runtime::SearchPolicy::max_searches: core::option::Option<u32>	all	-
+byok-runtime	byok_runtime::SearchPolicy::route	field	route	pub byok_runtime::SearchPolicy::route: byok_runtime::SearchRoute	all	-
 byok-runtime	byok_runtime::SearchPoolStrategy	enum	SearchPoolStrategy	pub enum byok_runtime::SearchPoolStrategy	all	-
 byok-runtime	byok_runtime::SearchPoolStrategy::Order	variant	Order	pub byok_runtime::SearchPoolStrategy::Order	all	-
 byok-runtime	byok_runtime::SearchPoolStrategy::Random	variant	Random	pub byok_runtime::SearchPoolStrategy::Random	all	-
+byok-runtime	byok_runtime::SearchProvenance	struct	SearchProvenance	pub struct byok_runtime::SearchProvenance	all	-
+byok-runtime	byok_runtime::SearchProvenance::channel	field	channel	pub byok_runtime::SearchProvenance::channel: byok_runtime::SearchChannelKind	all	-
+byok-runtime	byok_runtime::SearchProvenance::citations	field	citations	pub byok_runtime::SearchProvenance::citations: alloc::vec::Vec<byok_runtime::SearchCitation>	all	-
+byok-runtime	byok_runtime::SearchProvenance::degraded_from	field	degraded_from	pub byok_runtime::SearchProvenance::degraded_from: core::option::Option<byok_runtime::SearchChannelKind>	all	-
+byok-runtime	byok_runtime::SearchProvenance::degraded_reason	field	degraded_reason	pub byok_runtime::SearchProvenance::degraded_reason: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::SearchProvenance::extra_fee_possible	field	extra_fee_possible	pub byok_runtime::SearchProvenance::extra_fee_possible: bool	all	-
+byok-runtime	byok_runtime::SearchQuery	struct	SearchQuery	pub struct byok_runtime::SearchQuery	all	-
+byok-runtime	byok_runtime::SearchQuery::allowed_domains	field	allowed_domains	pub byok_runtime::SearchQuery::allowed_domains: alloc::vec::Vec<alloc::string::String>	all	-
+byok-runtime	byok_runtime::SearchQuery::blocked_domains	field	blocked_domains	pub byok_runtime::SearchQuery::blocked_domains: alloc::vec::Vec<alloc::string::String>	all	-
+byok-runtime	byok_runtime::SearchQuery::count	field	count	pub byok_runtime::SearchQuery::count: core::option::Option<u32>	all	-
+byok-runtime	byok_runtime::SearchQuery::query	field	query	pub byok_runtime::SearchQuery::query: alloc::string::String	all	-
+byok-runtime	byok_runtime::SearchQuery::recency_days	field	recency_days	pub byok_runtime::SearchQuery::recency_days: core::option::Option<u32>	all	-
+byok-runtime	byok_runtime::SearchQuery::validate	method	validate	pub fn byok_runtime::SearchQuery::validate(&self) -> core::result::Result<(), &'static str>	all	-
+byok-runtime	byok_runtime::SearchResponse	struct	SearchResponse	pub struct byok_runtime::SearchResponse	all	-
+byok-runtime	byok_runtime::SearchResponse::provenance	field	provenance	pub byok_runtime::SearchResponse::provenance: byok_runtime::SearchProvenance	all	-
+byok-runtime	byok_runtime::SearchResponse::summary	field	summary	pub byok_runtime::SearchResponse::summary: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::SearchRoute	enum	SearchRoute	pub enum byok_runtime::SearchRoute	all	-
 byok-runtime	byok_runtime::SearchRoute::Auto	variant	Auto	pub byok_runtime::SearchRoute::Auto	all	-
 byok-runtime	byok_runtime::SearchRoute::Auto::engine	field	engine	pub byok_runtime::SearchRoute::Auto::engine: core::option::Option<alloc::string::String>	all	-

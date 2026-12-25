@@ -331,3 +331,87 @@ fn account_config_apply_env_and_identity_matching() {
     assert!(a.same_account(&b));
     assert!(!a.same_account(&c));
 }
+
+#[test]
+fn search_policy_host_fallback_and_query_validation() {
+    use byok_runtime::{
+        BYOK_WEB_SEARCH_TOOL, SearchChannelKind, SearchCostClass, SearchPolicy, SearchQuery,
+    };
+
+    assert_ne!(BYOK_WEB_SEARCH_TOOL, "web_search");
+    assert_ne!(BYOK_WEB_SEARCH_TOOL, "web_read");
+    assert!(SearchCostClass::MeteredApi.may_incur_extra_fee());
+    assert!(SearchCostClass::Unknown.may_incur_extra_fee());
+    assert!(!SearchCostClass::IncludedInSubscription.may_incur_extra_fee());
+    assert!(!SearchCostClass::SelfHosted.may_incur_extra_fee());
+
+    let host_search = WebSearch {
+        route: SearchRoute::Auto {
+            fallback: SearchFallback::Host,
+            engine: None,
+        },
+        max_searches: Some(1),
+    };
+    assert!(host_search.credential_slots().is_empty());
+    let encoded = serde_json::to_string(&host_search).unwrap();
+    assert!(encoded.contains(r#""type":"host""#));
+    let decoded: WebSearch = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, host_search);
+
+    let policy = SearchPolicy::from(host_search);
+    assert!(!policy.allow_extra_fee);
+    assert!(!policy.allow_delegated_native);
+    assert_eq!(
+        SearchChannelKind::DelegatedNative,
+        SearchChannelKind::DelegatedNative
+    );
+
+    let valid = SearchQuery {
+        query: "rust async".into(),
+        count: Some(5),
+        allowed_domains: vec!["doc.rust-lang.org".into()],
+        blocked_domains: Vec::new(),
+        recency_days: Some(30),
+    };
+    assert!(valid.validate().is_ok());
+    assert!(
+        SearchQuery {
+            query: "   ".into(),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SearchQuery {
+            count: Some(0),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SearchQuery {
+            count: Some(21),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SearchQuery {
+            recency_days: Some(3651),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SearchQuery {
+            allowed_domains: vec!["a.example".into(); 21],
+            ..valid
+        }
+        .validate()
+        .is_err()
+    );
+}

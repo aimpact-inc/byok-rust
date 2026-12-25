@@ -11,6 +11,7 @@ mod cli;
 mod gate;
 mod pi;
 mod redact;
+mod search;
 mod skills;
 pub mod tools;
 

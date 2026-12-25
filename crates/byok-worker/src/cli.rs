@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_runtime::{
     AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, FailureClass,
-    Found, Launch, OpenError, ProviderKey, Runtime, Session, SessionRef, StillRunning, Unavailable,
-    UnavailableCause, UserInput,
+    Found, Launch, OpenError, ProviderKey, Runtime, SearchCapability, SearchCostClass, Session,
+    SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput,
 };
 use oar::{
     ConfigurationCategory, ControlOutcome, EventBody, Installation, InstallationCode, McpServer,
@@ -304,6 +304,14 @@ impl Agent {
             images: true,
             skills: true,
             search: false,
+            search_capability: Some(SearchCapability {
+                native_search: true,
+                tool_channel: true,
+                domain_filter: true,
+                time_filter: false,
+                verifiable_citations: true,
+                cost_class: SearchCostClass::IncludedInSubscription,
+            }),
             accounts: Some(self.accounts.to_config()),
         }
     }
@@ -862,6 +870,11 @@ mod tests {
         assert_eq!(codex_accounts.config_dir_env, "CODEX_HOME");
         assert_eq!(codex_accounts.keychain_service_prefix, None);
         assert!(codex_accounts.usage_probe);
+        assert!(codex.search_capability.as_ref().unwrap().native_search);
+        assert_eq!(
+            codex.search_capability.as_ref().unwrap().cost_class,
+            SearchCostClass::IncludedInSubscription
+        );
 
         let claude = CLAUDE.descriptor();
         assert!(claude.subscription);
@@ -872,10 +885,17 @@ mod tests {
             Some("Claude Code-credentials-")
         );
         assert!(claude_accounts.usage_probe);
+        assert!(claude.search_capability.as_ref().unwrap().native_search);
+        assert_eq!(
+            claude.search_capability.as_ref().unwrap().cost_class,
+            SearchCostClass::IncludedInSubscription
+        );
 
         let pi = crate::pi::driver().descriptor;
         assert!(!pi.subscription);
         assert_eq!(pi.accounts, None);
+        assert!(!pi.search_capability.as_ref().unwrap().native_search);
+        assert!(pi.search_capability.as_ref().unwrap().tool_channel);
     }
 
     #[test]

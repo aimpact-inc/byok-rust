@@ -21,8 +21,9 @@ use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
     Control, ControlError, Descriptor, DiscoveredModel, Event, Found, Launch, OpenError, Provider,
-    ProviderAccess, ProviderKey, ProviderPreset, ProviderRoute, Runtime, SearchKeys, Session,
-    SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
+    ProviderAccess, ProviderKey, ProviderPreset, ProviderRoute, Runtime, SearchCapability,
+    SearchCostClass, SearchFallback, SearchKeys, SearchRoute, Session, SessionRef, StillRunning,
+    Unavailable, UnavailableCause, UserInput, pipe,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -120,6 +121,14 @@ fn descriptor() -> Descriptor {
         images: true,
         skills: true,
         search: true,
+        search_capability: Some(SearchCapability {
+            native_search: false,
+            tool_channel: true,
+            domain_filter: true,
+            time_filter: true,
+            verifiable_citations: true,
+            cost_class: SearchCostClass::Unknown,
+        }),
         accounts: None,
     }
 }
@@ -612,8 +621,28 @@ impl Runtime for Pi {
                 parent_tools: built_in.clone_handle(),
                 parent_host: host.clone(),
             });
-            let tools =
+            let mut tools =
                 PiTools::parent(start.read_only, true, built_in, host, Some(subagent_runner));
+            if matches!(
+                start.search.as_ref().map(|search| &search.route),
+                Some(SearchRoute::Auto {
+                    fallback: SearchFallback::Host,
+                    ..
+                })
+            ) && let Some(codex_home) = start
+                .env
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("CODEX_HOME"))
+                .map(|(_, value)| PathBuf::from(value))
+                .filter(|path| path.is_absolute())
+            {
+                tools = tools.with_host_search(crate::search::DelegatedSearchConfig::new(
+                    codex_home,
+                    start.cwd.clone(),
+                    true,
+                    false,
+                ));
+            }
             let (session, directory) = directory(&start)?;
             let skills = crate::skills::for_pi(&start)?;
             let search = config.get("search").cloned().unwrap_or(Value::Null);
