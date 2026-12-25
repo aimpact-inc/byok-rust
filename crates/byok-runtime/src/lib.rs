@@ -60,6 +60,9 @@ pub struct Descriptor {
     /// How the runtime isolates multiple managed sign-ins on one device (`ADR-0066`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<AccountConfig>,
+    /// Whether the runtime supports `ADR-0015` pre-send input preparation and digest pinning.
+    #[serde(default)]
+    pub prepare_input: bool,
 }
 
 /// Runtime-agnostic declaration of multi-account isolation and login metadata (`ADR-0066`).
@@ -289,6 +292,126 @@ pub struct Launch {
     pub search: Option<WebSearch>,
     /// Secret keys referenced by [`Self::search`], delivered separately over stdin.
     pub search_keys: SearchKeys,
+    /// Optional `ADR-0015` prepared execution contract checked before the first model request.
+    pub prepared: Option<PreparedLaunch>,
+}
+
+/// Role of one seeded message carried by [`PreparedLaunch`] or [`PrepareInput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreparedRole {
+    User,
+    Assistant,
+}
+
+/// One ordered text message preceding the current prompt (`ADR-0015`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedHistoryMessage {
+    pub role: PreparedRole,
+    pub text: String,
+}
+
+/// Launch-time binding for an `ADR-0015` prepared execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedLaunch {
+    pub session_id: String,
+    pub history: Vec<PreparedHistoryMessage>,
+    pub expected_request_body_sha256: String,
+    pub hide_built_in_tools: bool,
+}
+
+/// Keyless, networkless request sent to [`Runtime::prepare`] (`ADR-0015`).
+///
+/// Intentionally carries no `ProviderKey`, no `SearchKeys`, and no `resume`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrepareInput {
+    #[serde(with = "pipe::path")]
+    pub cwd: PathBuf,
+    #[serde(with = "pipe::path")]
+    pub scratch: PathBuf,
+    #[serde(with = "pipe::path")]
+    pub records: PathBuf,
+    pub env: BTreeMap<OsString, OsString>,
+    #[serde(default, with = "pipe::opt_path")]
+    pub executable: Option<PathBuf>,
+    pub instructions: Option<String>,
+    pub provider: Provider,
+    pub mcp_servers: Vec<McpServer>,
+    pub images: bool,
+    pub session_id: String,
+    pub history: Vec<PreparedHistoryMessage>,
+    pub prompt: String,
+    pub hide_built_in_tools: bool,
+}
+
+/// Exact first-request body digest and tool surface returned by [`Runtime::prepare`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedOutput {
+    pub runtime_name: String,
+    pub runtime_version: String,
+    pub runtime_commit: String,
+    pub body_sha256: String,
+    pub body_bytes: u64,
+    pub tool_definitions_json: String,
+    pub tool_names: Vec<String>,
+}
+
+/// Non-secret rate-limit window snapshot reported by a model response (`pi-runtime#42`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_after_seconds: Option<f64>,
+}
+
+impl RateLimitWindow {
+    pub fn is_empty(&self) -> bool {
+        self.limit.is_none()
+            && self.remaining.is_none()
+            && self.reset_at.is_none()
+            && self.reset_after_seconds.is_none()
+    }
+}
+
+/// Non-secret response rate-limit headers carried by [`Event::RateLimits`] (`pi-runtime#42`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub general: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<f64>,
+}
+
+impl RateLimits {
+    pub fn is_empty(&self) -> bool {
+        self.requests.as_ref().is_none_or(RateLimitWindow::is_empty)
+            && self.tokens.as_ref().is_none_or(RateLimitWindow::is_empty)
+            && self
+                .input_tokens
+                .as_ref()
+                .is_none_or(RateLimitWindow::is_empty)
+            && self
+                .output_tokens
+                .as_ref()
+                .is_none_or(RateLimitWindow::is_empty)
+            && self.general.as_ref().is_none_or(RateLimitWindow::is_empty)
+            && self.retry_after_seconds.is_none()
+    }
 }
 
 /// One verified local skill projected into [`Launch::scratch`] for a single execution.
@@ -1111,7 +1234,7 @@ impl ToolText {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     Text {
         delta: String,
@@ -1140,6 +1263,8 @@ pub enum Event {
         /// What the service put into its cache.
         cache_write_tokens: Option<u64>,
     },
+    /// Non-secret rate-limit headers reported alongside a model request (`pi-runtime#42`).
+    RateLimits(Box<RateLimits>),
     /// Sent exactly once for every accepted prompt.
     TurnEnded(TurnEnd),
 }
@@ -1295,6 +1420,12 @@ pub trait Runtime: Send + Sync {
             reason: "capability_unavailable".into(),
         })
     }
+
+    /// Computes the exact first-request body digest and tool definitions without keys, network,
+    /// or session persistence (`ADR-0015`).
+    async fn prepare(&self, _input: PrepareInput) -> Result<PreparedOutput, OpenError> {
+        Err(OpenError::Unsupported("prepare_input".into()))
+    }
 }
 
 /// No call waits until somebody takes an event, so a caller that does not read can still interrupt
@@ -1380,6 +1511,11 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             launch.search.is_some() || !launch.search_keys.is_empty(),
             can.search && launch.tool_gate.is_none(),
             "search",
+        ),
+        (
+            launch.prepared.is_some(),
+            can.prepare_input,
+            "prepare_input",
         ),
     ] {
         if requested && !supported {

@@ -4323,6 +4323,113 @@ byok-kernel	byok_kernel::device::Verdict::Allow	variant	Allow	pub byok_kernel::d
 byok-kernel	byok_kernel::device::Verdict::Deny	variant	Deny	pub byok_kernel::device::Verdict::Deny	all	-
 byok-kernel	byok_kernel::device::Verdict::Deny::reason	field	reason	pub byok_kernel::device::Verdict::Deny::reason: alloc::string::String	all	-
 byok-kernel	byok_kernel::device::decide	function	decide	pub fn byok_kernel::device::decide(core::option::Option<&byok_kernel::device::Execution>, byok_kernel::device::Input) -> byok_kernel::device::Decision	all	-
+byok-kernel	byok_kernel::preparation	module	preparation	pub mod byok_kernel::preparation	all	-
+byok-kernel	byok_kernel::preparation::ExpireDecision	enum	ExpireDecision	pub enum byok_kernel::preparation::ExpireDecision	all	-
+byok-kernel	byok_kernel::preparation::ExpireDecision::Commit	variant	Commit	pub byok_kernel::preparation::ExpireDecision::Commit(byok_kernel::preparation::PreparationRecord)	all	-
+byok-kernel	byok_kernel::preparation::ExpireDecision::Keep	variant	Keep	pub byok_kernel::preparation::ExpireDecision::Keep	all	-
+byok-kernel	byok_kernel::preparation::HostReply	enum	HostReply	pub enum byok_kernel::preparation::HostReply	all	-
+byok-kernel	byok_kernel::preparation::HostReply::Accepted	variant	Accepted	pub byok_kernel::preparation::HostReply::Accepted	all	-
+byok-kernel	byok_kernel::preparation::HostReply::Refused	variant	Refused	pub byok_kernel::preparation::HostReply::Refused	all	-
+byok-kernel	byok_kernel::preparation::HostReply::Refused::code	field	code	pub byok_kernel::preparation::HostReply::Refused::code: core::option::Option<alloc::string::String>	all	-
+byok-kernel	byok_kernel::preparation::HostReplyDecision	enum	HostReplyDecision	pub enum byok_kernel::preparation::HostReplyDecision	all	-
+byok-kernel	byok_kernel::preparation::HostReplyDecision::Commit	variant	Commit	pub byok_kernel::preparation::HostReplyDecision::Commit	all	-
+byok-kernel	byok_kernel::preparation::HostReplyDecision::Commit::acknowledge	field	acknowledge	pub byok_kernel::preparation::HostReplyDecision::Commit::acknowledge: bool	all	-
+byok-kernel	byok_kernel::preparation::HostReplyDecision::Commit::next	field	next	pub byok_kernel::preparation::HostReplyDecision::Commit::next: byok_kernel::preparation::PreparationRecord	all	-
+byok-kernel	byok_kernel::preparation::HostReplyDecision::Replay	variant	Replay	pub byok_kernel::preparation::HostReplyDecision::Replay	all	-
+byok-kernel	byok_kernel::preparation::HostReplyDecision::Replay::acknowledge	field	acknowledge	pub byok_kernel::preparation::HostReplyDecision::Replay::acknowledge: bool	all	-
+byok-kernel	byok_kernel::preparation::HostReplyDecision::Retry	variant	Retry	pub byok_kernel::preparation::HostReplyDecision::Retry	all	-
+byok-kernel	byok_kernel::preparation::PERMANENT_HOST_ERROR_CODES	constant	PERMANENT_HOST_ERROR_CODES	pub const byok_kernel::preparation::PERMANENT_HOST_ERROR_CODES: [&str; 5]	all	-
+byok-kernel	byok_kernel::preparation::PinDecision	enum	PinDecision	pub enum byok_kernel::preparation::PinDecision	all	-
+byok-kernel	byok_kernel::preparation::PinDecision::Commit	variant	Commit	pub byok_kernel::preparation::PinDecision::Commit	all	-
+byok-kernel	byok_kernel::preparation::PinDecision::Commit::artifact	field	artifact	pub byok_kernel::preparation::PinDecision::Commit::artifact: alloc::boxed::Box<byok_kernel::preparation::PreparedArtifact>	all	-
+byok-kernel	byok_kernel::preparation::PinDecision::Commit::next	field	next	pub byok_kernel::preparation::PinDecision::Commit::next: byok_kernel::preparation::PreparationRecord	all	-
+byok-kernel	byok_kernel::preparation::PinDecision::Replay	variant	Replay	pub byok_kernel::preparation::PinDecision::Replay	all	-
+byok-kernel	byok_kernel::preparation::PinDecision::Replay::artifact	field	artifact	pub byok_kernel::preparation::PinDecision::Replay::artifact: alloc::boxed::Box<byok_kernel::preparation::PreparedArtifact>	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation	struct	PinExpectation	pub struct byok_kernel::preparation::PinExpectation	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::agent	field	agent	pub byok_kernel::preparation::PinExpectation::agent: byok_kernel::AgentId	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::agent_memory	field	agent_memory	pub byok_kernel::preparation::PinExpectation::agent_memory: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::artifact_digest	field	artifact_digest	pub byok_kernel::preparation::PinExpectation::artifact_digest: byok_kernel::Digest	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::attempt	field	attempt	pub byok_kernel::preparation::PinExpectation::attempt: byok_kernel::AttemptId	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::binding_request_digest	field	binding_request_digest	pub byok_kernel::preparation::PinExpectation::binding_request_digest: byok_kernel::Digest	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::model_endpoint	field	model_endpoint	pub byok_kernel::preparation::PinExpectation::model_endpoint: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::model_id	field	model_id	pub byok_kernel::preparation::PinExpectation::model_id: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::now	field	now	pub byok_kernel::preparation::PinExpectation::now: u64	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::policy_revision	field	policy_revision	pub byok_kernel::preparation::PinExpectation::policy_revision: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::profile_revision	field	profile_revision	pub byok_kernel::preparation::PinExpectation::profile_revision: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::runtime_commit	field	runtime_commit	pub byok_kernel::preparation::PinExpectation::runtime_commit: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::runtime_name	field	runtime_name	pub byok_kernel::preparation::PinExpectation::runtime_name: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::runtime_version	field	runtime_version	pub byok_kernel::preparation::PinExpectation::runtime_version: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::tool_manifest_digest	field	tool_manifest_digest	pub byok_kernel::preparation::PinExpectation::tool_manifest_digest: byok_kernel::Digest	all	-
+byok-kernel	byok_kernel::preparation::PinExpectation::tool_names	field	tool_names	pub byok_kernel::preparation::PinExpectation::tool_names: alloc::vec::Vec<alloc::string::String>	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase	enum	PreparationPhase	pub enum byok_kernel::preparation::PreparationPhase	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase::Answered	variant	Answered	pub byok_kernel::preparation::PreparationPhase::Answered	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase::Answered::host_settled	field	host_settled	pub byok_kernel::preparation::PreparationPhase::Answered::host_settled: bool	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase::Answered::outcome	field	outcome	pub byok_kernel::preparation::PreparationPhase::Answered::outcome: byok_kernel::preparation::StoredPreparationOutcome	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase::Expired	variant	Expired	pub byok_kernel::preparation::PreparationPhase::Expired	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase::Expired::host_settled	field	host_settled	pub byok_kernel::preparation::PreparationPhase::Expired::host_settled: bool	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase::Pinned	variant	Pinned	pub byok_kernel::preparation::PreparationPhase::Pinned	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase::Pinned::artifact	field	artifact	pub byok_kernel::preparation::PreparationPhase::Pinned::artifact: alloc::boxed::Box<byok_kernel::preparation::PreparedArtifact>	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase::Pinned::attempt	field	attempt	pub byok_kernel::preparation::PreparationPhase::Pinned::attempt: byok_kernel::AttemptId	all	-
+byok-kernel	byok_kernel::preparation::PreparationPhase::Pinned::host_settled	field	host_settled	pub byok_kernel::preparation::PreparationPhase::Pinned::host_settled: bool	all	-
+byok-kernel	byok_kernel::preparation::PreparationRecord	struct	PreparationRecord	pub struct byok_kernel::preparation::PreparationRecord	all	-
+byok-kernel	byok_kernel::preparation::PreparationRecord::deadline_at	field	deadline_at	pub byok_kernel::preparation::PreparationRecord::deadline_at: u64	all	-
+byok-kernel	byok_kernel::preparation::PreparationRecord::expires_at	field	expires_at	pub byok_kernel::preparation::PreparationRecord::expires_at: u64	all	-
+byok-kernel	byok_kernel::preparation::PreparationRecord::host_settled	method	host_settled	pub fn byok_kernel::preparation::PreparationRecord::host_settled(&self) -> bool	all	-
+byok-kernel	byok_kernel::preparation::PreparationRecord::incoming_digest	field	incoming_digest	pub byok_kernel::preparation::PreparationRecord::incoming_digest: byok_kernel::Digest	all	-
+byok-kernel	byok_kernel::preparation::PreparationRecord::phase	field	phase	pub byok_kernel::preparation::PreparationRecord::phase: byok_kernel::preparation::PreparationPhase	all	-
+byok-kernel	byok_kernel::preparation::PreparationRecord::reference	method	reference	pub fn byok_kernel::preparation::PreparationRecord::reference(&self) -> core::option::Option<&str>	all	-
+byok-kernel	byok_kernel::preparation::PreparationRecord::request_id	field	request_id	pub byok_kernel::preparation::PreparationRecord::request_id: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal	enum	PreparationRefusal	pub enum byok_kernel::preparation::PreparationRefusal	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::AgentMemoryMismatch	variant	AgentMemoryMismatch	pub byok_kernel::preparation::PreparationRefusal::AgentMemoryMismatch	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::AgentMismatch	variant	AgentMismatch	pub byok_kernel::preparation::PreparationRefusal::AgentMismatch	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::AlreadyPinned	variant	AlreadyPinned	pub byok_kernel::preparation::PreparationRefusal::AlreadyPinned	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::ArtifactDigestMismatch	variant	ArtifactDigestMismatch	pub byok_kernel::preparation::PreparationRefusal::ArtifactDigestMismatch	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::Expired	variant	Expired	pub byok_kernel::preparation::PreparationRefusal::Expired	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::ModelUnavailable	variant	ModelUnavailable	pub byok_kernel::preparation::PreparationRefusal::ModelUnavailable	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::NotFound	variant	NotFound	pub byok_kernel::preparation::PreparationRefusal::NotFound	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::NotReady	variant	NotReady	pub byok_kernel::preparation::PreparationRefusal::NotReady	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::PolicyRevisionMismatch	variant	PolicyRevisionMismatch	pub byok_kernel::preparation::PreparationRefusal::PolicyRevisionMismatch	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::ProfileRevisionMismatch	variant	ProfileRevisionMismatch	pub byok_kernel::preparation::PreparationRefusal::ProfileRevisionMismatch	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::RequestDigestMismatch	variant	RequestDigestMismatch	pub byok_kernel::preparation::PreparationRefusal::RequestDigestMismatch	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::RuntimeIdentityMismatch	variant	RuntimeIdentityMismatch	pub byok_kernel::preparation::PreparationRefusal::RuntimeIdentityMismatch	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::ToolSetMismatch	variant	ToolSetMismatch	pub byok_kernel::preparation::PreparationRefusal::ToolSetMismatch	all	-
+byok-kernel	byok_kernel::preparation::PreparationRefusal::code	method	code	pub fn byok_kernel::preparation::PreparationRefusal::code(self) -> &'static str	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact	struct	PreparedArtifact	pub struct byok_kernel::preparation::PreparedArtifact	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::agent	field	agent	pub byok_kernel::preparation::PreparedArtifact::agent: byok_kernel::AgentId	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::agent_memory	field	agent_memory	pub byok_kernel::preparation::PreparedArtifact::agent_memory: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::artifact_digest	field	artifact_digest	pub byok_kernel::preparation::PreparedArtifact::artifact_digest: byok_kernel::Digest	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::binding_request_digest	field	binding_request_digest	pub byok_kernel::preparation::PreparedArtifact::binding_request_digest: byok_kernel::Digest	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::body_bytes	field	body_bytes	pub byok_kernel::preparation::PreparedArtifact::body_bytes: u64	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::body_sha256	field	body_sha256	pub byok_kernel::preparation::PreparedArtifact::body_sha256: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::hide_built_in_tools	field	hide_built_in_tools	pub byok_kernel::preparation::PreparedArtifact::hide_built_in_tools: bool	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::model_endpoint	field	model_endpoint	pub byok_kernel::preparation::PreparedArtifact::model_endpoint: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::model_id	field	model_id	pub byok_kernel::preparation::PreparedArtifact::model_id: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::policy_revision	field	policy_revision	pub byok_kernel::preparation::PreparedArtifact::policy_revision: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::profile_id	field	profile_id	pub byok_kernel::preparation::PreparedArtifact::profile_id: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::profile_revision	field	profile_revision	pub byok_kernel::preparation::PreparedArtifact::profile_revision: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::reference	field	reference	pub byok_kernel::preparation::PreparedArtifact::reference: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::runtime_commit	field	runtime_commit	pub byok_kernel::preparation::PreparedArtifact::runtime_commit: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::runtime_name	field	runtime_name	pub byok_kernel::preparation::PreparedArtifact::runtime_name: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::runtime_version	field	runtime_version	pub byok_kernel::preparation::PreparedArtifact::runtime_version: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::session_id	field	session_id	pub byok_kernel::preparation::PreparedArtifact::session_id: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::tool_manifest_digest	field	tool_manifest_digest	pub byok_kernel::preparation::PreparedArtifact::tool_manifest_digest: byok_kernel::Digest	all	-
+byok-kernel	byok_kernel::preparation::PreparedArtifact::tool_names	field	tool_names	pub byok_kernel::preparation::PreparedArtifact::tool_names: alloc::vec::Vec<alloc::string::String>	all	-
+byok-kernel	byok_kernel::preparation::RecordDecision	enum	RecordDecision	pub enum byok_kernel::preparation::RecordDecision	all	-
+byok-kernel	byok_kernel::preparation::RecordDecision::Commit	variant	Commit	pub byok_kernel::preparation::RecordDecision::Commit(byok_kernel::preparation::PreparationRecord)	all	-
+byok-kernel	byok_kernel::preparation::RecordDecision::Conflict	variant	Conflict	pub byok_kernel::preparation::RecordDecision::Conflict	all	-
+byok-kernel	byok_kernel::preparation::RecordDecision::Expired	variant	Expired	pub byok_kernel::preparation::RecordDecision::Expired	all	-
+byok-kernel	byok_kernel::preparation::RecordDecision::Replay	variant	Replay	pub byok_kernel::preparation::RecordDecision::Replay(byok_kernel::preparation::PreparationRecord)	all	-
+byok-kernel	byok_kernel::preparation::StoredPreparationOutcome	enum	StoredPreparationOutcome	pub enum byok_kernel::preparation::StoredPreparationOutcome	all	-
+byok-kernel	byok_kernel::preparation::StoredPreparationOutcome::NotReady	variant	NotReady	pub byok_kernel::preparation::StoredPreparationOutcome::NotReady	all	-
+byok-kernel	byok_kernel::preparation::StoredPreparationOutcome::NotReady::reference	field	reference	pub byok_kernel::preparation::StoredPreparationOutcome::NotReady::reference: alloc::string::String	all	-
+byok-kernel	byok_kernel::preparation::StoredPreparationOutcome::Ready	variant	Ready	pub byok_kernel::preparation::StoredPreparationOutcome::Ready(alloc::boxed::Box<byok_kernel::preparation::PreparedArtifact>)	all	-
+byok-kernel	byok_kernel::preparation::StoredPreparationOutcome::Rejected	variant	Rejected	pub byok_kernel::preparation::StoredPreparationOutcome::Rejected	all	-
+byok-kernel	byok_kernel::preparation::can_prune	function	can_prune	pub fn byok_kernel::preparation::can_prune(&byok_kernel::preparation::PreparationRecord, u64) -> bool	all	-
+byok-kernel	byok_kernel::preparation::decide_expire	function	decide_expire	pub fn byok_kernel::preparation::decide_expire(&byok_kernel::preparation::PreparationRecord, u64) -> byok_kernel::preparation::ExpireDecision	all	-
+byok-kernel	byok_kernel::preparation::decide_host_reply	function	decide_host_reply	pub fn byok_kernel::preparation::decide_host_reply(&byok_kernel::preparation::PreparationRecord, &byok_kernel::preparation::HostReply) -> byok_kernel::preparation::HostReplyDecision	all	-
+byok-kernel	byok_kernel::preparation::decide_pin	function	decide_pin	pub fn byok_kernel::preparation::decide_pin(core::option::Option<&byok_kernel::preparation::PreparationRecord>, &byok_kernel::preparation::PinExpectation) -> core::result::Result<byok_kernel::preparation::PinDecision, byok_kernel::preparation::PreparationRefusal>	all	-
+byok-kernel	byok_kernel::preparation::decide_record	function	decide_record	pub fn byok_kernel::preparation::decide_record(core::option::Option<&byok_kernel::preparation::PreparationRecord>, alloc::string::String, byok_kernel::Digest, u64, u64, byok_kernel::preparation::StoredPreparationOutcome, u64) -> byok_kernel::preparation::RecordDecision	all	-
+byok-kernel	byok_kernel::preparation::is_permanent_host_error	function	is_permanent_host_error	pub fn byok_kernel::preparation::is_permanent_host_error(&str) -> bool	all	-
 byok-kernel	byok_kernel::retention	module	retention	pub mod byok_kernel::retention	all	-
 byok-kernel	byok_kernel::retention::Keep	struct	Keep	pub struct byok_kernel::retention::Keep(_)	all	-
 byok-kernel	byok_kernel::retention::Keep::DEFAULT	assoc_const	DEFAULT	pub const byok_kernel::retention::Keep::DEFAULT: Self	all	-
@@ -4635,6 +4742,7 @@ byok-runtime	byok_runtime::Descriptor::id	field	id	pub byok_runtime::Descriptor:
 byok-runtime	byok_runtime::Descriptor::images	field	images	pub byok_runtime::Descriptor::images: bool	all	-
 byok-runtime	byok_runtime::Descriptor::instructions	field	instructions	pub byok_runtime::Descriptor::instructions: bool	all	-
 byok-runtime	byok_runtime::Descriptor::mcp_servers	field	mcp_servers	pub byok_runtime::Descriptor::mcp_servers: bool	all	-
+byok-runtime	byok_runtime::Descriptor::prepare_input	field	prepare_input	pub byok_runtime::Descriptor::prepare_input: bool	all	-
 byok-runtime	byok_runtime::Descriptor::provider	field	provider	pub byok_runtime::Descriptor::provider: bool	all	-
 byok-runtime	byok_runtime::Descriptor::provider_key	field	provider_key	pub byok_runtime::Descriptor::provider_key: bool	all	-
 byok-runtime	byok_runtime::Descriptor::read_only	field	read_only	pub byok_runtime::Descriptor::read_only: bool	all	-
@@ -4657,6 +4765,7 @@ byok-runtime	byok_runtime::DiscoveredModel::recommended	field	recommended	pub by
 byok-runtime	byok_runtime::DiscoveredModel::supports_reasoning	field	supports_reasoning	pub byok_runtime::DiscoveredModel::supports_reasoning: core::option::Option<bool>	all	-
 byok-runtime	byok_runtime::DiscoveredModel::supports_tools	field	supports_tools	pub byok_runtime::DiscoveredModel::supports_tools: core::option::Option<bool>	all	-
 byok-runtime	byok_runtime::Event	enum	Event	pub enum byok_runtime::Event	all	-
+byok-runtime	byok_runtime::Event::RateLimits	variant	RateLimits	pub byok_runtime::Event::RateLimits(alloc::boxed::Box<byok_runtime::RateLimits>)	all	-
 byok-runtime	byok_runtime::Event::Text	variant	Text	pub byok_runtime::Event::Text	all	-
 byok-runtime	byok_runtime::Event::Text::delta	field	delta	pub byok_runtime::Event::Text::delta: alloc::string::String	all	-
 byok-runtime	byok_runtime::Event::ToolEnded	variant	ToolEnded	pub byok_runtime::Event::ToolEnded	all	-
@@ -4707,6 +4816,7 @@ byok-runtime	byok_runtime::Launch::images	field	images	pub byok_runtime::Launch:
 byok-runtime	byok_runtime::Launch::instructions	field	instructions	pub byok_runtime::Launch::instructions: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::Launch::mcp_servers	field	mcp_servers	pub byok_runtime::Launch::mcp_servers: alloc::vec::Vec<byok_runtime::McpServer>	all	-
 byok-runtime	byok_runtime::Launch::model	field	model	pub byok_runtime::Launch::model: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::Launch::prepared	field	prepared	pub byok_runtime::Launch::prepared: core::option::Option<byok_runtime::PreparedLaunch>	all	-
 byok-runtime	byok_runtime::Launch::provider	field	provider	pub byok_runtime::Launch::provider: core::option::Option<byok_runtime::Provider>	all	-
 byok-runtime	byok_runtime::Launch::provider_key	field	provider_key	pub byok_runtime::Launch::provider_key: core::option::Option<byok_runtime::ProviderKey>	all	-
 byok-runtime	byok_runtime::Launch::read_only	field	read_only	pub byok_runtime::Launch::read_only: bool	all	-
@@ -4733,6 +4843,39 @@ byok-runtime	byok_runtime::OpenError::NotResumable	variant	NotResumable	pub byok
 byok-runtime	byok_runtime::OpenError::StillRunning	variant	StillRunning	pub byok_runtime::OpenError::StillRunning(byok_runtime::StillRunning)	all	-
 byok-runtime	byok_runtime::OpenError::Unavailable	variant	Unavailable	pub byok_runtime::OpenError::Unavailable(byok_runtime::Unavailable)	all	-
 byok-runtime	byok_runtime::OpenError::Unsupported	variant	Unsupported	pub byok_runtime::OpenError::Unsupported(alloc::string::String)	all	-
+byok-runtime	byok_runtime::PrepareInput	struct	PrepareInput	pub struct byok_runtime::PrepareInput	all	-
+byok-runtime	byok_runtime::PrepareInput::cwd	field	cwd	pub byok_runtime::PrepareInput::cwd: std::path::PathBuf	all	-
+byok-runtime	byok_runtime::PrepareInput::env	field	env	pub byok_runtime::PrepareInput::env: alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>	all	-
+byok-runtime	byok_runtime::PrepareInput::executable	field	executable	pub byok_runtime::PrepareInput::executable: core::option::Option<std::path::PathBuf>	all	-
+byok-runtime	byok_runtime::PrepareInput::hide_built_in_tools	field	hide_built_in_tools	pub byok_runtime::PrepareInput::hide_built_in_tools: bool	all	-
+byok-runtime	byok_runtime::PrepareInput::history	field	history	pub byok_runtime::PrepareInput::history: alloc::vec::Vec<byok_runtime::PreparedHistoryMessage>	all	-
+byok-runtime	byok_runtime::PrepareInput::images	field	images	pub byok_runtime::PrepareInput::images: bool	all	-
+byok-runtime	byok_runtime::PrepareInput::instructions	field	instructions	pub byok_runtime::PrepareInput::instructions: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::PrepareInput::mcp_servers	field	mcp_servers	pub byok_runtime::PrepareInput::mcp_servers: alloc::vec::Vec<byok_runtime::McpServer>	all	-
+byok-runtime	byok_runtime::PrepareInput::prompt	field	prompt	pub byok_runtime::PrepareInput::prompt: alloc::string::String	all	-
+byok-runtime	byok_runtime::PrepareInput::provider	field	provider	pub byok_runtime::PrepareInput::provider: byok_runtime::Provider	all	-
+byok-runtime	byok_runtime::PrepareInput::records	field	records	pub byok_runtime::PrepareInput::records: std::path::PathBuf	all	-
+byok-runtime	byok_runtime::PrepareInput::scratch	field	scratch	pub byok_runtime::PrepareInput::scratch: std::path::PathBuf	all	-
+byok-runtime	byok_runtime::PrepareInput::session_id	field	session_id	pub byok_runtime::PrepareInput::session_id: alloc::string::String	all	-
+byok-runtime	byok_runtime::PreparedHistoryMessage	struct	PreparedHistoryMessage	pub struct byok_runtime::PreparedHistoryMessage	all	-
+byok-runtime	byok_runtime::PreparedHistoryMessage::role	field	role	pub byok_runtime::PreparedHistoryMessage::role: byok_runtime::PreparedRole	all	-
+byok-runtime	byok_runtime::PreparedHistoryMessage::text	field	text	pub byok_runtime::PreparedHistoryMessage::text: alloc::string::String	all	-
+byok-runtime	byok_runtime::PreparedLaunch	struct	PreparedLaunch	pub struct byok_runtime::PreparedLaunch	all	-
+byok-runtime	byok_runtime::PreparedLaunch::expected_request_body_sha256	field	expected_request_body_sha256	pub byok_runtime::PreparedLaunch::expected_request_body_sha256: alloc::string::String	all	-
+byok-runtime	byok_runtime::PreparedLaunch::hide_built_in_tools	field	hide_built_in_tools	pub byok_runtime::PreparedLaunch::hide_built_in_tools: bool	all	-
+byok-runtime	byok_runtime::PreparedLaunch::history	field	history	pub byok_runtime::PreparedLaunch::history: alloc::vec::Vec<byok_runtime::PreparedHistoryMessage>	all	-
+byok-runtime	byok_runtime::PreparedLaunch::session_id	field	session_id	pub byok_runtime::PreparedLaunch::session_id: alloc::string::String	all	-
+byok-runtime	byok_runtime::PreparedOutput	struct	PreparedOutput	pub struct byok_runtime::PreparedOutput	all	-
+byok-runtime	byok_runtime::PreparedOutput::body_bytes	field	body_bytes	pub byok_runtime::PreparedOutput::body_bytes: u64	all	-
+byok-runtime	byok_runtime::PreparedOutput::body_sha256	field	body_sha256	pub byok_runtime::PreparedOutput::body_sha256: alloc::string::String	all	-
+byok-runtime	byok_runtime::PreparedOutput::runtime_commit	field	runtime_commit	pub byok_runtime::PreparedOutput::runtime_commit: alloc::string::String	all	-
+byok-runtime	byok_runtime::PreparedOutput::runtime_name	field	runtime_name	pub byok_runtime::PreparedOutput::runtime_name: alloc::string::String	all	-
+byok-runtime	byok_runtime::PreparedOutput::runtime_version	field	runtime_version	pub byok_runtime::PreparedOutput::runtime_version: alloc::string::String	all	-
+byok-runtime	byok_runtime::PreparedOutput::tool_definitions_json	field	tool_definitions_json	pub byok_runtime::PreparedOutput::tool_definitions_json: alloc::string::String	all	-
+byok-runtime	byok_runtime::PreparedOutput::tool_names	field	tool_names	pub byok_runtime::PreparedOutput::tool_names: alloc::vec::Vec<alloc::string::String>	all	-
+byok-runtime	byok_runtime::PreparedRole	enum	PreparedRole	pub enum byok_runtime::PreparedRole	all	-
+byok-runtime	byok_runtime::PreparedRole::Assistant	variant	Assistant	pub byok_runtime::PreparedRole::Assistant	all	-
+byok-runtime	byok_runtime::PreparedRole::User	variant	User	pub byok_runtime::PreparedRole::User	all	-
 byok-runtime	byok_runtime::Protocol	enum	Protocol	pub enum byok_runtime::Protocol	all	-
 byok-runtime	byok_runtime::Protocol::AnthropicMessages	variant	AnthropicMessages	pub byok_runtime::Protocol::AnthropicMessages	all	-
 byok-runtime	byok_runtime::Protocol::GoogleGenerativeAi	variant	GoogleGenerativeAi	pub byok_runtime::Protocol::GoogleGenerativeAi	all	-
@@ -4771,10 +4914,25 @@ byok-runtime	byok_runtime::ProviderRoute	struct	ProviderRoute	pub struct byok_ru
 byok-runtime	byok_runtime::ProviderRoute::base_url	field	base_url	pub byok_runtime::ProviderRoute::base_url: alloc::string::String	all	-
 byok-runtime	byok_runtime::ProviderRoute::native_search	field	native_search	pub byok_runtime::ProviderRoute::native_search: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::ProviderRoute::protocol	field	protocol	pub byok_runtime::ProviderRoute::protocol: byok_runtime::Protocol	all	-
+byok-runtime	byok_runtime::RateLimitWindow	struct	RateLimitWindow	pub struct byok_runtime::RateLimitWindow	all	-
+byok-runtime	byok_runtime::RateLimitWindow::is_empty	method	is_empty	pub fn byok_runtime::RateLimitWindow::is_empty(&self) -> bool	all	-
+byok-runtime	byok_runtime::RateLimitWindow::limit	field	limit	pub byok_runtime::RateLimitWindow::limit: core::option::Option<u64>	all	-
+byok-runtime	byok_runtime::RateLimitWindow::remaining	field	remaining	pub byok_runtime::RateLimitWindow::remaining: core::option::Option<u64>	all	-
+byok-runtime	byok_runtime::RateLimitWindow::reset_after_seconds	field	reset_after_seconds	pub byok_runtime::RateLimitWindow::reset_after_seconds: core::option::Option<f64>	all	-
+byok-runtime	byok_runtime::RateLimitWindow::reset_at	field	reset_at	pub byok_runtime::RateLimitWindow::reset_at: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::RateLimits	struct	RateLimits	pub struct byok_runtime::RateLimits	all	-
+byok-runtime	byok_runtime::RateLimits::general	field	general	pub byok_runtime::RateLimits::general: core::option::Option<byok_runtime::RateLimitWindow>	all	-
+byok-runtime	byok_runtime::RateLimits::input_tokens	field	input_tokens	pub byok_runtime::RateLimits::input_tokens: core::option::Option<byok_runtime::RateLimitWindow>	all	-
+byok-runtime	byok_runtime::RateLimits::is_empty	method	is_empty	pub fn byok_runtime::RateLimits::is_empty(&self) -> bool	all	-
+byok-runtime	byok_runtime::RateLimits::output_tokens	field	output_tokens	pub byok_runtime::RateLimits::output_tokens: core::option::Option<byok_runtime::RateLimitWindow>	all	-
+byok-runtime	byok_runtime::RateLimits::requests	field	requests	pub byok_runtime::RateLimits::requests: core::option::Option<byok_runtime::RateLimitWindow>	all	-
+byok-runtime	byok_runtime::RateLimits::retry_after_seconds	field	retry_after_seconds	pub byok_runtime::RateLimits::retry_after_seconds: core::option::Option<f64>	all	-
+byok-runtime	byok_runtime::RateLimits::tokens	field	tokens	pub byok_runtime::RateLimits::tokens: core::option::Option<byok_runtime::RateLimitWindow>	all	-
 byok-runtime	byok_runtime::Runtime	trait	Runtime	pub trait byok_runtime::Runtime: core::marker::Send + core::marker::Sync	all	-
 byok-runtime	byok_runtime::Runtime::account_status	method	account_status	pub fn byok_runtime::Runtime::account_status<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::AccountStatus, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::account_usage	method	account_usage	pub fn byok_runtime::Runtime::account_usage<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::AccountUsage, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::descriptor	method	descriptor	pub fn byok_runtime::Runtime::descriptor(&self) -> &byok_runtime::Descriptor	all	-
+byok-runtime	byok_runtime::Runtime::prepare	method	prepare	pub fn byok_runtime::Runtime::prepare<'life0, 'async_trait>(&'life0 self, byok_runtime::PrepareInput) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::PreparedOutput, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::probe	method	probe	pub fn byok_runtime::Runtime::probe<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::Found, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::start	method	start	pub fn byok_runtime::Runtime::start<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::Session, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::start_unless	method	start_unless	pub fn byok_runtime::Runtime::start_unless<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch, tokio::sync::watch::Receiver<bool>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::Session, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
@@ -4955,6 +5113,7 @@ byok-runtime	byok_runtime::pipe::Launch::images	field	images	pub byok_runtime::p
 byok-runtime	byok_runtime::pipe::Launch::instructions	field	instructions	pub byok_runtime::pipe::Launch::instructions: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::pipe::Launch::mcp_servers	field	mcp_servers	pub byok_runtime::pipe::Launch::mcp_servers: alloc::vec::Vec<byok_runtime::McpServer>	all	-
 byok-runtime	byok_runtime::pipe::Launch::model	field	model	pub byok_runtime::pipe::Launch::model: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::pipe::Launch::prepared	field	prepared	pub byok_runtime::pipe::Launch::prepared: core::option::Option<byok_runtime::PreparedLaunch>	all	-
 byok-runtime	byok_runtime::pipe::Launch::provider	field	provider	pub byok_runtime::pipe::Launch::provider: core::option::Option<byok_runtime::Provider>	all	-
 byok-runtime	byok_runtime::pipe::Launch::provider_key	field	provider_key	pub byok_runtime::pipe::Launch::provider_key: bool	all	-
 byok-runtime	byok_runtime::pipe::Launch::read_only	field	read_only	pub byok_runtime::pipe::Launch::read_only: bool	all	-
@@ -4989,6 +5148,7 @@ byok-runtime	byok_runtime::pipe::ToDevice::Failed	variant	Failed	pub byok_runtim
 byok-runtime	byok_runtime::pipe::ToDevice::Found	variant	Found	pub byok_runtime::pipe::ToDevice::Found(byok_runtime::Found)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Models	variant	Models	pub byok_runtime::pipe::ToDevice::Models(alloc::vec::Vec<byok_runtime::DiscoveredModel>)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Opened	variant	Opened	pub byok_runtime::pipe::ToDevice::Opened(byok_runtime::SessionRef)	all	-
+byok-runtime	byok_runtime::pipe::ToDevice::Prepared	variant	Prepared	pub byok_runtime::pipe::ToDevice::Prepared(byok_runtime::PreparedOutput)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Providers	variant	Providers	pub byok_runtime::pipe::ToDevice::Providers(alloc::vec::Vec<byok_runtime::ProviderPreset>)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Refused	variant	Refused	pub byok_runtime::pipe::ToDevice::Refused(byok_runtime::OpenError)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Reply	variant	Reply	pub byok_runtime::pipe::ToDevice::Reply	all	-
@@ -5021,6 +5181,7 @@ byok-runtime	byok_runtime::pipe::ToWorker::ListModels::scratch	field	scratch	pub
 byok-runtime	byok_runtime::pipe::ToWorker::ListProviders	variant	ListProviders	pub byok_runtime::pipe::ToWorker::ListProviders	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::ListProviders::executable	field	executable	pub byok_runtime::pipe::ToWorker::ListProviders::executable: std::ffi::os_str::OsString	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::ListProviders::records	field	records	pub byok_runtime::pipe::ToWorker::ListProviders::records: std::ffi::os_str::OsString	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::Prepare	variant	Prepare	pub byok_runtime::pipe::ToWorker::Prepare(alloc::boxed::Box<byok_runtime::PrepareInput>)	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Probe	variant	Probe	pub byok_runtime::pipe::ToWorker::Probe(alloc::boxed::Box<byok_runtime::pipe::Launch>)	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Room	variant	Room	pub byok_runtime::pipe::ToWorker::Room	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::SearchKeys	variant	SearchKeys	pub byok_runtime::pipe::ToWorker::SearchKeys(byok_runtime::SearchKeys)	all	-
@@ -5070,10 +5231,16 @@ byok-store	byok_store::FileBlobs	struct	FileBlobs	pub struct byok_store::FileBlo
 byok-store	byok_store::FileBlobs::open	method	open	pub fn byok_store::FileBlobs::open(&std::path::Path, byok_store::blobs::Limits) -> core::result::Result<Self, byok_store::blobs::BlobError>	all	files
 byok-store	byok_store::Journal	trait	Journal	pub trait byok_store::Journal: core::marker::Send + core::marker::Sync	all	-
 byok-store	byok_store::Journal::commit	method	commit	pub fn byok_store::Journal::commit<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_store::Entry) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-store	byok_store::Journal::commit_preparation	method	commit_preparation	pub fn byok_store::Journal::commit_preparation<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_store::PreparationEntry) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-store	byok_store::Journal::commit_with_preparation	method	commit_with_preparation	pub fn byok_store::Journal::commit_with_preparation<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 byok_store::Entry, &'life2 byok_store::PreparationEntry) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all	-
 byok-store	byok_store::Journal::executions	method	executions	pub fn byok_store::Journal::executions<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<byok_kernel::device::Execution>, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-store	byok_store::Journal::keep_session_tools	method	keep_session_tools	pub fn byok_store::Journal::keep_session_tools<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 byok_kernel::ids::Digest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all	-
 byok-store	byok_store::Journal::load	method	load	pub fn byok_store::Journal::load<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::AttemptId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<byok_store::Entry>, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-store	byok_store::Journal::load_preparation	method	load_preparation	pub fn byok_store::Journal::load_preparation<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<byok_store::PreparationEntry>, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-store	byok_store::Journal::load_preparation_by_reference	method	load_preparation_by_reference	pub fn byok_store::Journal::load_preparation_by_reference<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<byok_store::PreparationEntry>, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-store	byok_store::Journal::preparations	method	preparations	pub fn byok_store::Journal::preparations<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<byok_kernel::preparation::PreparationRecord>, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-store	byok_store::Journal::remove	method	remove	pub fn byok_store::Journal::remove<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 [byok_kernel::ids::AttemptId]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-store	byok_store::Journal::remove_preparations	method	remove_preparations	pub fn byok_store::Journal::remove_preparations<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 [alloc::string::String]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
 byok-store	byok_store::Journal::session_tools	method	session_tools	pub fn byok_store::Journal::session_tools<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<byok_kernel::ids::Digest>, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
 byok-store	byok_store::Letter	struct	Letter	pub struct byok_store::Letter	all	-
 byok-store	byok_store::Letter::body	field	body	pub byok_store::Letter::body: alloc::string::String	all	-
@@ -5096,6 +5263,10 @@ byok-store	byok_store::MemberStore::load	method	load	pub fn byok_store::MemberSt
 byok-store	byok_store::MemberStore::save	method	save	pub fn byok_store::MemberStore::save<'life0, 'async_trait>(&'life0 self, alloc::string::String) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-store	byok_store::PostgresStore	struct	PostgresStore	pub struct byok_store::PostgresStore	all	postgres
 byok-store	byok_store::PostgresStore::connect	method	connect	pub async fn byok_store::PostgresStore::connect<T>(&str, T, usize) -> core::result::Result<Self, byok_store::StoreError> where T: tokio_postgres::tls::MakeTlsConnect<tokio_postgres::socket::Socket> + core::clone::Clone + core::marker::Send + core::marker::Sync + 'static, <T as tokio_postgres::tls::MakeTlsConnect>::Stream: core::marker::Send + core::marker::Sync, <T as tokio_postgres::tls::MakeTlsConnect>::TlsConnect: core::marker::Send + core::marker::Sync, <<T as tokio_postgres::tls::MakeTlsConnect>::TlsConnect as tokio_postgres::tls::TlsConnect<tokio_postgres::socket::Socket>>::Future: core::marker::Send	all	postgres
+byok-store	byok_store::PreparationEntry	struct	PreparationEntry	pub struct byok_store::PreparationEntry	all	-
+byok-store	byok_store::PreparationEntry::completion	field	completion	pub byok_store::PreparationEntry::completion: alloc::string::String	all	-
+byok-store	byok_store::PreparationEntry::context	field	context	pub byok_store::PreparationEntry::context: core::option::Option<alloc::string::String>	all	-
+byok-store	byok_store::PreparationEntry::record	field	record	pub byok_store::PreparationEntry::record: byok_kernel::preparation::PreparationRecord	all	-
 byok-store	byok_store::ProfileStore	trait	ProfileStore	pub trait byok_store::ProfileStore: core::marker::Send + core::marker::Sync	all	-
 byok-store	byok_store::ProfileStore::profile	method	profile	pub fn byok_store::ProfileStore::profile<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::AgentId) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<alloc::string::String>, byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
 byok-store	byok_store::ProfileStore::put_profile	method	put_profile	pub fn byok_store::ProfileStore::put_profile<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::AgentId, alloc::string::String) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_store::StoreError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-

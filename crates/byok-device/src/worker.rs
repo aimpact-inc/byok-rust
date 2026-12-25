@@ -499,6 +499,7 @@ impl WorkerRuntime {
             skills,
             search,
             search_keys,
+            prepared,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
         let temporary = ["TMPDIR", "TEMP", "TMP"];
@@ -528,6 +529,7 @@ impl WorkerRuntime {
             search,
             provider_key: provider_key.is_some(),
             search_keys: has_search_keys,
+            prepared,
         };
         Parts {
             env,
@@ -737,6 +739,7 @@ impl Link {
                 | ToDevice::Models(_)
                 | ToDevice::AccountStatus(_)
                 | ToDevice::AccountUsage(_)
+                | ToDevice::Prepared(_)
                 | ToDevice::Opened(_)
                 | ToDevice::Refused(_) => Err(PipeError::Unexpected("the session is already open")),
             };

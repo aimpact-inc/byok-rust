@@ -313,6 +313,7 @@ impl Agent {
                 cost_class: SearchCostClass::IncludedInSubscription,
             }),
             accounts: Some(self.accounts.to_config()),
+            prepare_input: false,
         }
     }
 
@@ -925,6 +926,7 @@ mod tests {
             skills: Vec::new(),
             search: None,
             search_keys: byok_runtime::SearchKeys::default(),
+            prepared: None,
         };
         let options = CLAUDE.options(launch, Vec::new(), Vec::new()).unwrap();
         assert_eq!(

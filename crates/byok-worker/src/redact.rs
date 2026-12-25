@@ -102,9 +102,9 @@ impl Redactor {
                     class,
                 })
             }
-            Event::Usage { .. } | Event::TurnEnded(TurnEnd::Completed | TurnEnd::Interrupted) => {
-                event
-            }
+            Event::Usage { .. }
+            | Event::RateLimits(_)
+            | Event::TurnEnded(TurnEnd::Completed | TurnEnd::Interrupted) => event,
         };
         self.rest().into_iter().chain([event]).collect()
     }

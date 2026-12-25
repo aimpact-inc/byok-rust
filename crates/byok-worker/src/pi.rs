@@ -130,6 +130,7 @@ fn descriptor() -> Descriptor {
             cost_class: SearchCostClass::Unknown,
         }),
         accounts: None,
+        prepare_input: false,
     }
 }
 

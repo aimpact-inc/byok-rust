@@ -180,6 +180,46 @@ impl Journal for Stored<SqliteJournal> {
     async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError> {
         self.store.keep_session_tools(session, tools).await
     }
+
+    async fn preparations(
+        &self,
+    ) -> Result<Vec<byok_kernel::preparation::PreparationRecord>, StoreError> {
+        self.store.preparations().await
+    }
+
+    async fn load_preparation(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<byok_store::PreparationEntry>, StoreError> {
+        self.store.load_preparation(request_id).await
+    }
+
+    async fn load_preparation_by_reference(
+        &self,
+        reference: &str,
+    ) -> Result<Option<byok_store::PreparationEntry>, StoreError> {
+        self.store.load_preparation_by_reference(reference).await
+    }
+
+    async fn commit_preparation(
+        &self,
+        entry: &byok_store::PreparationEntry,
+    ) -> Result<(), StoreError> {
+        self.store.commit_preparation(entry).await
+    }
+
+    async fn remove_preparations(&self, request_ids: &[String]) -> Result<(), StoreError> {
+        self.store.remove_preparations(request_ids).await
+    }
+
+    async fn commit_with_preparation(
+        &self,
+        execution: &Entry,
+        preparation: &byok_store::PreparationEntry,
+    ) -> Result<(), StoreError> {
+        let commit = self.store.commit_with_preparation(execution, preparation);
+        self.stopping.around("journal", commit).await
+    }
 }
 
 #[async_trait]
@@ -421,6 +461,7 @@ impl Workspaces for World {
                 skills: Vec::new(),
                 search: None,
                 search_keys: byok_runtime::SearchKeys::default(),
+                prepared: None,
             },
             prompt: prompt.into(),
             host_approves: prompt == TOOL,

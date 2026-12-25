@@ -110,6 +110,7 @@ impl ScriptedRuntime {
             search: false,
             search_capability: None,
             accounts: None,
+            prepare_input: false,
         })
     }
 }

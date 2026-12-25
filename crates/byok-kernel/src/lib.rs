@@ -9,6 +9,7 @@ pub mod approval;
 pub mod attempt;
 pub mod device;
 mod ids;
+pub mod preparation;
 pub mod retention;
 pub mod run;
 

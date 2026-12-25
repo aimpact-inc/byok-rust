@@ -759,6 +759,7 @@ mod tests {
             skills: Vec::new(),
             search: None,
             search_keys: SearchKeys::default(),
+            prepared: None,
         };
         let built_in = Tools::open(&launch, trees.clone()).unwrap();
 
