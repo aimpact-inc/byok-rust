@@ -57,9 +57,9 @@
 
 ### 决定一：`pi-runtime` 与 `oar` 的 OAuth / 订阅凭据硬分界
 
-- **内置 `pi-runtime` 彻底不做 OAuth 登录**：保持 `crates/byok-worker/src/pi.rs:119` 的 `Descriptor.subscription = false`，仅接入标准 API Key、以独立 API Key 发放的国内外 Coding Plan 包月套餐、用户 Gateway 与本地模型（对应 `crates/byok-worker/src/pi/service.rs:24-28` 的 `Access::{Api, Gateway, Local}`）。
+- **内置 `pi-runtime` 彻底不做 OAuth 登录**：保持 `crates/byok-worker/src/pi.rs:119` 的 `Descriptor.subscription = false`，仅接入标准 API Key、以独立 API Key 发放的国内外 Coding Plan 包月套餐、用户 Gateway 与本地模型（对应 `crates/byok-worker/src/pi/service.rs:24-28` 的 `Access::{Api, Gateway, Local}`）。不在 `pi-runtime` 中另建第二套 OAuth 刷新逻辑，避免旋转 Refresh Token 双端互踢（如 `refresh_token_reused`）。
 - **所有 OAuth 与个人订阅登录态全部收口至 `oar` 官方原生 CLI**：包括 Claude Code、Codex、Antigravity 等。Claude 与 Antigravity 明确禁止第三方程序提取其 OAuth 凭据直调接口；即使对于允许 OAuth 的厂商（如 ChatGPT 或部分国内厂商），内置 `pi-runtime` 也不自建 OAuth 流程。
-- **不提取、不复制、不中转任何 OAuth Token**：由 `byok-worker` 通过 `oar`（`crates/byok-worker/src/cli.rs`，`Descriptor.subscription = true`）启动厂商官方原生 CLI 进程并使用其自带隔离登录态执行任务与原生能力。这同时守住 [docs/spec.md](../spec.md) `I9` 与 `ADR-0066 D8.1`（SDK 不保存、不复制任何 token）。
+- **单一凭据权威，Token 字节不出 `byok-worker`**：由 `byok-device` 与 `byok-worker` 通过 `oar`（`crates/byok-worker/src/cli.rs`，`Descriptor.subscription = true`）托管各厂商隔离配置目录（如 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`）与原生登录态；不向 `byok-host`、`byok-store` 或 `pi-runtime` 复制或中转任何 OAuth Token。这同时守住 [docs/spec.md](../spec.md) `I9` 与 `ADR-0066 D8.1`（SDK 不保存、不复制任何 token）。
 
 ### 决定二：角色化协同——`Chief`（可选角色）+ `Topic Lead` + `Specialist` 与有界 BBS 态势投影
 
@@ -90,17 +90,18 @@
 - **授权与容量正交**：`允许执行 = 用户已授权 × 任务确有必要 × Root 预算允许 × 当前容量允许 × 付费约束满足`。周/月余量充足（参考 Magpie `PaceDrain`：周期余量与重置时间为主轴、短窗口仅作限速阀、活跃会话保持账号粘性守住 `I12`）只能提升已授权任务的执行质量或优先消耗闲置资源，不能凭余额自动扩大任务范围，也不能自动打开默认关闭的 `Dream`（`crates/byok-bot-collaboration/src/dream.rs:3`）。
 - **零额外费用前置硬约束**：事后响应头（如超额标记）无法阻止跨界的第一笔请求产生费用。凡标记为“不允许额外费用”的弹性任务（`Verification / Maintenance / Backlog`），仅在**服务商侧已关闭超额计费**或**调用前已知周期余量留有安全边际**时放行；额度未知或临近边界时 fail-closed 挂起。具体厂商套餐换算公式与冷却阈值放在设备配置/实现规格中，不作为 SDK 架构常量。
 
-### 决定五：跨 Runtime 统一搜索能力契约与合规三通道（局部更新 [ADR-0012](0012-placement-of-remaining-features.md)，后续子 ADR `0024`）
+### 决定五：跨 Runtime 统一搜索能力契约与合规四通道（局部更新 [ADR-0012](0012-placement-of-remaining-features.md)，后续子 ADR `0024`）
 
 **取代关系说明**：本决定局部更新 [ADR-0012](0012-placement-of-remaining-features.md) 第 43 行“网页搜索完全归产品提供 MCP 工具集”的早期划分，以反映 PR #302 已将 `byok_runtime::WebSearch`、`SearchRoute` 和 `crates/byok-device/src/search.rs`（HTTP Search API 池 + API-Key 小模型代搜）纳入 SDK 的事实。SDK 负责**厂商中立的能力契约与凭据托管边界**，具体厂商与计费策略仍由用户配置和 Adapter 决定，不在 SDK 内硬编码具体厂商或模型名字符串（遵守 `AGENTS.md` 第 4 条，差异写入 `Descriptor` 与 `SearchPolicy`）。
 
-搜索能力契约表达：是否支持原生检索、域名/时间过滤、可验证来源引用、是否产生额外费用及当前可用性。执行严格限定**合规三通道**：
+搜索能力契约表达：是否支持原生检索、域名/时间过滤、可验证来源引用、是否产生额外费用及当前可用性。按厂商合规政策区分，执行严格限定**合规四通道**：
 
-1. **`oar` 驱动的官方原生 CLI 进程内原生检索**：由官方 CLI 自行管理登录态与检索执行，SDK 不触碰凭据。
-2. **用户配置的 HTTP Search API 池**：复用并扩展 `crates/byok-device/src/search.rs`（支持多 Key 轮转与只读工具暴露给未启用原生检索的 Runtime）。
-3. **`pi-runtime` 显式 API-Key 小模型代搜**：仅限 `Access::Api`（含独立 API Key 发放的 Coding Plan），由用户在设备配置中指定模型与预算。
+1. **`oar` 官方原生 CLI 会话内原生检索**：当前回合由官方 CLI 自行管理登录态并执行原生检索。
+2. **基于 `oar` 托管 `CODEX_HOME` 的本机 ChatGPT 原生代搜通道**：OpenAI 官方允许第三方 Coding Agent 使用 ChatGPT OAuth 且开源了 `codex-rs`。在 `byok-device` + `byok-worker` 统一托管的隔离 `CODEX_HOME` 单一凭据权威内，可供内置 `pi-runtime` 等无原生检索的会话经本机网关共享闲置 ChatGPT 订阅搜网页：`byok-worker` 可将 `codex-rs` 的 `web.run` 直搜作为零模型轮次的**可降级快路径（Fast-path）**，若上游内部路径返回 `404/4xx`，自动回退至 `oar` 官方 `codex` CLI 只读单轮 `web_search` 或下一通道，不将 `/alpha/search` 当作不可降级的硬承诺。Token 字节始终不出 `byok-worker`，`pi-runtime` 仍保持零 OAuth。
+3. **用户配置的 HTTP Search API 池**：复用并扩展 `crates/byok-device/src/search.rs`（支持多 Key 轮转与只读工具暴露给未启用原生检索的 Runtime）。
+4. **`pi-runtime` 显式 API-Key 小模型代搜**：仅限 `Access::Api`（含独立 API Key 发放的 Coding Plan），由用户在设备配置中指定模型与预算。
 
-**明确禁止**：跨进程提取 OAuth Token 调用 `/v1/messages` 或 `googleapis.com` 代搜；依赖未公开私有端点（如 `/alpha/search`）作为核心承诺。
+**明确禁止**：严禁对禁止第三方提取凭据的厂商（如 Claude Code、Antigravity）提取或中转 OAuth Token 跨进程直调 `/v1/messages` 或 `googleapis.com` 代搜；严禁在 `pi-runtime` 内另建第二套 OAuth 刷新逻辑。
 
 ### 决定六：`WorkingState` 与分层记忆单一数据权威（`WorkingState` 见 [ADR-0021](0021-unified-outbox-and-working-state.md)，长期记忆增强见后续子 ADR `0025`）
 
@@ -145,7 +146,7 @@
 | `P4` | `Chief Role + Topic Lead + BBS` | 后续 `ADR-0022` | 不唤醒专家即可回答全局进度；单领域事项 `Topic Lead` 直接交付；差量受 `2,000 Tokens` 预算与 `snapshot_seq` 约束 |
 | `P5` | `M4-13` 多账号与 `Capacity` 基础 | `ADR-0066` / 后续 `ADR-0023` | `oar` 账号隔离、`target.account` 真实切换、额度未知 fail-closed 与付费前硬门控（可与 `P1–P4` 并行） |
 | `P6` | `WorkClass` 周配速与弹性调度 | 后续 `ADR-0023` | 依赖 `P5`；不误挂起 `Lane::Background` 必要子任务；闲置额度仅加速已授权任务 |
-| `P7` | 跨 Runtime 统一搜索能力契约 | 后续 `ADR-0024` | 合规三通道共用统一契约，显式标注来源与费用属性，零 OAuth Token 提取（可与 `P1–P4` 并行） |
+| `P7` | 跨 Runtime 统一搜索能力契约 | 后续 `ADR-0024` | 合规四通道共用统一契约，显式标注来源与费用属性；`pi-runtime` 零 OAuth，禁对 Claude/Antigravity 提取 OAuth Token（可与 `P1–P4` 并行） |
 | `P8` | 长期记忆增强与 Sleep 整理 | 后续 `ADR-0025` | 无向量可用、`(tenant, bot_id, scope)` 隔离、仅按精确一致自动去重、可预览回滚（可与 `P1–P4` 并行） |
 
 ---
@@ -153,7 +154,7 @@
 ## 6. 没有选
 
 - **把所有厂商型号、冷却秒数和套餐换算公式写进长期 SDK ADR**：厂商策略变动远快于核心架构，写入 ADR 会导致频繁失真，且硬编码模型名违反 `AGENTS.md` 第 4 条。
-- **在内置 `pi-runtime` 中实现 OAuth 登录或提取 CLI OAuth Token 代搜**：触发 Anthropic / Google 等厂商条款与封号风险，且违反 `I9` 与 `ADR-0066 D8.1`。
+- **在内置 `pi-runtime` 中另建 OAuth 登录，或对 Claude / Antigravity 提取 CLI OAuth Token 代搜**：在 `pi-runtime` 重复实现 OAuth 会引发旋转 Refresh Token 双端互踢；对 Claude / Antigravity 提取凭据直调接口触发厂商条款与封号风险，且违反 `I9` 与 `ADR-0066 D8.1`。
 - **把 `Chief`、`Group`、`Topic` 放进 `byok-bot-collaboration`**：违背 `ADR-0008` 与 `ADR-0006`，污染无 BBS 场景的产品边界。
 - **将长期记忆摘要放进系统提示前缀并按日重建**：直接破坏 `I12` 的跨日 Prompt Cache 稳定性。
 - **用 `Lane::Background` 承载弹性调度与费用准入**：会将用户主对话派发的必要子线程误判为可挂起的后台维护任务。
@@ -164,5 +165,6 @@
 ## 7. 代价与限制
 
 - 本总纲将架构收敛为 `P1–P8` 独立包，前期需维护多份子 ADR，换取每期边界清晰、可独立验收与回滚。
-- 放弃跨进程提取 OAuth Token 代搜后，未启用原生检索的 `pi-runtime` 需依赖用户自配的 HTTP Search API 池或显式 API-Key 小模型代搜；合规性与长期可维护性优先于免费但有封号风险的私有路径。
+- ChatGPT 原生代搜的 `web.run` 直搜（`/alpha/search`）属于非 SemVer 内部路径，因此只能作为可降级快路径；一旦上游变更返回 `404/4xx`，必须自动回退至 `oar` 官方 `codex` CLI 只读单轮 `web_search`、HTTP Search API 池或显式 API-Key 小模型代搜，无法保证永久零模型轮次。
+- 放弃对 Claude / Antigravity 等禁止提取凭据的厂商做跨进程 OAuth 代搜后，未登录 ChatGPT 账号且未启用原生检索的 `pi-runtime` 仍需依赖用户自配的 HTTP Search API 池或显式 API-Key 小模型代搜；合规性与长期可维护性优先于有封号风险的路径。
 - 本总纲不改变任何现有代码、协议或存储表结构；`P4–P8` 的详细协议、阈值与测试矩阵由各自子 ADR 与实测数据定稿。
