@@ -83,6 +83,7 @@
 | 58 | 输出要加密的只读任务仍以明文报告 home 里哪些文件变了，文件名是 agent 起的，`homeAccess` 又是 Host 写的 | `docs/security.md:946`、`:964` 记为已知残留 | 报 `unmeasured`，任务照跑 | 没有列出 `memory-projection` 时同样只报 `unmeasured` |
 | 59 | 重启后十分钟内读不到成员链，这次运行就不再收加密的任务，直到下一次重启 | `client/src/daemon/device-member.ts`（`MEMBER_REWALK_TIMEOUT_MS`） | Host 没有回答就一直试，间隔有上限；加密的任务等着，Host 恢复以后接着做。Host 明确拒绝（4xx）时和 TS 一样，这次运行不再收 | 同样一直试 |
 | 60 | Codex 和 Claude Code 默认就不问用户，Codex 也不用沙箱。用户没有同意过，也没有一处能收回 | `client/src/adapters/codex/codex-adapter.ts:413`、`claude/claude-adapter.ts:201`；ADR-0037 | 默认按用户自己的配置，另外只能写工作目录和查网页，其他要问的没有人回答就拒绝。用户同意后才在设备上打开，随时能收回，见 [ADR-0004](../adr/0004-runtime-contract-and-worker.md) 第 7 条，内置 Pi 见第 10 条 | owner 定：默认改成一样，写升级说明 |
+| 61 | 已登记账号重登后无法确认身份或遇到重复身份时，直接清理已有账号会丢失本地记录和目录 | `packages/client/src/accounts/runtime-accounts.ts:160-178` | 重登前先持久化待核验标记，核验成功才允许再次执行，保留用户暂停选择。只有未登记的临时目录才走失败清理 | M5 区分新增和重登，验证超时后重启仍保留账号且不能派工 |
 
 Bot 协作规则的改进在 [Bot 协作规则对照](2026-12-23-bot-rules.md) 里，这里不重复。
 
