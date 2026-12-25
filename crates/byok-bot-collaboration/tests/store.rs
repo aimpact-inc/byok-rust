@@ -198,6 +198,7 @@ fn opens(id: &str) -> Intent {
         routine: false,
         title: Title::new("Work").unwrap(),
         provider: None,
+        availability: ProviderAvailability::Available,
     }
 }
 

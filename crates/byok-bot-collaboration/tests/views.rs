@@ -68,6 +68,7 @@ async fn open(stage: &Stage, name: &str) {
         routine: false,
         title: Title::new(name).unwrap(),
         provider: None,
+        availability: ProviderAvailability::Available,
     };
     command(stage, intent).await;
 }

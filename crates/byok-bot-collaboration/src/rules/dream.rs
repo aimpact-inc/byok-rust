@@ -643,10 +643,11 @@ pub fn build_consolidation_plan(
             });
             continue;
         }
-        groups
-            .entry(exact_dedup_key(&entry.text))
-            .or_default()
-            .push(entry);
+        let key = exact_dedup_key(&entry.text);
+        if key.is_empty() {
+            continue;
+        }
+        groups.entry(key).or_default().push(entry);
     }
 
     for group in groups.into_values() {

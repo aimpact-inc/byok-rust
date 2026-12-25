@@ -6,8 +6,8 @@
 
 use crate::content::{digest_of, name};
 use crate::rules::{
-    Authority, Became, Come, Edit, Lifecycle, OpenRoutines, Prompt, Refusal, Reply, Routine, Start,
-    WorkClass, event_work_class,
+    Authority, Became, Come, Edit, Lifecycle, OpenRoutines, Prompt, ProviderAvailability, Refusal,
+    Reply, Routine, Start, WorkClass, event_work_class,
 };
 use crate::store::rows::{Record, change};
 use crate::store::{Bots, Call, Error as BotError, Intent, NEWEST_FIRST, Request};
@@ -199,6 +199,7 @@ impl Routines {
                     routine: true,
                     title,
                     provider: None,
+                    availability: ProviderAvailability::Available,
                 },
             };
             match self.bots.execute(tenant, &call, now).await {

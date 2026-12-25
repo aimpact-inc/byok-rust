@@ -17,8 +17,9 @@ pub use ear::{Answer, Profile};
 use crate::content::{self, Account, Model, name};
 use crate::routine;
 use crate::rules::{
-    Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
-    Refusal, Replaced, Reply, Scope, Setup, Step, Thread, Title, Turn,
+    Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan,
+    ProviderAvailability, QuotaNow, Refusal, Replaced, Reply, Scope, Setup, Step, Thread, Title,
+    Turn,
 };
 use crate::store::rows::{Record as _, change, load};
 use crate::store::{
@@ -130,6 +131,8 @@ impl DeviceLimit {
 #[derive(Clone, Debug, Default)]
 pub struct Choice {
     pub models: Vec<Model>,
+    /// Models withheld because this device's tool-authorization policy blocks unattended runs.
+    pub withheld: Vec<String>,
     /// The model that the owner picked for new threads, when it can take no work and so is not among
     /// `models`. A thread that gets its model now shows the owner this for as long as it keeps it.
     pub replaces: Option<Replaced>,
@@ -381,6 +384,24 @@ impl Turns {
         }
         if let Intent::Forward { what, .. } = &mut call.intent {
             *what = self.passed_on(tenant, by, what).await?;
+        }
+        if let Intent::OpenThread {
+            bot,
+            routine: false,
+            provider: Some(provider),
+            availability,
+            ..
+        } = &mut call.intent
+        {
+            let choice = self.product.choice(tenant, bot).await?;
+            call.basis.extend(choice.basis);
+            *availability = if choice.models.iter().any(|model| model.id == *provider) {
+                ProviderAvailability::Available
+            } else if choice.withheld.iter().any(|id| id == provider) {
+                ProviderAvailability::ToolAuthorizationUnsupported
+            } else {
+                ProviderAvailability::Unavailable
+            };
         }
         if let Intent::CloseThread {
             thread,

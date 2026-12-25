@@ -95,6 +95,16 @@ use thread::New;
 /// How long "later" puts a result off.
 pub const LATER_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// Whether a named provider can take work when opening a non-routine thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAvailability {
+    #[default]
+    Available,
+    ToolAuthorizationUnsupported,
+    Unavailable,
+}
+
 #[derive(Clone, Debug)]
 pub enum Command<'a> {
     /// Creates a Bot with its main thread.
@@ -120,6 +130,7 @@ pub enum Command<'a> {
         routine: bool,
         title: Title,
         provider: Option<String>,
+        availability: ProviderAvailability,
     },
     /// The owner writes. The message joins a turn that waits, or gets the turn `new`.
     Send {
@@ -491,6 +502,10 @@ pub enum Refusal {
     ClaimedByAnother,
     #[error("the owner has to be asked about this every time")]
     AlwaysAsk,
+    #[error("the selected provider is not available")]
+    ProviderUnavailable,
+    #[error("the user on this device does not let agents run without asking")]
+    ToolAuthorizationUnsupported,
     #[error("the request was already used for something else")]
     RequestReused,
     /// It was carried out. See [`Receipt::forget`].
@@ -641,8 +656,20 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             routine,
             title,
             provider,
+            availability,
         } => {
             bot.takes_work()?;
+            if !routine && provider.is_some() {
+                match availability {
+                    ProviderAvailability::Available => {}
+                    ProviderAvailability::ToolAuthorizationUnsupported => {
+                        return Err(Refusal::ToolAuthorizationUnsupported);
+                    }
+                    ProviderAvailability::Unavailable => {
+                        return Err(Refusal::ProviderUnavailable);
+                    }
+                }
+            }
             let origin = if routine {
                 Origin::Routine
             } else {

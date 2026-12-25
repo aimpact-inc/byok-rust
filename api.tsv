@@ -693,6 +693,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Command::Forward::note	fie
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Forward::thread	field	thread	pub byok_bot_collaboration::rules::Command::Forward::thread: &'a byok_bot_collaboration::rules::Thread	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Forward::what	field	what	pub byok_bot_collaboration::rules::Command::Forward::what: byok_bot_collaboration::rules::Forwarded<'a>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::OpenThread	variant	OpenThread	pub byok_bot_collaboration::rules::Command::OpenThread	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::OpenThread::availability	field	availability	pub byok_bot_collaboration::rules::Command::OpenThread::availability: byok_bot_collaboration::rules::ProviderAvailability	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::OpenThread::bot	field	bot	pub byok_bot_collaboration::rules::Command::OpenThread::bot: &'a byok_bot_collaboration::rules::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::OpenThread::id	field	id	pub byok_bot_collaboration::rules::Command::OpenThread::id: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::OpenThread::provider	field	provider	pub byok_bot_collaboration::rules::Command::OpenThread::provider: core::option::Option<alloc::string::String>	all	-
@@ -1173,6 +1174,10 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Proposal::Rule	variant	Rul
 byok-bot-collaboration	byok_bot_collaboration::rules::Proposal::Rule::kind	field	kind	pub byok_bot_collaboration::rules::Proposal::Rule::kind: byok_bot_collaboration::rules::Kind	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Proposal::Rule::reason	field	reason	pub byok_bot_collaboration::rules::Proposal::Rule::reason: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Proposal::Rule::target	field	target	pub byok_bot_collaboration::rules::Proposal::Rule::target: byok_bot_collaboration::rules::Target	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ProviderAvailability	enum	ProviderAvailability	pub enum byok_bot_collaboration::rules::ProviderAvailability	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ProviderAvailability::Available	variant	Available	pub byok_bot_collaboration::rules::ProviderAvailability::Available	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ProviderAvailability::ToolAuthorizationUnsupported	variant	ToolAuthorizationUnsupported	pub byok_bot_collaboration::rules::ProviderAvailability::ToolAuthorizationUnsupported	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ProviderAvailability::Unavailable	variant	Unavailable	pub byok_bot_collaboration::rules::ProviderAvailability::Unavailable	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::QUEUE_MAX	constant	QUEUE_MAX	pub const byok_bot_collaboration::rules::QUEUE_MAX: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Question	struct	Question	pub struct byok_bot_collaboration::rules::Question	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Question::about	field	about	pub byok_bot_collaboration::rules::Question::about: byok_bot_collaboration::rules::About	all	-
@@ -1251,6 +1256,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::NotForReview	vari
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::NotTheOwner	variant	NotTheOwner	pub byok_bot_collaboration::rules::Refusal::NotTheOwner	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::NothingToStart	variant	NothingToStart	pub byok_bot_collaboration::rules::Refusal::NothingToStart	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::OnlyMain	variant	OnlyMain	pub byok_bot_collaboration::rules::Refusal::OnlyMain	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::ProviderUnavailable	variant	ProviderUnavailable	pub byok_bot_collaboration::rules::Refusal::ProviderUnavailable	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::QueueFull	variant	QueueFull	pub byok_bot_collaboration::rules::Refusal::QueueFull	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::RequestExpired	variant	RequestExpired	pub byok_bot_collaboration::rules::Refusal::RequestExpired	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::RequestReused	variant	RequestReused	pub byok_bot_collaboration::rules::Refusal::RequestReused	all	-
@@ -1259,6 +1265,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::RoutineEnded	vari
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::ThreadBusy	variant	ThreadBusy	pub byok_bot_collaboration::rules::Refusal::ThreadBusy	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::ThreadClosed	variant	ThreadClosed	pub byok_bot_collaboration::rules::Refusal::ThreadClosed	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::TooLate	variant	TooLate	pub byok_bot_collaboration::rules::Refusal::TooLate	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::ToolAuthorizationUnsupported	variant	ToolAuthorizationUnsupported	pub byok_bot_collaboration::rules::Refusal::ToolAuthorizationUnsupported	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refusal::WrongRow	variant	WrongRow	pub byok_bot_collaboration::rules::Refusal::WrongRow	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refused	struct	Refused	pub struct byok_bot_collaboration::rules::Refused	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Refused::wanted	field	wanted	pub byok_bot_collaboration::rules::Refused::wanted: byok_bot_collaboration::rules::Wanted	all	-
@@ -2231,6 +2238,7 @@ byok-bot-collaboration	byok_bot_collaboration::store::Intent::LoseAction::claim	
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::LoseAction::new	field	new	pub byok_bot_collaboration::store::Intent::LoseAction::new: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::LoseAction::why	field	why	pub byok_bot_collaboration::store::Intent::LoseAction::why: byok_bot_collaboration::rules::Gone	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::OpenThread	variant	OpenThread	pub byok_bot_collaboration::store::Intent::OpenThread	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Intent::OpenThread::availability	field	availability	pub byok_bot_collaboration::store::Intent::OpenThread::availability: byok_bot_collaboration::rules::ProviderAvailability	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::OpenThread::bot	field	bot	pub byok_bot_collaboration::store::Intent::OpenThread::bot: byok_bot_collaboration::BotId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::OpenThread::id	field	id	pub byok_bot_collaboration::store::Intent::OpenThread::id: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::OpenThread::provider	field	provider	pub byok_bot_collaboration::store::Intent::OpenThread::provider: core::option::Option<alloc::string::String>	all	-
@@ -2356,6 +2364,7 @@ byok-bot-collaboration	byok_bot_collaboration::turns::Choice::basis	field	basis	
 byok-bot-collaboration	byok_bot_collaboration::turns::Choice::limits	field	limits	pub byok_bot_collaboration::turns::Choice::limits: core::option::Option<byok_bot_collaboration::rules::Limits>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Choice::models	field	models	pub byok_bot_collaboration::turns::Choice::models: alloc::vec::Vec<byok_bot_collaboration::content::Model>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Choice::replaces	field	replaces	pub byok_bot_collaboration::turns::Choice::replaces: core::option::Option<byok_bot_collaboration::rules::Replaced>	all	-
+byok-bot-collaboration	byok_bot_collaboration::turns::Choice::withheld	field	withheld	pub byok_bot_collaboration::turns::Choice::withheld: alloc::vec::Vec<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::DeviceLimit	struct	DeviceLimit	pub struct byok_bot_collaboration::turns::DeviceLimit(_)	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::DeviceLimit::new	method	new	pub fn byok_bot_collaboration::turns::DeviceLimit::new(usize) -> core::result::Result<Self, byok_bot_collaboration::turns::TooFew>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Parts	struct	Parts	pub struct byok_bot_collaboration::turns::Parts	all	-

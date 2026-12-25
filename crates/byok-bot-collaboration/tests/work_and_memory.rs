@@ -71,6 +71,7 @@ fn open_worker(b: &Bot, id: &str) -> Thread {
             routine: false,
             title: title("Worker"),
             provider: Some("fast".into()),
+            availability: ProviderAvailability::Available,
         },
         NOW,
     )
@@ -1355,4 +1356,41 @@ async fn consolidation_preview_preserves_owner_anchors_and_cas_rollback_detects_
     assert_eq!(rollback.conflicts[0].actual_sha256, Some(user_edit_b));
     assert_eq!(rollback.conflicts[1].path, "notes/global/missing.md");
     assert_eq!(rollback.conflicts[1].actual_sha256, None);
+}
+
+#[test]
+fn consolidation_plan_skips_empty_dedup_keys() {
+    let partition = MemoryPartition {
+        tenant: tenant(),
+        bot_id: bot(),
+        scope: MemoryScope::Global,
+    };
+    let blank_entries = vec![
+        MemoryEntryRef {
+            partition: partition.clone(),
+            path: "notes/global/blank-a.md".into(),
+            revision: "rev-a".into(),
+            text: "   \t\n".into(),
+            anchor: None,
+            valid_from: None,
+            valid_until: None,
+        },
+        MemoryEntryRef {
+            partition: partition.clone(),
+            path: "notes/global/blank-b.md".into(),
+            revision: "rev-b".into(),
+            text: "\u{3000} ".into(),
+            anchor: None,
+            valid_from: None,
+            valid_until: None,
+        },
+    ];
+    let plan = preview_consolidation(
+        Night::new("2026-01-01").unwrap(),
+        &partition,
+        &blank_entries,
+        None,
+    );
+    assert!(plan.ops.is_empty());
+    assert!(plan.blocked_candidates.is_empty());
 }

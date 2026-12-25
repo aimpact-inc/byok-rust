@@ -167,6 +167,7 @@ fn new_thread(bot: &Bot, routine: bool) -> Thread {
         routine,
         title: Title::new("Work").unwrap(),
         provider: None,
+        availability: ProviderAvailability::Available,
     };
     thread_in(&rows(decide(command, NOW).unwrap()).0)
         .unwrap()
@@ -1706,6 +1707,7 @@ fn a_bot_that_stops_ends_all_its_work() {
             routine: false,
             title: Title::new("New").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         };
         assert_eq!(decide(open, NOW), Err(Refusal::BotSuspended));
         for step in [Step::Send(false), Step::Trigger] {
@@ -1926,4 +1928,119 @@ fn messages_that_do_not_fit_get_a_turn_of_their_own() {
         let turn = turn(if joins { "t1" } else { "new" });
         assert_eq!(reply, Reply::Turn(turn));
     }
+}
+
+#[test]
+fn open_thread_checks_standing_before_provider_availability_and_keeps_no_receipt_on_refusal() {
+    let (active, _) = new_bot();
+    let suspended = match decide(
+        Command::SetStanding {
+            bot: &active,
+            standing: Standing::Suspended,
+        },
+        NOW,
+    )
+    .unwrap()
+    {
+        Decision::Commit { rows, .. } => rows
+            .into_iter()
+            .find_map(|row| {
+                if let Row::Bot(bot) = row {
+                    Some(bot)
+                } else {
+                    None
+                }
+            })
+            .unwrap(),
+        Decision::Unchanged(_) => panic!("expected commit"),
+    };
+
+    let open = |bot, routine, provider: Option<&str>, availability| Command::OpenThread {
+        bot,
+        id: ThreadId::new("t-open").unwrap(),
+        routine,
+        title: Title::new("Work").unwrap(),
+        provider: provider.map(str::to_owned),
+        availability,
+    };
+
+    // Bot standing is checked before provider availability.
+    for availability in [
+        ProviderAvailability::ToolAuthorizationUnsupported,
+        ProviderAvailability::Unavailable,
+    ] {
+        assert_eq!(
+            decide(open(&suspended, false, Some("fast"), availability), NOW),
+            Err(Refusal::BotSuspended)
+        );
+    }
+
+    // Routine threads and unbound threads bypass named-provider availability checks.
+    assert!(
+        decide(
+            open(
+                &active,
+                true,
+                Some("fast"),
+                ProviderAvailability::ToolAuthorizationUnsupported
+            ),
+            NOW
+        )
+        .is_ok()
+    );
+    assert!(
+        decide(
+            open(&active, false, None, ProviderAvailability::Unavailable),
+            NOW
+        )
+        .is_ok()
+    );
+
+    // Refused named open leaves no receipt so the same request succeeds once available.
+    let request = Request {
+        key: "open-key",
+        digest: "open-digest",
+        receipt: None,
+    };
+    assert_eq!(
+        decide_once(
+            request,
+            open(
+                &active,
+                false,
+                Some("fast"),
+                ProviderAvailability::ToolAuthorizationUnsupported
+            ),
+            NOW
+        ),
+        Err(Refusal::ToolAuthorizationUnsupported)
+    );
+    assert_eq!(
+        decide_once(
+            request,
+            open(
+                &active,
+                false,
+                Some("fast"),
+                ProviderAvailability::Unavailable
+            ),
+            NOW
+        ),
+        Err(Refusal::ProviderUnavailable)
+    );
+    let Decision::Commit { rows, reply, .. } = decide_once(
+        request,
+        open(
+            &active,
+            false,
+            Some("fast"),
+            ProviderAvailability::Available,
+        ),
+        NOW,
+    )
+    .unwrap() else {
+        panic!("expected commit");
+    };
+    assert_eq!(reply, Reply::Thread(ThreadId::new("t-open").unwrap()));
+    assert!(rows.iter().any(|row| matches!(row, Row::Receipt(_))));
 }

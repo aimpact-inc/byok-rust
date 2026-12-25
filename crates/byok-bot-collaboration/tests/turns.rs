@@ -60,10 +60,15 @@ fn main_thread() -> ThreadId {
 #[derive(Clone, Debug)]
 struct Settings {
     nowhere: bool,
+    nowhere_reason: &'static str,
     /// The product cannot read its settings.
     is_down: bool,
     device_limit: usize,
     model: &'static str,
+    /// Additional model returned by `choice` when present.
+    extra_model: Option<&'static str>,
+    /// Models withheld by tool authorization policy.
+    withheld: Vec<&'static str>,
     /// What the owner wrote about the model.
     note: Option<&'static str>,
     /// The owner picked another one, which cannot take work.
@@ -92,7 +97,7 @@ impl Product for Fixed {
         }
         if settings.nowhere {
             return Ok(Placed::Nowhere {
-                reason: "no model".into(),
+                reason: settings.nowhere_reason.into(),
                 basis: Vec::new(),
             });
         }
@@ -118,11 +123,19 @@ impl Product for Fixed {
 
     async fn choice(&self, _: &TenantId, _: &BotId) -> Result<Choice, StoreError> {
         let settings = self.0.lock().unwrap().clone();
+        let mut models = vec![Model {
+            id: "fast".into(),
+            note: settings.note.map(Into::into),
+        }];
+        if let Some(id) = settings.extra_model {
+            models.push(Model {
+                id: id.into(),
+                note: None,
+            });
+        }
         Ok(Choice {
-            models: vec![Model {
-                id: "fast".into(),
-                note: settings.note.map(Into::into),
-            }],
+            models,
+            withheld: settings.withheld.into_iter().map(Into::into).collect(),
             replaces: settings.replaces,
             accounts: vec![content::Account {
                 action: SEND.into(),
@@ -293,9 +306,12 @@ impl Stage {
     async fn new() -> Self {
         let settings = Settings {
             nowhere: false,
+            nowhere_reason: "no model",
             is_down: false,
             device_limit: 16,
             model: "model",
+            extra_model: None,
+            withheld: Vec::new(),
             note: None,
             replaces: None,
             account: Some("a"),
@@ -620,6 +636,7 @@ async fn a_new_thread_says_which_picked_model_it_replaces() {
             routine: false,
             title: Title::new(id).unwrap(),
             provider: provider.map(Into::into),
+            availability: ProviderAvailability::Available,
         };
         stage.command(&owner(), open).await.unwrap();
         let (host, first) = (stage.host(), said(thread, id, "do it"));
@@ -1605,4 +1622,122 @@ async fn changing_bot_skills_updates_offer_and_starts_fresh_session() {
         SessionSelection::Fresh {}
     ));
     stage.complete(&fourth, "ok", "s3", None).await;
+}
+
+#[tokio::test]
+async fn named_open_thread_refuses_withheld_and_unavailable_without_receipt() {
+    let stage = Stage::new().await;
+    stage.settings.lock().unwrap().withheld = vec!["blocked"];
+    let open = |id: &str, provider: &str| Intent::OpenThread {
+        bot: BotId::new("bot").unwrap(),
+        id: ThreadId::new(id).unwrap(),
+        routine: false,
+        title: Title::new(id).unwrap(),
+        provider: Some(provider.into()),
+        availability: ProviderAvailability::Available,
+    };
+    let req = |key: &str, digest: &str| Request {
+        key: key.into(),
+        digest: digest.into(),
+    };
+    let withheld_call = Call {
+        request: Some(req("k-open", "d-open")),
+        basis: Vec::new(),
+        beside: Vec::new(),
+        intent: open("w-blocked", "blocked"),
+    };
+    assert!(matches!(
+        stage
+            .host()
+            .command(&tenant(), &owner(), &withheld_call, stage.now)
+            .await,
+        Err(Error::Refused(Refusal::ToolAuthorizationUnsupported))
+    ));
+
+    let missing_call = Call {
+        request: Some(req("k-missing", "d-missing")),
+        basis: Vec::new(),
+        beside: Vec::new(),
+        intent: open("w-missing", "ghost"),
+    };
+    assert!(matches!(
+        stage
+            .host()
+            .command(&tenant(), &owner(), &missing_call, stage.now)
+            .await,
+        Err(Error::Refused(Refusal::ProviderUnavailable))
+    ));
+
+    // Once allowed and listed in `models`, retrying the exact same (key, digest) succeeds.
+    {
+        let mut settings = stage.settings.lock().unwrap();
+        settings.withheld.clear();
+        settings.extra_model = Some("blocked");
+    }
+    let reply = stage
+        .host()
+        .command(&tenant(), &owner(), &withheld_call, stage.now)
+        .await
+        .unwrap();
+    assert_eq!(reply, Reply::Thread(ThreadId::new("w-blocked").unwrap()));
+}
+
+#[tokio::test]
+async fn unbound_open_thread_blocks_on_tool_authorization_unsupported_and_runs_after_retry() {
+    let mut stage = Stage::new().await;
+    {
+        let mut settings = stage.settings.lock().unwrap();
+        settings.nowhere = true;
+        settings.nowhere_reason = "tool_authorization_unsupported";
+    }
+    let thread = ThreadId::new("w-unbound").unwrap();
+    let open = Intent::OpenThread {
+        bot: BotId::new("bot").unwrap(),
+        id: thread.clone(),
+        routine: false,
+        title: Title::new("Unbound").unwrap(),
+        provider: None,
+        availability: ProviderAvailability::Available,
+    };
+    stage.command(&owner(), open).await.unwrap();
+    let msg = said(thread.clone(), "u1", "do it");
+    stage
+        .host()
+        .say(&tenant(), &owner(), msg, stage.now)
+        .await
+        .unwrap();
+    assert!(stage.offers().await.is_empty());
+
+    let stored = stage
+        .host()
+        .bots()
+        .thread(&tenant(), &thread)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        stored.status(&Live::default()),
+        Status::NeedsYou(Need::Blocked {
+            block: Block::NoOffer { reason },
+            ..
+        }) if reason == "tool_authorization_unsupported"
+    ));
+
+    stage.settings.lock().unwrap().nowhere = false;
+    let bot = BotId::new("bot").unwrap();
+    stage
+        .host()
+        .retry(&tenant(), &bot, stage.now)
+        .await
+        .unwrap();
+    let offer = stage.offer().await;
+    assert!(offer.text().contains("do it"));
+    let running = stage
+        .host()
+        .bots()
+        .thread(&tenant(), &thread)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(running.running().is_some());
 }

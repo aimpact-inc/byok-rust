@@ -174,6 +174,7 @@ impl World {
             routine: false,
             title: Title::new("Work").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         };
         let Ok(Decision::Commit { rows, .. }) = decide(open, NOW) else {
             panic!()
