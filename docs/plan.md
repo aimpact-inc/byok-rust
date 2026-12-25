@@ -171,7 +171,7 @@ AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果�
 
 | 阶段 | 内容 | 完成标准 |
 | --- | --- | --- |
-| 阶段 0：先删 | 删掉没有下游在用、Rust 版也不做的代码和重复的内存 store 副本（按需查找工具、Host 下发技能包、Host 发起的记忆修改、Host 下发加密 provider key、内置 Pi 的本地 `pi-auth-store` OAuth 凭据源（对齐 `Descriptor.subscription = false`）、内存版 store 副本、升级应用与回滚）；数据库表、已发布迁移和 wire v9 类型与 golden 暂留 | 仅删除代码，现有下游编译与行为不受影响；产品源码净减少 |
+| 阶段 0：先删 | 删掉没有下游在用、Rust 版也不做的代码和重复的内存 store 副本（按需查找工具、Host 下发技能包、Host 发起的记忆修改、Host 下发加密 provider key、内存版 store 副本、升级应用与回滚）；数据库表、已发布迁移和 wire v9 类型与 golden 暂留 | 仅删除代码，现有下游编译与行为不受影响；产品源码净减少 |
 | 阶段 A：立检查 | 接入对齐检查进 CI：按本仓 `architecture.toml` 检查包依赖方向；用本仓导出的 `attempt.json`、`run.json`、`device.json` 核对 SQLite 和 Postgres；用共享 Bot 规则用例核对 `bot-collaboration`；用本仓 `api.tsv` 对照公开 API；打包后的产物跑通两个下游示例 | 改动本仓内核转移、Bot 规则或引入违反方向的依赖，TS 仓 CI 失败 |
 | 阶段 B：修缺陷 | 随阶段 0 和阶段 A 并行在 `main` 上修复对照中发现的缺陷与行为对齐项（重试标记、401 解绑、无响应收敛、加密 v2、无人值守开关等） | 对应回归测试通过，行为与本仓一致 |
 | 阶段 C：切断跨层 import | 按 `architecture.toml` 的方向切断旧包之间的反向依赖：统一基础标识与错误归属，store 不再 import wire 或 Host，runtime 合约独立，分离 device/worker/platform，bot-collaboration 不再依赖 device | 不改行为、数据库、wire 和公开名字；依赖方向基线清零 |
@@ -179,6 +179,8 @@ AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果�
 | 阶段 E：换包与对齐公开 API | 对齐到冻结的 `api.tsv` 标签（[#270](https://github.com/aimpact-inc/byok-rust/issues/270)），在**一条集成分支**上按 [TS 版的包怎样对齐 Rust 版](module-map.md) 完成全部 10 个包的搬迁、移出产品目录和公开 API 对齐，**一次性合进 `main`** 作为一次破坏性版本发布 | 违反方向的依赖让 CI 失败；行为测试除 import 与接口形状调整外全部通过；旧包全部删除，没有转发；公开名字与对照表一致；打包示例通过 |
 
 依赖：先删（阶段 0）→ 立检查（阶段 A）→ 切断 import（阶段 C）→ 收拢规则与存储（阶段 D，等 AiphaBee 跑在 Rust 上，期间 `main` 随时可发补丁）→ 集成分支一次性换包与对齐 API（阶段 E）。阶段 B 可与阶段 0、A 并行。
+
+TS 的 `pi-auth-store` 不属于阶段 0 的删除范围。`packages/client/src/adapters/pi/runtime-launch.ts:91` 在没有 `keysSessionDir` 时选择它，`packages/client/src/bin/pi-rpc-host.ts:243` 的精确原生模型选择也依赖它。迁移前列出实际下游，在普通启动和预备输入两条路径验证本地登录、精确选模与 `keys-profile` 隔离。只有确认无消费者或等价替代通过验收，才能在同一变更中切换并移除旧入口。涉及行为或凭据权限变化时按仓库约定单独审批。
 
 完成标准：两个版本跑同一份状态与 Bot 规则数据文件，结果一致；TS 版依赖方向基线清零，公开 API 与冻结的 `api.tsv` 对齐，产品源码净减少。
 

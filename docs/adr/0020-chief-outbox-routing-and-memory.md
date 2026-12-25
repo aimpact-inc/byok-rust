@@ -68,19 +68,19 @@
 | 角色 | 职责 | 交付权 |
 | --- | --- | --- |
 | `Chief` | 全局协调、跨事项冲突仲裁、统一全局汇报入口 | 跨事项汇总与用户全局问询 |
-| `Topic Lead` | 单个事项（BBS Topic）的最终交付责任人（沿用 AiphaBee `desktop/src/host/groups/synthesis.ts:175` 首帖目标 Bot 基础） | 单领域事项经核验后可直接结案交付，无需总管多花一轮模型复述 |
+| `Topic Lead` | 单个 Topic 的最终交付责任人 | 提交时仍持有该版指派才可直接结案，旧 Lead 的迟到结果只留作证据 |
 | `Specialist` | 专业子任务执行与证据产出 | 默认仅向事项黑板与 Lead 输出，不直接打扰用户 |
 
 **零轮询态势投影、输入硬预算与快照水位**：
 
-- Host 确定性读取 BBS 状态差量并追加在当轮用户消息末尾（不改系统提示与工具前缀，守住 `I12`），严禁通过 `@分管家` 轮询进度。
-- 差量注入设硬输入预算（实验起点为 `<= 2,000 Tokens` / `8 KiB` UTF-8 字节），按优先级纳入：`NeedsYou` 待用户决策 > `Failed/Blocked` 异常与冲突 > 用户当前询问事项 > 已完成重要交付 > 其他普通变化。超出部分仅列出计数与 Topic ID，由本地只读工具（`bbs_inspect` / `bbs_search`）按需拉取。
-- **水位推进规则**：`chief_observed_seq` 只能推进到本次构建输入快照时实际纳入的 `snapshot_seq`，严禁推进到回合结束时刻，避免并发期间的新变化被跳过。
+- Host 把 BBS 差量作为独立数据块附在当轮输入末尾，保留用户原话和来源。系统提示与工具前缀不变（I12），不通过唤醒专家询问进度。
+- 输入同时受 2,000 Token 和 8 KiB UTF-8 预算约束。依次优先展示待决事项、异常、当前询问、交付和普通变化。省略项保留可续读的引用。
+- 快照上界只限定本批范围。计数和截断列表不能证明已消费全部差量。按 [ADR-0022](0022-chief-topic-lead-and-bbs.md) §3.4 保留未消费项和快照之后的变化，重试不得跳过两者。
 
 ### 决定三：Unified Outbox 与三维正交输出决策（规格见 [ADR-0021](0021-unified-outbox-and-working-state.md)）
 
 - 将输出决策拆为三个正交维度：`Audience`（直聊或协同、`lead` 身份）、`Attention`（`L0` 静默 / `L1` 可见 / `L2` 打断）、`DeliveryPolicy`（原会话回复 / 主动通知 / 仅记录）。例如用户在 IM 直聊提问的 `L1` 普通回复仍原路返回；协同语境下非 Lead 专家的普通回复判为 `L0`。
-- Outbox 仅存轻索引不存业务正文；状态每次迁移都分配提交序单调递增的新 `change_seq`（复用 [ADR-0010](0010-postgres-store.md) §5 锁行原则，禁止裸 DB `SEQUENCE`），确保跨端 `seq > cursor` 不漏任何状态变更。
+- Outbox 只存索引。每次变化分配提交顺序的 `change_seq`，分页中的条目和游标来自同一一致视图，保证能追到每个事项的最新状态。详见 [ADR-0021](0021-unified-outbox-and-working-state.md) §4。
 - 补齐回合外通知触发点（线程 `Blocked` 与经 `byok-host` `Follower` 钩子对接的 `ADR-0019` `ToolGate` 审批）；待审批提醒在 `Ask::is_pending()` 变为 `false` 的事务立即撤销（不等 `CardEnd`）；对第三方 IM 诚实区分未发（同事务取消）、发送中（竞态收敛）、已接受（平台支持才尽力撤回/更新，不支持则保留历史消息）三态保证。
 
 ### 决定四：多账号订阅周配速与付费安全边界（前置依赖 `M4-13`，后续子 ADR `0023`）
@@ -88,7 +88,7 @@
 - **前置依赖**：`crates/byok-device/src/runtimes.rs:329` 当前拒绝 `target.account`。必须先完成 `M4-13` 多账号执行（`oar` 隔离 CLI 配置目录实例与 `pi-runtime` 多 API/Plan Profile），再实施跨账号智能调度。
 - **不复用 `Lane::Background` 表达弹性任务**：`crates/byok-bot-collaboration/src/rules/deed.rs:254` 中主对话派发的必要子任务同样使用 `Lane::Background`，`rules/report.rs:169` 回报又切回 `Foreground`。引入独立且沿任务链继承的 `WorkClass`：`Required`、`Verification`、`Maintenance`、`Backlog`。
 - **授权与容量正交**：`允许执行 = 用户已授权 × 任务确有必要 × Root 预算允许 × 当前容量允许 × 付费约束满足`。周/月余量充足（参考 Magpie `PaceDrain`：周期余量与重置时间为主轴、短窗口仅作限速阀、活跃会话保持账号粘性守住 `I12`）只能提升已授权任务的执行质量或优先消耗闲置资源，不能凭余额自动扩大任务范围，也不能自动打开默认关闭的 `Dream`（`crates/byok-bot-collaboration/src/dream.rs:3`）。
-- **零额外费用前置硬约束**：事后响应头（如超额标记）无法阻止跨界的第一笔请求产生费用。凡标记为“不允许额外费用”的弹性任务（`Verification / Maintenance / Backlog`），仅在**服务商侧已关闭超额计费**或**调用前已知周期余量留有安全边际**时放行；额度未知或临近边界时 fail-closed 挂起。具体厂商套餐换算公式与冷却阈值放在设备配置/实现规格中，不作为 SDK 架构常量。
+- **费用约束**。禁止额外费用时，套餐调度要求新鲜、足额的有效快照，并确认服务商已关闭超额计费或满足 [ADR-0023](0023-work-class-and-weekly-pace-routing.md) §4.3 的硬上限证明。计费状态未知就挂起。估算、限流头与事后用量不能证明首次调用免费。
 
 ### 决定五：跨 Runtime 统一搜索能力契约与合规四通道（局部更新 [ADR-0012](0012-placement-of-remaining-features.md)，后续子 ADR `0024`）
 
@@ -97,7 +97,7 @@
 搜索能力契约表达：是否支持原生检索、域名/时间过滤、可验证来源引用、是否产生额外费用及当前可用性。按厂商合规政策区分，执行严格限定**合规四通道**：
 
 1. **`oar` 官方原生 CLI 会话内原生检索**：当前回合由官方 CLI 自行管理登录态并执行原生检索。
-2. **基于 `oar` 托管 `CODEX_HOME` 的本机 ChatGPT 原生代搜通道**：OpenAI 官方允许第三方 Coding Agent 使用 ChatGPT OAuth 且开源了 `codex-rs`。在 `byok-device` + `byok-worker` 统一托管的隔离 `CODEX_HOME` 单一凭据权威内，可供内置 `pi-runtime` 等无原生检索的会话经本机网关共享闲置 ChatGPT 订阅搜网页：`byok-worker` 可将 `codex-rs` 的 `web.run` 直搜作为零模型轮次的**可降级快路径（Fast-path）**，若上游内部路径返回 `404/4xx`，自动回退至 `oar` 官方 `codex` CLI 只读单轮 `web_search` 或下一通道，不将 `/alpha/search` 当作不可降级的硬承诺。Token 字节始终不出 `byok-worker`，`pi-runtime` 仍保持零 OAuth。
+2. **设备上的原生代搜委派**。只有明确允许的账号和执行通道才能代搜，凭据由原有登录机制管理，`pi-runtime` 不接触 OAuth。仅在确定能力不可用时可按 [ADR-0024](0024-cross-runtime-search-contract.md) §3.2 重新准入。参数、身份、授权、限流或结果不确定时禁止自动改道。
 3. **用户配置的 HTTP Search API 池**：复用并扩展 `crates/byok-device/src/search.rs`（支持多 Key 轮转与只读工具暴露给未启用原生检索的 Runtime）。
 4. **`pi-runtime` 显式 API-Key 小模型代搜**：仅限 `Access::Api`（含独立 API Key 发放的 Coding Plan），由用户在设备配置中指定模型与预算。
 
@@ -114,9 +114,9 @@
 
 后续 `P8`（长期记忆增强与 Sleep 整理）必须遵守四条红线：
 
-1. **真实来源核验**：`crates/byok-bot-collaboration/src/routine.rs:309` 定时任务会继承 `Authority::Owner`，因此自动提取全局偏好必须核验真实 `Source::Owner` 消息来源、原文引文边界与绝对时间锚点，不能仅看 `Authority`。
+1. **真实来源核验**。定时任务也能继承 `Authority::Owner`。核验完整用户消息、来源和时间，排除引用及附加的黑板数据。局部引句只用于定位证据。
 2. **作用域严格隔离**：去重与聚类键必须包含 **`(tenant, bot_id, scope)`**（含 `project:<repo_key>`），禁止跨项目合并导致指令串味。
-3. **禁止按向量相似度自动删改记忆**：否定句（如“允许自动发布”与“不允许自动发布”）可能具有极高相似度；自动去重仅限同 `scope` 下规范化文本完全一致且来源/时间锚点不冲突的记录，语义相似仅输出可审阅候选。
+3. **精确去重**。仅可自动合并同一分区内正文逐字节相同且来源、时间相容的条目。大小写折叠、空白折叠或向量相似仅用于提出候选。
 4. **基于既有 `dream.rs` 演进**：`crates/byok-bot-collaboration/src/dream.rs:27-38` 已实现默认关闭且按需读取/局部更新文件，先观察 #299 实际效果再决定是否扩展三层 Sleep Consolidation，避免推翻重来。
 
 ### 决定七：内置 `pi-runtime` 的内化边界与 TS 版（M5）重构对齐
@@ -124,9 +124,9 @@
 - **内化准入原则**：只有必须接触“发往模型厂商的精确 HTTP 请求字节、原始 HTTP 响应头或模型流协议”的原语才进入 `pi-runtime`。当前明确仅含三项协议层原语：
   1. **预先准备输入三原语**（[ADR-0015](0015-prepared-input.md)、[pi-runtime#40](https://github.com/aimpact-inc/pi-runtime/issues/40)）：空会话写入有序历史、只算不发返回首个请求正文 `SHA-256` 与字节数、发送前核对摘要；
   2. **`Mode::Host` 过滤参数透传**（[ADR-0024](0024-cross-runtime-search-contract.md)、[pi-runtime#41](https://github.com/aimpact-inc/pi-runtime/issues/41)）：`web_search` 在 `mode: "host"` 下暴露并透传 `count / allowedDomains / blockedDomains / recencyDays`，使 `byok-worker` 可零 OAuth 承接通道 ② `CODEX_HOME` 代搜；
-  3. **`request_usage` 脱敏限流/配额响应头快照**（[ADR-0023](0023-work-class-and-weekly-pace-routing.md)、[pi-runtime#42](https://github.com/aimpact-inc/pi-runtime/issues/42)）：透传标准化的非敏感 `rateLimits` 快照，让 `Access::Api` 包月 Coding Plan 与直连 API 汇入同一个 `PaceDrain` 调度池。
+  3. **用量观测**（[ADR-0023](0023-work-class-and-weekly-pace-routing.md)、[pi-runtime#42](https://github.com/aimpact-inc/pi-runtime/issues/42)）。`request_usage` 可携带脱敏的 `rateLimits`。短期请求限流只决定冷却，只有可核验的套餐窗口才参与周期配速。
   所有 OAuth 登录、`CODEX_HOME` 代搜实现、`Outbox`、`WorkingState`、`WorkClass`、分层记忆与并行 `subagent`（[ADR-0016](0016-pi-subagents.md)）均留在 `byok-worker` / `byok-device` / `byok-bot-collaboration`，保证跨全部 Runtime 一致生效。
-- **TS 版内置 Runtime 现状与 M5 对齐路径**：TS 版（`byok-sdk 0.57.1`）当前在 `packages/client/src/bin/pi-rpc-host.ts` 以 Node/Bun 库级嵌入 `@earendil-works/pi-*`（`1.9.1`），通过 `InlineExtension` 注入工具、权限与子 Agent，且在 `pi-rpc-host.ts:28` 遗留了 `'pi-auth-store'` 本地凭据源。按“先完成 Rust 版再重构对齐 TS 版”（[ADR-0007](0007-carry-results-back.md)、`byok-sdk` `ADR-0094`）：M5 阶段 0 先删除 TS 内置 Pi 的 `'pi-auth-store'` 路径（对齐 `Descriptor.subscription = false`）；阶段 D/E 将 `@byok-sdk/worker` 对齐到 `check_runtime` 与共享的 `Outbox / WorkingState / WorkClass` 规则数据；由于 `pi-runtime` 保持零宿主策略的纯 JSONL RPC，TS `@byok-sdk/worker` 既可短期维持 TS Pi launcher 适配同一合约，也可平滑切换为直接驱动按平台分发的 `pi-runtime` 可执行文件。
+- **TS 对齐路径**。按 [ADR-0007](0007-carry-results-back.md)，阶段 D/E 对齐 `check_runtime` 和共享的 Outbox、WorkingState、WorkClass 规则。TS 当前仍使用 `pi-auth-store`。在 [M5](../plan.md) 迁移验收前保留，Rust 的 `subscription = false` 仅描述当前 Rust driver。
 
 ---
 
@@ -174,6 +174,6 @@
 ## 7. 代价与限制
 
 - 本总纲将架构收敛为 `P1–P8` 独立包，前期需维护多份子 ADR，换取每期边界清晰、可独立验收与回滚。
-- ChatGPT 原生代搜的 `web.run` 直搜（`/alpha/search`）属于非 SemVer 内部路径，因此只能作为可降级快路径；一旦上游变更返回 `404/4xx`，必须自动回退至 `oar` 官方 `codex` CLI 只读单轮 `web_search`、HTTP Search API 池或显式 API-Key 小模型代搜，无法保证永久零模型轮次。
+- 搜索的内部接口可能变化。能力不可用时选择其他已授权通道可能增加模型轮次。无法保留原始查询约束时直接报告失败。
 - 放弃对 Claude / Antigravity 等禁止提取凭据的厂商做跨进程 OAuth 代搜后，未登录 ChatGPT 账号且未启用原生检索的 `pi-runtime` 仍需依赖用户自配的 HTTP Search API 池或显式 API-Key 小模型代搜；合规性与长期可维护性优先于有封号风险的路径。
 - 本总纲不改变任何现有代码、协议或存储表结构；`P4–P8` 的详细协议、阈值与测试矩阵由各自子 ADR 与实测数据定稿。

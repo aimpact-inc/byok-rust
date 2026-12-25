@@ -153,8 +153,8 @@
 
 ### 5.2 零额外调用更新与 `I12` 注入边界
 
-- **更新时机**：在回合结果契约（`bot-turn-outcome` 新版本，兼容可选字段 `working_state`）中由正在执行该回合的模型直接产出增量更新或替换快照，随 `Command::End` **同一事务**落盘，不触发额外模型调用。若序列化后超出 `4 KiB` 或结构非法，记入 `TurnEnd::refused` 并在下轮告知模型，同时保留上一份合法 `WorkingState`。
-- **注入位置**：仅在 `Opening::offer` 的 `Plan::Fresh` 分支（`crates/byok-bot-collaboration/src/content.rs:132-139`）拼装新原生 Session 的**首条用户消息**时，按固定可读块放在 `history(earlier)` 之前。`Plan::Continue` 分支不注入；`introduction`、`Opening::digest` 与工具定义一字不变（严守 `I12`）。
+- **更新时机**。本轮可在 `bot-turn-outcome.v4` 中提交完整的 `working_state` 快照。省略时保留上一份，提交时随 `Command::End` 一起替换。结构或空白文本未通过 offer 的校验会拒绝整份结果。通过后再由协作规则检查内容和序列化后的 4 KiB UTF-8 上限，违规只拒绝本次状态更新并保留旧值。
+- **注入位置**。`Plan::Fresh` 将状态作为带来源标记的数据放在 `history(earlier)` 之前。`Plan::Resume` 不注入。状态值不参与 `Opening::digest`。工具或结果 schema 变更须重新计算 opening，不能在原会话中途替换（I12）。
 
 ### 5.3 生命周期边界（区分故障恢复与主动清空）
 
@@ -199,4 +199,4 @@
 - 同一 `owner` 的所有 `L1 / L2` Outbox 变更需串行争用 `bot.outbox_head` 行锁；单用户场景下并发极低，`L0` 不触碰该行，吞吐影响可忽略。
 - `owner_seq` 原子移位保留每个主题的最新状态变更，不保留同一主题的完整历史审计流水（若客户端长期离线，直接收到最新终态 `Resolved`，这对跨端收敛恰恰更高效）。
 - 第三方 IM 对已接受消息（`Sent`）不保证物理撤回，前端/适配器需按各平台能力诚实呈现。
-- 实施 `WorkingState` 的回合结果字段时保持 `bot-turn-outcome.v4` 不变，以可选字段 `working_state` 接入 `content/schema.rs`（兼容既有 `byok-wire` v9 与已发布 TS `0.57.0` 设备，`bot_turn::check` 会跳过未知顶层字段；注意不要依赖空白字符串表达清空/重置，以免触发 `no_blank_text`）。超 `4 KiB` UTF-8 或非法的 `working_state` 仍记入 `TurnEnd::refused` 并保留上一份合法状态。
+- `working_state` 只在声明该字段的 offer 中有效。Rust 和 TS `@byok-sdk/protocol` 0.57.0 都按本次 offer 冻结的 schema 校验，再运行 v4 的通用规则。旧 schema 继续拒绝额外字段。切换到未知的 `bot-turn-outcome.v5` 会被现有设备拒绝。这项扩展无需改变 wire v9，也不要求设备接受未知字段。
