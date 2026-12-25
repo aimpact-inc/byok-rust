@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 /// Permanent Host error codes that will never accept the stored completion (`ADR-0015` Decision 4).
 pub const PERMANENT_HOST_ERROR_CODES: [&str; 5] = [
     "input_preparation_request_not_found",
-    "request_conflict",
-    "state_conflict",
-    "invalid_receipt",
-    "receipt_conflict",
+    "input_preparation_request_conflict",
+    "input_preparation_completion_conflict",
+    "input_preparation_receipt_invalid",
+    "input_preparation_receipt_mismatch",
 ];
 
 /// Returns `true` when the Host answered with a coded permanent refusal that must be settled and

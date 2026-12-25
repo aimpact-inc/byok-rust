@@ -68,6 +68,7 @@ pub trait PreparationReceipts: Send + Sync {
     async fn readback(
         &self,
         request_id: &str,
+        agent_ref: &AgentRef,
     ) -> Result<InputPreparationReadback, PreparationUploadError>;
 }
 
@@ -260,7 +261,7 @@ impl Preparations {
             }
         };
 
-        let Some(candidate) = self.runtimes.preparer().cloned() else {
+        let Some(candidate) = self.runtimes.preparer_for("pi").cloned() else {
             return self
                 .record_and_upload_rejection(
                     &push,
@@ -1224,11 +1225,6 @@ impl PreparationReceipts for Session {
         &self,
         request: &InputPreparationCompletionRequest,
     ) -> Result<(), PreparationUploadError> {
-        #[derive(Deserialize)]
-        struct Refused {
-            error: String,
-        }
-
         let http_request = Request {
             path: &request.path(),
             token: None,
@@ -1249,23 +1245,25 @@ impl PreparationReceipts for Session {
         if (200..300).contains(&answer.status) {
             return Ok(());
         }
-        let code = serde_json::from_str::<Refused>(&answer.body)
-            .ok()
-            .map(|r| r.error)
-            .filter(|code| !code.is_empty());
         Err(PreparationUploadError::Refused {
             status: answer.status,
-            code,
+            code: refused_code(&answer.body),
         })
     }
 
     async fn readback(
         &self,
         request_id: &str,
+        agent_ref: &AgentRef,
     ) -> Result<InputPreparationReadback, PreparationUploadError> {
         let uuid = Uuid::new(request_id)
             .map_err(|_| PreparationUploadError::Unavailable("invalid request id".into()))?;
-        let path = format!("/byok/input-preparations/{}", uuid.as_str());
+        let path = format!(
+            "/byok/input-preparations/{}?agentId={}&profileRevision={}",
+            uuid.as_str(),
+            pct_encode(agent_ref.agent_id.as_str()),
+            pct_encode(agent_ref.profile_revision.as_str()),
+        );
         let http_request = Request {
             path: &path,
             token: None,
@@ -1289,9 +1287,35 @@ impl PreparationReceipts for Session {
         }
         Err(PreparationUploadError::Refused {
             status: answer.status,
-            code: None,
+            code: refused_code(&answer.body),
         })
     }
+}
+
+fn refused_code(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Refused {
+        error: String,
+    }
+    serde_json::from_str::<Refused>(body)
+        .ok()
+        .map(|reply| reply.error)
+        .filter(|code| !code.is_empty())
+}
+
+fn pct_encode(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Parses an RFC 3339 timestamp with `Z` or `±HH:MM` offset into Unix epoch milliseconds.

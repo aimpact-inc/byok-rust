@@ -226,6 +226,15 @@ impl Runtimes {
             .find(|candidate| candidate.runtime.descriptor().prepare_input)
     }
 
+    /// Returns the configured candidate with `harness_id` if it supports `ADR-0015` input
+    /// preparation.
+    pub fn preparer_for(&self, harness_id: &str) -> Option<&Candidate> {
+        self.candidates.iter().find(|candidate| {
+            let descriptor = candidate.runtime.descriptor();
+            descriptor.id.as_str() == harness_id && descriptor.prepare_input
+        })
+    }
+
     async fn resolve_search(&self, host_approves: bool) -> Result<Option<ResolvedSearch>, Refusal> {
         if host_approves {
             return Ok(None);

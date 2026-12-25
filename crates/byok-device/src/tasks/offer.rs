@@ -164,6 +164,12 @@ impl Assignment {
                     "prepared offers cannot resume an existing session",
                 ));
             }
+            if coordinator.is_some() {
+                return Err(never(
+                    DeclineCode::CoordinatorUnsupported,
+                    "a prepared offer cannot run as a coordinator",
+                ));
+            }
             if instruction.is_some() {
                 return Err(never(
                     DeclineCode::InvalidRequest,
