@@ -4,7 +4,7 @@
 //! the launch with it. So this module only fills the launch, and gives a refusal its name on the
 //! wire.
 
-use crate::accounts::Accounts;
+use crate::accounts::{AccountError, Accounts};
 use crate::home::Homes;
 use crate::providers::{KeyState, ProviderError, Providers};
 use crate::search::{ResolvedSearch, Search, SearchError};
@@ -215,6 +215,22 @@ impl Runtimes {
     pub fn with_accounts(mut self, accounts: Arc<Accounts>) -> Self {
         self.accounts = Some(accounts);
         self
+    }
+
+    /// Opens the account registry under the running device's locked root for supported runtimes.
+    pub fn with_device_accounts(self, homes: &Homes) -> Result<Self, AccountError> {
+        let descriptors: Vec<_> = self
+            .candidates
+            .iter()
+            .map(|candidate| candidate.runtime.descriptor())
+            .filter(|descriptor| descriptor.accounts.is_some())
+            .cloned()
+            .collect();
+        if descriptors.is_empty() {
+            return Ok(self);
+        }
+        let accounts = Accounts::open(&homes.device_root(), &descriptors)?;
+        Ok(self.with_accounts(Arc::new(accounts)))
     }
 
     async fn resolve_search(&self, host_approves: bool) -> Result<Option<ResolvedSearch>, Refusal> {

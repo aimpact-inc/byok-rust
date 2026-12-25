@@ -290,6 +290,10 @@ impl DeviceRoot {
 }
 
 impl Homes {
+    pub(crate) fn device_root(&self) -> DeviceRoot {
+        DeviceRoot(self.0.clone())
+    }
+
     /// Starts the worker program `program`, an absolute path. The next start ends what a kill of
     /// this device leaves of these workers.
     pub fn workers(&self, program: PathBuf) -> Workers {
