@@ -65,7 +65,7 @@ Host 给的文档有一份 `systemPrompt` 和一串 user、assistant 文字消�
 
 ## 要 pi-runtime 做的
 
-pi-runtime 0.1.0 只接受一条 `prompt`，也不能只算不发。需要三项，提到它的仓库：
+pi-runtime 0.1.0 只接受一条 `prompt`，也不能只算不发。需要三项，已提到它的仓库（[pi-runtime#40](https://github.com/aimpact-inc/pi-runtime/issues/40)）：
 
 1. **从已有的对话开始。** 开新会话时带上按顺序的 user 和 assistant 文字消息，一次写入。只对还没有消息的会话有效。
 2. **只算不发。** 同样的配置、工具、历史和 `prompt`，返回第一个请求正文的 SHA-256 和字节数。必须和真正发送走同一段代码，不要 key，不联网，不留会话。`--list-models` 已经是这种“启动一次就退出”的用法。

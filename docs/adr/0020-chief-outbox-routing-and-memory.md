@@ -119,6 +119,15 @@
 3. **禁止按向量相似度自动删改记忆**：否定句（如“允许自动发布”与“不允许自动发布”）可能具有极高相似度；自动去重仅限同 `scope` 下规范化文本完全一致且来源/时间锚点不冲突的记录，语义相似仅输出可审阅候选。
 4. **基于既有 `dream.rs` 演进**：`crates/byok-bot-collaboration/src/dream.rs:27-38` 已实现默认关闭且按需读取/局部更新文件，先观察 #299 实际效果再决定是否扩展三层 Sleep Consolidation，避免推翻重来。
 
+### 决定七：内置 `pi-runtime` 的内化边界与 TS 版（M5）重构对齐
+
+- **内化准入原则**：只有必须接触“发往模型厂商的精确 HTTP 请求字节、原始 HTTP 响应头或模型流协议”的原语才进入 `pi-runtime`。当前明确仅含三项协议层原语：
+  1. **预先准备输入三原语**（[ADR-0015](0015-prepared-input.md)、[pi-runtime#40](https://github.com/aimpact-inc/pi-runtime/issues/40)）：空会话写入有序历史、只算不发返回首个请求正文 `SHA-256` 与字节数、发送前核对摘要；
+  2. **`Mode::Host` 过滤参数透传**（[ADR-0024](0024-cross-runtime-search-contract.md)、[pi-runtime#41](https://github.com/aimpact-inc/pi-runtime/issues/41)）：`web_search` 在 `mode: "host"` 下暴露并透传 `count / allowedDomains / blockedDomains / recencyDays`，使 `byok-worker` 可零 OAuth 承接通道 ② `CODEX_HOME` 代搜；
+  3. **`request_usage` 脱敏限流/配额响应头快照**（[ADR-0023](0023-work-class-and-weekly-pace-routing.md)、[pi-runtime#42](https://github.com/aimpact-inc/pi-runtime/issues/42)）：透传标准化的非敏感 `rateLimits` 快照，让 `Access::Api` 包月 Coding Plan 与直连 API 汇入同一个 `PaceDrain` 调度池。
+  所有 OAuth 登录、`CODEX_HOME` 代搜实现、`Outbox`、`WorkingState`、`WorkClass`、分层记忆与并行 `subagent`（[ADR-0016](0016-pi-subagents.md)）均留在 `byok-worker` / `byok-device` / `byok-bot-collaboration`，保证跨全部 Runtime 一致生效。
+- **TS 版内置 Runtime 现状与 M5 对齐路径**：TS 版（`byok-sdk 0.57.1`）当前在 `packages/client/src/bin/pi-rpc-host.ts` 以 Node/Bun 库级嵌入 `@earendil-works/pi-*`（`1.9.1`），通过 `InlineExtension` 注入工具、权限与子 Agent，且在 `pi-rpc-host.ts:28` 遗留了 `'pi-auth-store'` 本地凭据源。按“先完成 Rust 版再重构对齐 TS 版”（[ADR-0007](0007-carry-results-back.md)、`byok-sdk` `ADR-0094`）：M5 阶段 0 先删除 TS 内置 Pi 的 `'pi-auth-store'` 路径（对齐 `Descriptor.subscription = false`）；阶段 D/E 将 `@byok-sdk/worker` 对齐到 `check_runtime` 与共享的 `Outbox / WorkingState / WorkClass` 规则数据；由于 `pi-runtime` 保持零宿主策略的纯 JSONL RPC，TS `@byok-sdk/worker` 既可短期维持 TS Pi launcher 适配同一合约，也可平滑切换为直接驱动按平台分发的 `pi-runtime` 可执行文件。
+
 ---
 
 ## 4. 模块归属（严格对齐 `architecture.toml`）
@@ -138,16 +147,16 @@
 
 ## 5. `P1–P8` 独立工作包与子 ADR 路线图
 
-| 顺序 | 工作包 | 规格文档 | 核心验收 |
+| 顺序 | 工作包 | 规格文档 / 跟踪 Issue | 核心验收 |
 | --- | --- | --- | --- |
 | `P1` | `Audience × Attention × DeliveryPolicy` | [ADR-0021](0021-unified-outbox-and-working-state.md) | 三个协作 Bot 不重复向用户发送普通答复；IM 直聊 `L1` 仍原路回复 |
 | `P2` | `Unified Outbox` 与跨端同步 | [ADR-0021](0021-unified-outbox-and-working-state.md) | `change_seq` 断线补齐不漏状态变更；`Ask::is_pending()` 退出即撤回提醒；重启不重发；补齐 `Blocked` 与 `ToolGate` 触发 |
 | `P3` | `WorkingState` 线程工作账本 | [ADR-0021](0021-unified-outbox-and-working-state.md) | 换号、`session_lost`、换段保留目标与约束；`ClearContext` 彻底清空；不破坏 `I12` |
-| `P4` | `Chief Role + Topic Lead + BBS` | 后续 `ADR-0022` | 不唤醒专家即可回答全局进度；单领域事项 `Topic Lead` 直接交付；差量受 `2,000 Tokens` 预算与 `snapshot_seq` 约束 |
-| `P5` | `M4-13` 多账号与 `Capacity` 基础 | `ADR-0066` / 后续 `ADR-0023` | `oar` 账号隔离、`target.account` 真实切换、额度未知 fail-closed 与付费前硬门控（可与 `P1–P4` 并行） |
-| `P6` | `WorkClass` 周配速与弹性调度 | 后续 `ADR-0023` | 依赖 `P5`；不误挂起 `Lane::Background` 必要子任务；闲置额度仅加速已授权任务 |
-| `P7` | 跨 Runtime 统一搜索能力契约 | 后续 `ADR-0024` | 合规四通道共用统一契约，显式标注来源与费用属性；`pi-runtime` 零 OAuth，禁对 Claude/Antigravity 提取 OAuth Token（可与 `P1–P4` 并行） |
-| `P8` | 长期记忆增强与 Sleep 整理 | 后续 `ADR-0025` | 无向量可用、`(tenant, bot_id, scope)` 隔离、仅按精确一致自动去重、可预览回滚（可与 `P1–P4` 并行） |
+| `P4` | `Chief Role + Topic Lead + BBS` | [ADR-0022](0022-chief-topic-lead-and-bbs.md) | 不唤醒专家即可回答全局进度；单领域事项 `Topic Lead` 直接交付；差量受 `2,000 Tokens` 预算与 `snapshot_seq` 约束 |
+| `P5` | `M4-13` 多账号与 `Capacity` 基础 | `ADR-0066` / [ADR-0023](0023-work-class-and-weekly-pace-routing.md) | `oar` 账号隔离、`target.account` 真实切换、额度未知 fail-closed 与付费前硬门控（可与 `P1–P4` 并行） |
+| `P6` | `WorkClass` 周配速与弹性调度 | [ADR-0023](0023-work-class-and-weekly-pace-routing.md) / [#325](https://github.com/aimpact-inc/byok-rust/issues/325)（含 [pi-runtime#42](https://github.com/aimpact-inc/pi-runtime/issues/42)） | 依赖 `P5`；不误挂起 `Lane::Background` 必要子任务；闲置额度仅加速已授权任务 |
+| `P7` | 跨 Runtime 统一搜索能力契约 | [ADR-0024](0024-cross-runtime-search-contract.md) / [#326](https://github.com/aimpact-inc/byok-rust/issues/326)（含 [pi-runtime#41](https://github.com/aimpact-inc/pi-runtime/issues/41)） | 合规四通道共用统一契约，显式标注来源与费用属性；`pi-runtime` 零 OAuth，禁对 Claude/Antigravity 提取 OAuth Token（可与 `P1–P4` 并行） |
+| `P8` | 长期记忆增强与 Sleep 整理 | [ADR-0025](0025-layered-memory-and-consolidation.md) / [#327](https://github.com/aimpact-inc/byok-rust/issues/327) | 无向量可用、`(tenant, bot_id, scope)` 隔离、仅按精确一致自动去重、可预览回滚（可与 `P1–P4` 并行） |
 
 ---
 
