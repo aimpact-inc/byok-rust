@@ -6,7 +6,7 @@ use byok_device::pace::{
     CostGateReason, OverageBilling, PaceBucket, PaceClass, PaceConfig, PaceRouter, QuotaKnowledge,
     RouteRequest, ShortWindowState, gate_account,
 };
-use byok_runtime::{AccountUsage, AccountUsageWindow};
+use byok_runtime::{AccountUsage, AccountUsageWindow, RateLimitWindow, RateLimits};
 use tempfile::TempDir;
 
 const DAY_MS: u64 = 86_400_000;
@@ -389,4 +389,156 @@ fn usage_projection_parses_rfc3339_and_short_window_limit() {
         snap.short_window,
         ShortWindowState::Throttled { .. }
     ));
+}
+
+#[test]
+fn rate_limits_projection_prioritizes_tokens_requests_then_general_and_fails_closed() {
+    let cfg = account_cfg(OverageBilling::Enabled);
+    let limits = RateLimits {
+        general: Some(RateLimitWindow {
+            limit: Some(100),
+            remaining: Some(90),
+            reset_at: Some("2027-01-20T08:00:00Z".into()),
+            reset_after_seconds: None,
+        }),
+        requests: Some(RateLimitWindow {
+            limit: Some(100),
+            remaining: Some(50),
+            reset_at: None,
+            reset_after_seconds: Some(120.0),
+        }),
+        tokens: Some(RateLimitWindow {
+            limit: Some(1_000),
+            remaining: Some(250),
+            reset_at: None,
+            reset_after_seconds: Some(60.0),
+        }),
+        ..RateLimits::default()
+    };
+
+    // Missing config always fails closed to Unknown.
+    let unconfigured = AccountCapacitySnapshot::from_rate_limits(key("a"), &limits, None, NOW);
+    assert_eq!(unconfigured.quota, QuotaKnowledge::Unknown);
+    assert_eq!(unconfigured.overage_billing, OverageBilling::Unknown);
+
+    // Priority 1: tokens.
+    let from_tokens = AccountCapacitySnapshot::from_rate_limits(key("a"), &limits, Some(&cfg), NOW);
+    match from_tokens.quota {
+        QuotaKnowledge::Known {
+            cycle_remaining,
+            cycle_reset_at,
+            observed_at,
+            max_age_ms,
+        } => {
+            assert!((cycle_remaining - 0.25).abs() < 1e-9);
+            assert_eq!(cycle_reset_at, NOW + 60_000);
+            assert_eq!(observed_at, NOW);
+            assert_eq!(max_age_ms, 60_000);
+        }
+        QuotaKnowledge::Unknown => panic!("expected known quota from tokens"),
+    }
+    assert_eq!(from_tokens.short_window, ShortWindowState::Clear);
+
+    // Priority 2: requests when tokens absent.
+    let req_only = RateLimits {
+        tokens: None,
+        ..limits.clone()
+    };
+    let from_requests =
+        AccountCapacitySnapshot::from_rate_limits(key("a"), &req_only, Some(&cfg), NOW);
+    match from_requests.quota {
+        QuotaKnowledge::Known {
+            cycle_remaining,
+            cycle_reset_at,
+            ..
+        } => {
+            assert!((cycle_remaining - 0.50).abs() < 1e-9);
+            assert_eq!(cycle_reset_at, NOW + 120_000);
+        }
+        QuotaKnowledge::Unknown => panic!("expected known quota from requests"),
+    }
+
+    // Priority 3: general when tokens and requests absent.
+    let gen_only = RateLimits {
+        tokens: None,
+        requests: None,
+        ..limits
+    };
+    let from_general =
+        AccountCapacitySnapshot::from_rate_limits(key("a"), &gen_only, Some(&cfg), NOW);
+    match from_general.quota {
+        QuotaKnowledge::Known {
+            cycle_remaining, ..
+        } => assert!((cycle_remaining - 0.90).abs() < 1e-9),
+        QuotaKnowledge::Unknown => panic!("expected known quota from general"),
+    }
+}
+
+#[test]
+fn rate_limits_throttle_on_retry_after_or_zero_remaining_and_preserve_exhausted_until() {
+    let mut cfg = base_config();
+    cfg.set_account(key("a"), account_cfg(OverageBilling::Enabled));
+    let router = PaceRouter::new(cfg).unwrap();
+
+    // `retry_after_seconds > 0` forces ShortWindowState::Throttled.
+    let retry_after = RateLimits {
+        tokens: Some(RateLimitWindow {
+            limit: Some(1_000),
+            remaining: Some(800),
+            reset_at: None,
+            reset_after_seconds: Some(300.0),
+        }),
+        retry_after_seconds: Some(12.5),
+        ..RateLimits::default()
+    };
+    router.observe_rate_limits(&key("a"), &retry_after, NOW);
+    let req = RouteRequest {
+        class: PaceClass::Required,
+        allowed_accounts: vec![key("a")],
+        previous_account: None,
+        retarget: false,
+        allow_overage: None,
+        estimated_cost: None,
+    };
+    let err = router.try_acquire(&req, NOW + 1_000).unwrap_err();
+    assert_eq!(
+        err.rejected.get(&key("a")),
+        Some(&CostGateReason::Throttled)
+    );
+    assert!(router.try_acquire(&req, NOW + 12_500).is_ok());
+
+    // `remaining == Some(0)` also throttles until the window reset.
+    let depleted = RateLimits {
+        requests: Some(RateLimitWindow {
+            limit: Some(100),
+            remaining: Some(0),
+            reset_at: None,
+            reset_after_seconds: Some(45.0),
+        }),
+        ..RateLimits::default()
+    };
+    router.observe_rate_limits(&key("a"), &depleted, NOW);
+    let err = router.try_acquire(&req, NOW + 10_000).unwrap_err();
+    assert_eq!(
+        err.rejected.get(&key("a")),
+        Some(&CostGateReason::Throttled)
+    );
+
+    // A future `exhausted_until` from an overage signal is preserved across rate-limit updates.
+    router.observe_overage_signal(&key("a"), Some(NOW + DAY_MS));
+    let healthy = RateLimits {
+        tokens: Some(RateLimitWindow {
+            limit: Some(1_000),
+            remaining: Some(900),
+            reset_at: None,
+            reset_after_seconds: Some(3.0 * DAY_MS as f64 / 1000.0),
+        }),
+        ..RateLimits::default()
+    };
+    router.observe_rate_limits(&key("a"), &healthy, NOW + 500);
+    let err = router.try_acquire(&req, NOW + 1_000).unwrap_err();
+    assert_eq!(
+        err.rejected.get(&key("a")),
+        Some(&CostGateReason::Exhausted)
+    );
 }

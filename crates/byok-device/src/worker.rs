@@ -12,8 +12,9 @@ use byok_runtime::pipe::{
 };
 use byok_runtime::{
     AccountStatus, AccountUsage, Control, ControlError, Descriptor, DiscoveredModel, Event,
-    Evidence, FailureClass, Found, Launch, OpenError, Provider, ProviderKey, ProviderPreset,
-    Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd, UserInput, Verdict,
+    Evidence, FailureClass, Found, Launch, OpenError, PrepareInput, PreparedOutput, Provider,
+    ProviderKey, ProviderPreset, Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd,
+    UserInput, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -463,6 +464,22 @@ impl Runtime for WorkerRuntime {
             return Err(unexpected());
         };
         Ok(usage)
+    }
+
+    async fn prepare(&self, input: PrepareInput) -> Result<PreparedOutput, OpenError> {
+        let mut env = input.env.clone();
+        let temporary = ["TMPDIR", "TEMP", "TMP"];
+        env.retain(|name, _| !temporary.iter().any(|t| name.eq_ignore_ascii_case(t)));
+        env.extend(temporary.map(|name| (name.into(), input.scratch.clone().into())));
+        let cwd = input.cwd.clone();
+        let frame = ToWorker::Prepare(Box::new(input));
+        let mut worker = self.workers.start(env, cwd).await?;
+        let answer = worker.ask(std::iter::once(frame), &self.descriptor).await;
+        worker.tree.end().await?;
+        let ToDevice::Prepared(prepared) = answer? else {
+            return Err(unexpected());
+        };
+        Ok(prepared)
     }
 }
 

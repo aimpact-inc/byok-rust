@@ -5,7 +5,7 @@
 //! [`PaceConfig`]. Missing account configuration or unknown/stale quota always fails closed when
 //! overage billing is not confirmed disabled and `allow_overage` is `false`.
 
-use byok_runtime::{AccountUsage, AccountUsageWindow};
+use byok_runtime::{AccountUsage, AccountUsageWindow, RateLimitWindow, RateLimits};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -327,6 +327,104 @@ impl AccountCapacitySnapshot {
             },
         }
     }
+
+    /// Projects non-secret response rate-limit headers (`pi-runtime#42`) using declarative
+    /// [`AccountPaceConfig`]. Missing config or incomplete window data stays `Unknown`.
+    pub fn from_rate_limits(
+        account: AccountKey,
+        limits: &RateLimits,
+        config: Option<&AccountPaceConfig>,
+        observed_at: u64,
+    ) -> Self {
+        let Some(cfg) = config else {
+            return Self::unknown(account);
+        };
+        let quota = [&limits.tokens, &limits.requests, &limits.general]
+            .into_iter()
+            .filter_map(Option::as_ref)
+            .find_map(|window| rate_window_to_quota(window, cfg.quota_max_age_ms, observed_at))
+            .unwrap_or(QuotaKnowledge::Unknown);
+        let short_window = rate_limits_short_window(limits, cfg, observed_at);
+        Self {
+            account,
+            overage_billing: cfg.overage_billing,
+            quota,
+            short_window,
+            exhausted_until: None,
+            unavailable: false,
+        }
+    }
+}
+
+fn rate_window_reset_ms(window: &RateLimitWindow, observed_at: u64) -> Option<u64> {
+    if let Some(reset_at) = window.reset_at.as_deref()
+        && let Some(parsed) = parse_rfc3339_ms(reset_at)
+    {
+        return Some(parsed);
+    }
+    let seconds = window.reset_after_seconds?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    let delta_ms = (seconds * 1000.0).ceil();
+    if !delta_ms.is_finite() || delta_ms > u64::MAX as f64 {
+        return None;
+    }
+    Some(observed_at.saturating_add(delta_ms as u64))
+}
+
+fn rate_window_to_quota(
+    window: &RateLimitWindow,
+    max_age_ms: u64,
+    observed_at: u64,
+) -> Option<QuotaKnowledge> {
+    let limit = window.limit.filter(|&limit| limit > 0)?;
+    let remaining = window.remaining?;
+    let cycle_reset_at = rate_window_reset_ms(window, observed_at)?;
+    Some(QuotaKnowledge::Known {
+        cycle_remaining: (remaining as f64 / limit as f64).clamp(0.0, 1.0),
+        cycle_reset_at,
+        observed_at,
+        max_age_ms,
+    })
+}
+
+fn rate_limits_short_window(
+    limits: &RateLimits,
+    cfg: &AccountPaceConfig,
+    observed_at: u64,
+) -> ShortWindowState {
+    if let Some(seconds) = limits.retry_after_seconds
+        && seconds.is_finite()
+        && seconds > 0.0
+    {
+        let delta_ms = (seconds * 1000.0).ceil();
+        let until = if delta_ms.is_finite() && delta_ms <= u64::MAX as f64 {
+            observed_at.saturating_add(delta_ms as u64)
+        } else {
+            observed_at.saturating_add(cfg.cooldown_ms)
+        };
+        return ShortWindowState::Throttled { until };
+    }
+    let depleted_until = [
+        &limits.requests,
+        &limits.tokens,
+        &limits.input_tokens,
+        &limits.output_tokens,
+        &limits.general,
+    ]
+    .into_iter()
+    .filter_map(Option::as_ref)
+    .filter(|window| window.remaining == Some(0))
+    .map(|window| {
+        rate_window_reset_ms(window, observed_at)
+            .unwrap_or_else(|| observed_at.saturating_add(cfg.cooldown_ms))
+    })
+    .max();
+    match depleted_until {
+        Some(until) => ShortWindowState::Throttled { until },
+        None => ShortWindowState::Clear,
+    }
 }
 
 fn window_to_quota(
@@ -510,6 +608,41 @@ impl PaceRouter {
             .entry(account.clone())
             .or_insert_with(|| AccountCapacitySnapshot::unknown(account.clone()));
         snapshot.short_window = ShortWindowState::Throttled { until };
+    }
+
+    /// Updates capacity and bucket state from non-secret response rate-limit headers.
+    pub fn observe_rate_limits(&self, account: &AccountKey, limits: &RateLimits, observed_at: u64) {
+        let mut state = lock(&self.state);
+        let mut snapshot = AccountCapacitySnapshot::from_rate_limits(
+            account.clone(),
+            limits,
+            state.config.account(account),
+            observed_at,
+        );
+        if let Some(prev) = state.snapshots.get(account)
+            && prev
+                .exhausted_until
+                .is_some_and(|until| observed_at < until)
+        {
+            snapshot.exhausted_until = prev.exhausted_until;
+        }
+        let reserved = reserved_sum(&state.in_flight, account);
+        let cycle_duration = state
+            .config
+            .account(account)
+            .map(|cfg| cfg.cycle_duration_ms);
+        let previous = state.buckets.get(account).copied();
+        let next_bucket = compute_bucket(
+            &snapshot,
+            reserved,
+            cycle_duration,
+            observed_at,
+            &state.config.buckets,
+            previous,
+        )
+        .map_or(PaceBucket::Blocked, |(bucket, _)| bucket);
+        state.buckets.insert(account.clone(), next_bucket);
+        state.snapshots.insert(account.clone(), snapshot);
     }
 
     pub fn bucket_of(&self, account: &AccountKey) -> Option<PaceBucket> {

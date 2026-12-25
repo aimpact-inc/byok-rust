@@ -101,6 +101,7 @@ impl Admission for World {
             tools: None,
             message: None,
             memory: None,
+            prepared_pin: None,
         })
     }
 }

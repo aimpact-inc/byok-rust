@@ -2594,6 +2594,7 @@ byok-device	byok_device::admission	module	admission	pub mod byok_device::admissi
 byok-device	byok_device::admission::TaskAdmission	struct	TaskAdmission	pub struct byok_device::admission::TaskAdmission	all	-
 byok-device	byok_device::admission::TaskAdmission::new	method	new	pub fn byok_device::admission::TaskAdmission::new(byok_device::runtimes::Runtimes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, bool, alloc::sync::Arc<dyn byok_device::blobs::Download>, alloc::sync::Arc<byok_device::tasks::TaskOutbox>) -> Self	all	-
 byok-device	byok_device::admission::TaskAdmission::with_consent	method	with_consent	pub fn byok_device::admission::TaskAdmission::with_consent(self, tokio::sync::watch::Receiver<bool>) -> Self	all	-
+byok-device	byok_device::admission::TaskAdmission::with_preparations	method	with_preparations	pub fn byok_device::admission::TaskAdmission::with_preparations(self, alloc::sync::Arc<byok_device::preparations::Preparations>) -> Self	all	-
 byok-device	byok_device::admission::TaskAdmission::with_skills	method	with_skills	pub fn byok_device::admission::TaskAdmission::with_skills(self, byok_device::skills::Skills) -> Self	all	-
 byok-device	byok_device::admission::TaskAdmission::with_toolsets	method	with_toolsets	pub fn byok_device::admission::TaskAdmission::with_toolsets(self, byok_device::toolsets::Toolsets) -> Self	all	-
 byok-device	byok_device::assertions	module	assertions	pub mod byok_device::assertions	all	-
@@ -2632,6 +2633,7 @@ byok-device	byok_device::connection::HttpTransport::journal_file	method	journal_
 byok-device	byok_device::connection::HttpTransport::mailbox_file	method	mailbox_file	pub fn byok_device::connection::HttpTransport::mailbox_file(&self) -> alloc::string::String	all	-
 byok-device	byok_device::connection::HttpTransport::members_file	method	members_file	pub fn byok_device::connection::HttpTransport::members_file(&self) -> alloc::string::String	all	-
 byok-device	byok_device::connection::HttpTransport::new	method	new	pub fn byok_device::connection::HttpTransport::new(alloc::sync::Arc<byok_device::identity::Identity>, byok_device::connection::Introduction) -> core::result::Result<Self, byok_device::identity::IdentityError>	all	-
+byok-device	byok_device::connection::HttpTransport::preparation_receipts	method	preparation_receipts	pub fn byok_device::connection::HttpTransport::preparation_receipts(&self) -> alloc::sync::Arc<dyn byok_device::preparations::PreparationReceipts>	all	-
 byok-device	byok_device::connection::HttpTransport::profiles	method	profiles	pub fn byok_device::connection::HttpTransport::profiles(&self, alloc::sync::Arc<dyn byok_store::profiles::ProfileStore>) -> byok_device::profiles::Profiles	all	-
 byok-device	byok_device::connection::HttpTransport::profiles_file	method	profiles_file	pub fn byok_device::connection::HttpTransport::profiles_file(&self) -> alloc::string::String	all	-
 byok-device	byok_device::connection::HttpTransport::speaker	method	speaker	pub fn byok_device::connection::HttpTransport::speaker(&self) -> byok_device::connection::Speaker	all	-
@@ -2642,6 +2644,7 @@ byok-device	byok_device::connection::Introduction::configured_toolsets	field	con
 byok-device	byok_device::connection::Introduction::harnesses	field	harnesses	pub byok_device::connection::Introduction::harnesses: byok_wire::v9::conn::Inventory<byok_wire::v9::conn::HarnessInfo>	all	-
 byok-device	byok_device::connection::Introduction::of_tasks	method	of_tasks	pub fn byok_device::connection::Introduction::of_tasks(&str, byok_device::runtimes::Scan) -> core::result::Result<Self, byok_wire::v9::schema::PayloadError>	all	-
 byok-device	byok_device::connection::Introduction::runtime_unavailable	field	runtime_unavailable	pub byok_device::connection::Introduction::runtime_unavailable: core::option::Option<byok_wire::v9::conn::Inventory<byok_wire::v9::conn::UnavailableHarness>>	all	-
+byok-device	byok_device::connection::Introduction::with_input_preparation	method	with_input_preparation	pub fn byok_device::connection::Introduction::with_input_preparation(self) -> core::result::Result<Self, byok_wire::v9::schema::PayloadError>	all	-
 byok-device	byok_device::connection::Introduction::with_skills	method	with_skills	pub fn byok_device::connection::Introduction::with_skills(self) -> core::result::Result<Self, byok_wire::v9::schema::PayloadError>	all	-
 byok-device	byok_device::connection::Introduction::with_toolsets	method	with_toolsets	pub fn byok_device::connection::Introduction::with_toolsets(self, &byok_device::toolsets::Toolsets) -> core::result::Result<Self, byok_wire::v9::schema::PayloadError>	all	-
 byok-device	byok_device::connection::Speaker	struct	Speaker	pub struct byok_device::connection::Speaker	all	-
@@ -2721,9 +2724,11 @@ byok-device	byok_device::executions::Turn	struct	Turn	pub struct byok_device::ex
 byok-device	byok_device::executions::Turn::began	field	began	pub byok_device::executions::Turn::began: tokio::time::instant::Instant	all	-
 byok-device	byok_device::executions::Turn::document	field	document	pub byok_device::executions::Turn::document: core::option::Option<byok_wire::v9::terminal::ResultDocument>	all	-
 byok-device	byok_device::executions::Turn::failure	field	failure	pub byok_device::executions::Turn::failure: core::option::Option<byok_runtime::FailureClass>	all	-
+byok-device	byok_device::executions::Turn::last_rate_limits	field	last_rate_limits	pub byok_device::executions::Turn::last_rate_limits: core::option::Option<byok_runtime::RateLimits>	all	-
 byok-device	byok_device::executions::Turn::last_usage	field	last_usage	pub byok_device::executions::Turn::last_usage: core::option::Option<byok_device::executions::Usage>	all	-
 byok-device	byok_device::executions::Turn::memory	field	memory	pub byok_device::executions::Turn::memory: byok_device::executions::MemoryEvidence	all	-
 byok-device	byok_device::executions::Turn::more_usages	field	more_usages	pub byok_device::executions::Turn::more_usages: bool	all	-
+byok-device	byok_device::executions::Turn::prepared_observation	field	prepared_observation	pub byok_device::executions::Turn::prepared_observation: core::option::Option<(alloc::string::String, u64, u64)>	all	-
 byok-device	byok_device::executions::Turn::reply	field	reply	pub byok_device::executions::Turn::reply: alloc::string::String	all	-
 byok-device	byok_device::executions::Turn::session	field	session	pub byok_device::executions::Turn::session: byok_runtime::SessionRef	all	-
 byok-device	byok_device::executions::Turn::text	field	text	pub byok_device::executions::Turn::text: alloc::string::String	all	-
@@ -2745,6 +2750,7 @@ byok-device	byok_device::executions::Work::images	field	images	pub byok_device::
 byok-device	byok_device::executions::Work::launch	field	launch	pub byok_device::executions::Work::launch: byok_runtime::Launch	all	-
 byok-device	byok_device::executions::Work::memory	field	memory	pub byok_device::executions::Work::memory: core::option::Option<alloc::sync::Arc<byok_device::memory::AgentMemory>>	all	-
 byok-device	byok_device::executions::Work::message	field	message	pub byok_device::executions::Work::message: core::option::Option<usize>	all	-
+byok-device	byok_device::executions::Work::prepared_pin	field	prepared_pin	pub byok_device::executions::Work::prepared_pin: core::option::Option<byok_store::journal::PreparationEntry>	all	-
 byok-device	byok_device::executions::Work::prompt	field	prompt	pub byok_device::executions::Work::prompt: alloc::string::String	all	-
 byok-device	byok_device::executions::Work::result	field	result	pub byok_device::executions::Work::result: core::option::Option<byok_wire::v9::result_schema::contract::ResultContract>	all	-
 byok-device	byok_device::executions::Work::runtime	field	runtime	pub byok_device::executions::Work::runtime: alloc::sync::Arc<dyn byok_runtime::Runtime>	all	-
@@ -3133,6 +3139,7 @@ byok-device	byok_device::pace	module	pace	pub mod byok_device::pace	all	-
 byok-device	byok_device::pace::AccountCapacitySnapshot	struct	AccountCapacitySnapshot	pub struct byok_device::pace::AccountCapacitySnapshot	all	-
 byok-device	byok_device::pace::AccountCapacitySnapshot::account	field	account	pub byok_device::pace::AccountCapacitySnapshot::account: byok_device::pace::AccountKey	all	-
 byok-device	byok_device::pace::AccountCapacitySnapshot::exhausted_until	field	exhausted_until	pub byok_device::pace::AccountCapacitySnapshot::exhausted_until: core::option::Option<u64>	all	-
+byok-device	byok_device::pace::AccountCapacitySnapshot::from_rate_limits	method	from_rate_limits	pub fn byok_device::pace::AccountCapacitySnapshot::from_rate_limits(byok_device::pace::AccountKey, &byok_runtime::RateLimits, core::option::Option<&byok_device::pace::AccountPaceConfig>, u64) -> Self	all	-
 byok-device	byok_device::pace::AccountCapacitySnapshot::from_usage	method	from_usage	pub fn byok_device::pace::AccountCapacitySnapshot::from_usage(byok_device::pace::AccountKey, &byok_runtime::AccountUsage, core::option::Option<&byok_device::pace::AccountPaceConfig>, u64) -> Self	all	-
 byok-device	byok_device::pace::AccountCapacitySnapshot::overage_billing	field	overage_billing	pub byok_device::pace::AccountCapacitySnapshot::overage_billing: byok_device::pace::OverageBilling	all	-
 byok-device	byok_device::pace::AccountCapacitySnapshot::quota	field	quota	pub byok_device::pace::AccountCapacitySnapshot::quota: byok_device::pace::QuotaKnowledge	all	-
@@ -3198,6 +3205,7 @@ byok-device	byok_device::pace::PaceRouter	struct	PaceRouter	pub struct byok_devi
 byok-device	byok_device::pace::PaceRouter::bucket_of	method	bucket_of	pub fn byok_device::pace::PaceRouter::bucket_of(&self, &byok_device::pace::AccountKey) -> core::option::Option<byok_device::pace::PaceBucket>	all	-
 byok-device	byok_device::pace::PaceRouter::new	method	new	pub fn byok_device::pace::PaceRouter::new(byok_device::pace::PaceConfig) -> core::result::Result<Self, byok_device::pace::PaceConfigError>	all	-
 byok-device	byok_device::pace::PaceRouter::observe_overage_signal	method	observe_overage_signal	pub fn byok_device::pace::PaceRouter::observe_overage_signal(&self, &byok_device::pace::AccountKey, core::option::Option<u64>)	all	-
+byok-device	byok_device::pace::PaceRouter::observe_rate_limits	method	observe_rate_limits	pub fn byok_device::pace::PaceRouter::observe_rate_limits(&self, &byok_device::pace::AccountKey, &byok_runtime::RateLimits, u64)	all	-
 byok-device	byok_device::pace::PaceRouter::observe_throttle	method	observe_throttle	pub fn byok_device::pace::PaceRouter::observe_throttle(&self, &byok_device::pace::AccountKey, u64)	all	-
 byok-device	byok_device::pace::PaceRouter::reserved_for	method	reserved_for	pub fn byok_device::pace::PaceRouter::reserved_for(&self, &byok_device::pace::AccountKey) -> f64	all	-
 byok-device	byok_device::pace::PaceRouter::try_acquire	method	try_acquire	pub fn byok_device::pace::PaceRouter::try_acquire(&self, &byok_device::pace::RouteRequest, u64) -> core::result::Result<byok_device::pace::Reservation, byok_device::pace::SelectionRefusal>	all	-
@@ -3313,6 +3321,31 @@ byok-device	byok_device::plugins::Plugins::remove	method	remove	pub fn byok_devi
 byok-device	byok_device::plugins::Plugins::reserve_toolset	method	reserve_toolset	pub fn byok_device::plugins::Plugins::reserve_toolset(&self, &str, &str)	all	-
 byok-device	byok_device::plugins::Plugins::skills	method	skills	pub fn byok_device::plugins::Plugins::skills(&self) -> &byok_device::skills::Skills	all	-
 byok-device	byok_device::plugins::Plugins::unreserve_toolset	method	unreserve_toolset	pub fn byok_device::plugins::Plugins::unreserve_toolset(&self, &str, &str)	all	-
+byok-device	byok_device::preparations	module	preparations	pub mod byok_device::preparations	all	-
+byok-device	byok_device::preparations::DEFAULT_ARTIFACT_TTL	constant	DEFAULT_ARTIFACT_TTL	pub const byok_device::preparations::DEFAULT_ARTIFACT_TTL: core::time::Duration	all	-
+byok-device	byok_device::preparations::INPUT_PREPARATION_CAPABILITY	constant	INPUT_PREPARATION_CAPABILITY	pub const byok_device::preparations::INPUT_PREPARATION_CAPABILITY: &str	all	-
+byok-device	byok_device::preparations::PreparationError	enum	PreparationError	pub enum byok_device::preparations::PreparationError	all	-
+byok-device	byok_device::preparations::PreparationError::Codec	variant	Codec	pub byok_device::preparations::PreparationError::Codec(alloc::string::String)	all	-
+byok-device	byok_device::preparations::PreparationError::Store	variant	Store	pub byok_device::preparations::PreparationError::Store(byok_store::StoreError)	all	-
+byok-device	byok_device::preparations::PreparationError::Unavailable	variant	Unavailable	pub byok_device::preparations::PreparationError::Unavailable(alloc::string::String)	all	-
+byok-device	byok_device::preparations::PreparationReceipts	trait	PreparationReceipts	pub trait byok_device::preparations::PreparationReceipts: core::marker::Send + core::marker::Sync	all	-
+byok-device	byok_device::preparations::PreparationReceipts::complete	method	complete	pub fn byok_device::preparations::PreparationReceipts::complete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_wire::v9::http::preparation::InputPreparationCompletionRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), byok_device::preparations::PreparationUploadError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-device	byok_device::preparations::PreparationReceipts::readback	method	readback	pub fn byok_device::preparations::PreparationReceipts::readback<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_wire::v9::http::preparation::InputPreparationReadback, byok_device::preparations::PreparationUploadError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
+byok-device	byok_device::preparations::PreparationUploadError	enum	PreparationUploadError	pub enum byok_device::preparations::PreparationUploadError	all	-
+byok-device	byok_device::preparations::PreparationUploadError::Refused	variant	Refused	pub byok_device::preparations::PreparationUploadError::Refused	all	-
+byok-device	byok_device::preparations::PreparationUploadError::Refused::code	field	code	pub byok_device::preparations::PreparationUploadError::Refused::code: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::preparations::PreparationUploadError::Refused::status	field	status	pub byok_device::preparations::PreparationUploadError::Refused::status: u16	all	-
+byok-device	byok_device::preparations::PreparationUploadError::Unavailable	variant	Unavailable	pub byok_device::preparations::PreparationUploadError::Unavailable(alloc::string::String)	all	-
+byok-device	byok_device::preparations::Preparations	struct	Preparations	pub struct byok_device::preparations::Preparations	all	-
+byok-device	byok_device::preparations::Preparations::new	method	new	pub fn byok_device::preparations::Preparations::new(alloc::string::String, alloc::sync::Arc<dyn byok_store::journal::Journal>, alloc::sync::Arc<dyn byok_device::preparations::PreparationReceipts>, byok_device::runtimes::Runtimes, &byok_device::home::Homes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, std::path::PathBuf, std::path::PathBuf) -> Self	all	-
+byok-device	byok_device::preparations::Preparations::recover_and_clean	method	recover_and_clean	pub async fn byok_device::preparations::Preparations::recover_and_clean(&self) -> core::result::Result<(), byok_device::preparations::PreparationError>	all	-
+byok-device	byok_device::preparations::Preparations::take	method	take	pub async fn byok_device::preparations::Preparations::take(&self, byok_wire::v9::input_preparation::InputPreparation) -> core::result::Result<(), byok_device::preparations::PreparationError>	all	-
+byok-device	byok_device::preparations::Preparations::with_artifact_ttl	method	with_artifact_ttl	pub fn byok_device::preparations::Preparations::with_artifact_ttl(self, core::time::Duration) -> Self	all	-
+byok-device	byok_device::preparations::Preparations::with_clock	method	with_clock	pub fn byok_device::preparations::Preparations::with_clock(self, alloc::sync::Arc<(dyn core::ops::function::Fn() -> u64 + core::marker::Send + core::marker::Sync)>) -> Self	all	-
+byok-device	byok_device::preparations::Preparations::with_toolsets	method	with_toolsets	pub fn byok_device::preparations::Preparations::with_toolsets(self, byok_device::toolsets::Toolsets) -> Self	all	-
+byok-device	byok_device::preparations::Preparations::with_verifier	method	with_verifier	pub fn byok_device::preparations::Preparations::with_verifier(self, alloc::sync::Arc<dyn byok_device::preparations::SourceVerifier>) -> Self	all	-
+byok-device	byok_device::preparations::SourceVerifier	trait	SourceVerifier	pub trait byok_device::preparations::SourceVerifier: core::marker::Send + core::marker::Sync	all	-
+byok-device	byok_device::preparations::SourceVerifier::verify	method	verify	pub fn byok_device::preparations::SourceVerifier::verify<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_wire::v9::input_preparation::InputPreparation) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
 byok-device	byok_device::profiles	module	profiles	pub mod byok_device::profiles	all	-
 byok-device	byok_device::profiles::Profiles	struct	Profiles	pub struct byok_device::profiles::Profiles	all	-
 byok-device	byok_device::profiles::Profiles::new	method	new	pub fn byok_device::profiles::Profiles::new(alloc::sync::Arc<dyn byok_store::profiles::ProfileStore>, alloc::sync::Arc<dyn byok_device::profiles::Receipts>) -> Self	all	-
@@ -3414,6 +3447,7 @@ byok-device	byok_device::runtimes::Refusal::retryable	field	retryable	pub byok_d
 byok-device	byok_device::runtimes::Runtimes	struct	Runtimes	pub struct byok_device::runtimes::Runtimes	all	-
 byok-device	byok_device::runtimes::Runtimes::choose	method	choose	pub async fn byok_device::runtimes::Runtimes::choose(&self, &byok_wire::v9::offer::ExecutionTarget, byok_runtime::Launch, bool) -> core::result::Result<byok_device::runtimes::Chosen, byok_device::runtimes::Refusal>	all	-
 byok-device	byok_device::runtimes::Runtimes::new	method	new	pub fn byok_device::runtimes::Runtimes::new(alloc::vec::Vec<byok_device::runtimes::Candidate>, alloc::sync::Arc<byok_device::providers::Providers>) -> Self	all	-
+byok-device	byok_device::runtimes::Runtimes::preparer	method	preparer	pub fn byok_device::runtimes::Runtimes::preparer(&self) -> core::option::Option<&byok_device::runtimes::Candidate>	all	-
 byok-device	byok_device::runtimes::Runtimes::resolve_search_tool	method	resolve_search_tool	pub async fn byok_device::runtimes::Runtimes::resolve_search_tool(&self) -> core::result::Result<core::option::Option<byok_device::search::ResolvedSearch>, byok_device::runtimes::Refusal>	all	-
 byok-device	byok_device::runtimes::Runtimes::scan	method	scan	pub async fn byok_device::runtimes::Runtimes::scan(&self, &byok_device::home::Homes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, bool) -> core::io::error::Result<byok_device::runtimes::Scan>	all	-
 byok-device	byok_device::runtimes::Runtimes::search_tool	method	search_tool	pub async fn byok_device::runtimes::Runtimes::search_tool(&self, &byok_runtime::Descriptor, bool, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::Permission>>) -> core::result::Result<core::option::Option<alloc::sync::Arc<byok_device::search::SearchPoolTools>>, byok_device::runtimes::Refusal>	all	-
@@ -3606,13 +3640,17 @@ byok-device	byok_device::tasks::Assignment	struct	Assignment	pub struct byok_dev
 byok-device	byok_device::tasks::Assignment::agent	field	agent	pub byok_device::tasks::Assignment::agent: byok_wire::v9::common::AgentRef	all	-
 byok-device	byok_device::tasks::Assignment::coordinator	field	coordinator	pub byok_device::tasks::Assignment::coordinator: bool	all	-
 byok-device	byok_device::tasks::Assignment::images	field	images	pub byok_device::tasks::Assignment::images: core::option::Option<byok_wire::v9::common::InputImages>	all	-
-byok-device	byok_device::tasks::Assignment::instruction	field	instruction	pub byok_device::tasks::Assignment::instruction: byok_wire::v9::offer::Instruction	all	-
+byok-device	byok_device::tasks::Assignment::instruction	field	instruction	pub byok_device::tasks::Assignment::instruction: core::option::Option<byok_wire::v9::offer::Instruction>	all	-
 byok-device	byok_device::tasks::Assignment::is_reader	field	is_reader	pub byok_device::tasks::Assignment::is_reader: bool	all	-
 byok-device	byok_device::tasks::Assignment::memory	field	memory	pub byok_device::tasks::Assignment::memory: core::option::Option<byok_device::memory::MemoryAccess>	all	-
 byok-device	byok_device::tasks::Assignment::message	field	message	pub byok_device::tasks::Assignment::message: core::option::Option<usize>	all	-
 byok-device	byok_device::tasks::Assignment::needs_memory	field	needs_memory	pub byok_device::tasks::Assignment::needs_memory: bool	all	-
 byok-device	byok_device::tasks::Assignment::plain	method	plain	pub fn byok_device::tasks::Assignment::plain(byok_wire::v9::offer::PlainOffer) -> core::result::Result<Self, byok_device::executions::Declined>	all	-
+byok-device	byok_device::tasks::Assignment::plain_with_preparations	method	plain_with_preparations	pub fn byok_device::tasks::Assignment::plain_with_preparations(byok_wire::v9::offer::PlainOffer, bool) -> core::result::Result<Self, byok_device::executions::Declined>	all	-
+byok-device	byok_device::tasks::Assignment::policy_revision	field	policy_revision	pub byok_device::tasks::Assignment::policy_revision: core::option::Option<alloc::string::String>	all	-
+byok-device	byok_device::tasks::Assignment::preparation	field	preparation	pub byok_device::tasks::Assignment::preparation: core::option::Option<byok_wire::v9::offer::PreparationBinding>	all	-
 byok-device	byok_device::tasks::Assignment::read	method	read	pub fn byok_device::tasks::Assignment::read(&str) -> core::result::Result<Self, byok_device::executions::Declined>	all	-
+byok-device	byok_device::tasks::Assignment::read_with_preparations	method	read_with_preparations	pub fn byok_device::tasks::Assignment::read_with_preparations(&str, bool) -> core::result::Result<Self, byok_device::executions::Declined>	all	-
 byok-device	byok_device::tasks::Assignment::result	field	result	pub byok_device::tasks::Assignment::result: core::option::Option<byok_wire::v9::result_schema::contract::ResultContract>	all	-
 byok-device	byok_device::tasks::Assignment::resume	field	resume	pub byok_device::tasks::Assignment::resume: core::option::Option<byok_runtime::SessionRef>	all	-
 byok-device	byok_device::tasks::Assignment::skills	field	skills	pub byok_device::tasks::Assignment::skills: alloc::vec::Vec<byok_wire::v9::common::SkillId>	all	-
@@ -3628,9 +3666,11 @@ byok-device	byok_device::tasks::TaskOutbox::assignment	method	assignment	pub asy
 byok-device	byok_device::tasks::TaskOutbox::new	method	new	pub fn byok_device::tasks::TaskOutbox::new(byok_device::mailbox::Post, byok_device::connection::Speaker, core::option::Option<alloc::sync::Arc<dyn byok_device::blobs::Upload>>, alloc::sync::Arc<byok_device::profiles::Profiles>) -> Self	all	-
 byok-device	byok_device::tasks::TaskOutbox::trouble	method	trouble	pub fn byok_device::tasks::TaskOutbox::trouble(&self) -> tokio::sync::watch::Receiver<alloc::string::String>	all	-
 byok-device	byok_device::tasks::TaskOutbox::with_keys	method	with_keys	pub fn byok_device::tasks::TaskOutbox::with_keys(self, impl core::convert::Into<byok_device::sealed::Membership>) -> Self	all	-
+byok-device	byok_device::tasks::TaskOutbox::with_preparations	method	with_preparations	pub fn byok_device::tasks::TaskOutbox::with_preparations(self, alloc::sync::Arc<byok_device::preparations::Preparations>) -> Self	all	-
 byok-device	byok_device::tasks::Tasks	struct	Tasks	pub struct byok_device::tasks::Tasks	all	-
 byok-device	byok_device::tasks::Tasks::new	method	new	pub fn byok_device::tasks::Tasks::new(byok_device::executions::Executions, alloc::sync::Arc<byok_device::tasks::TaskOutbox>) -> Self	all	-
 byok-device	byok_device::tasks::capabilities	function	capabilities	pub fn byok_device::tasks::capabilities(&byok_runtime::Descriptor, bool) -> byok_wire::v9::common::RuntimeCapabilities	all	-
+byok-device	byok_device::tasks::capabilities_with_prepared	function	capabilities_with_prepared	pub fn byok_device::tasks::capabilities_with_prepared(&byok_runtime::Descriptor, bool, bool) -> byok_wire::v9::common::RuntimeCapabilities	all	-
 byok-device	byok_device::toolsets	module	toolsets	pub mod byok_device::toolsets	all	-
 byok-device	byok_device::toolsets::BadToolset	enum	BadToolset	pub enum byok_device::toolsets::BadToolset	all	-
 byok-device	byok_device::toolsets::BadToolset::Absolute	variant	Absolute	pub byok_device::toolsets::BadToolset::Absolute(alloc::string::String)	all	-
