@@ -522,7 +522,9 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
     let launch = rig.launch();
     let runtime = rig.runtime(&launch).await;
     let found = probe(&runtime, launch.clone()).await.unwrap();
-    assert_eq!(found.version.as_deref(), Some("0.1.3"));
+    let manifest: Value = serde_json::from_str(include_str!("../src/pi/manifest.json")).unwrap();
+    let version = manifest["version"].as_str().unwrap();
+    assert_eq!(found.version.as_deref(), Some(version));
 
     #[cfg(target_os = "macos")]
     {
@@ -552,7 +554,7 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
         let mut ok_signed = launch.clone();
         ok_signed.executable = Some(resigned.clone());
         let found_signed = probe(&runtime, ok_signed.clone()).await.unwrap();
-        assert_eq!(found_signed.version.as_deref(), Some("0.1.3"));
+        assert_eq!(found_signed.version.as_deref(), Some(version));
         let session = open(&runtime, ok_signed).await.unwrap();
         session.control.close().await.unwrap();
 
@@ -4950,11 +4952,14 @@ mod track_2a {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs the path of an unpinned pi-runtime in BYOK_TEST_PI_UNPINNED"]
-    async fn real_unpinned_pi_prepare_rate_limits_and_host_search() {
-        let executable = PathBuf::from(
-            std::env::var_os("BYOK_TEST_PI_UNPINNED").expect("BYOK_TEST_PI_UNPINNED is not set"),
-        );
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn real_pi_prepare_rate_limits_and_host_search() {
+        let rig = Rig::new();
+        let mut launch = rig.launch();
+        let runtime = rig.runtime(&launch).await;
+        // The raw RPC leg must use the same verified executable as the worker.
+        let found = probe(&runtime, launch.clone()).await.unwrap();
+        let executable = found.executable;
 
         // 1. Mode::Host web_search filters + structuredContent -> hostReceipt.
         {
@@ -5103,25 +5108,16 @@ mod track_2a {
         }
 
         // 2 & 3. RateLimits + prepare + seed_history + byte-identical digest + tamper rejection.
-        let rig = Rig::new();
-        let _ = rig.stage.launch();
         let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base_url = format!("http://{addr}/v1");
-        let driver = byok_worker::unpinned_pi_driver();
-        let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
-        let runtime = (driver.runtime)(Arc::new(trees));
         let session_id = "33333333-3333-4333-8333-333333333333";
 
-        let mut env = rig.stage.env();
-        for name in ["HOME", "USERPROFILE"] {
-            env.insert(name.into(), rig.stage.path("home").into());
-        }
         let prep_input = PrepareInput {
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
             records: rig.stage.path("records"),
-            env: env.clone(),
+            env: launch.env.clone(),
             executable: Some(executable.clone()),
             instructions: Some("prepared-system".into()),
             provider: Provider {
@@ -5155,7 +5151,10 @@ mod track_2a {
         };
         let prepared = runtime.prepare(prep_input.clone()).await.unwrap();
         assert_eq!(prepared.runtime_name, "pi-runtime");
-        assert_eq!(prepared.runtime_version, "0.1.2");
+        let manifest: Value =
+            serde_json::from_str(include_str!("../src/pi/manifest.json")).unwrap();
+        assert_eq!(prepared.runtime_version, manifest["version"]);
+        assert_eq!(prepared.runtime_commit, manifest["commit"]);
         assert_eq!(prepared.runtime_commit.len(), 40);
         assert!(
             prepared
@@ -5177,8 +5176,7 @@ mod track_2a {
             body
         });
 
-        let mut launch = rig.launch_of(executable.clone());
-        launch.env = env.clone();
+        let mut tamper_launch = launch.clone();
         launch.provider = Some(prep_input.provider.clone());
         launch.instructions = prep_input.instructions.clone();
         launch.prepared = Some(PreparedLaunch {
@@ -5187,7 +5185,7 @@ mod track_2a {
             expected_request_body_sha256: prepared.body_sha256.clone(),
             hide_built_in_tools: true,
         });
-        let mut session = open(&*runtime, launch).await.unwrap();
+        let mut session = open(&runtime, launch).await.unwrap();
         let (events, end) = ask(&mut session, "final question").await;
         assert_eq!(end, TurnEnd::Completed);
         let posted = server.await.unwrap();
@@ -5206,8 +5204,6 @@ mod track_2a {
         session.control.close().await.unwrap();
 
         // Tampered digest produces request_digest_mismatch with zero HTTP requests.
-        let mut tamper_launch = rig.launch_of(executable);
-        tamper_launch.env = env;
         tamper_launch.provider = Some(prep_input.provider);
         tamper_launch.instructions = prep_input.instructions;
         tamper_launch.prepared = Some(PreparedLaunch {
@@ -5216,7 +5212,7 @@ mod track_2a {
             expected_request_body_sha256: "0".repeat(64),
             hide_built_in_tools: true,
         });
-        let mut tamper_session = open(&*runtime, tamper_launch).await.unwrap();
+        let mut tamper_session = open(&runtime, tamper_launch).await.unwrap();
         let (_, end) = ask(&mut tamper_session, "final question").await;
         match end {
             TurnEnd::Failed {

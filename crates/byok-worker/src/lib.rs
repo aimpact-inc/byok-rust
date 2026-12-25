@@ -298,7 +298,8 @@ async fn session(
             }
             return Ok(());
         }
-        Some(ToWorker::Prepare(input)) => {
+        Some(ToWorker::Prepare(mut input)) => {
+            input.env = std::env::vars_os().collect();
             let redactor = Redactor::new(None, &input.mcp_servers);
             let query = async {
                 let driver = drivers

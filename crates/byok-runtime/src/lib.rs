@@ -331,6 +331,9 @@ pub struct PrepareInput {
     pub scratch: PathBuf,
     #[serde(with = "pipe::path")]
     pub records: PathBuf,
+    /// Supplied by the device when it starts the worker, just as for a normal launch.
+    /// OS strings are not JSON object keys and the environment must stay off the pipe.
+    #[serde(skip)]
     pub env: BTreeMap<OsString, OsString>,
     #[serde(default, with = "pipe::opt_path")]
     pub executable: Option<PathBuf>,
