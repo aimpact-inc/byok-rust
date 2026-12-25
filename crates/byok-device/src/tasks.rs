@@ -49,6 +49,7 @@ use crate::executions::{
     Unsealable,
 };
 use crate::mailbox::{Answer, Incoming, Post, Receiver, pause};
+use crate::preparations::Preparations;
 use crate::profiles::{Profiles, ProjectionError};
 use crate::sealed::{Keyring, Membership, SealedTask, State};
 use async_trait::async_trait;
@@ -61,9 +62,9 @@ use byok_wire::v9::agent::{
     Disposition, MessageBody, MessageIdentity, MessagePublish, PlainMessage,
 };
 use byok_wire::v9::common::{
-    AgentRef, ClaimedExecutor, ContentHash, HarnessId, NonEmpty, RuntimeCapabilities, RuntimeId,
-    RuntimeUnavailable, SessionRef as WireSessionRef, Timestamp, UtcMilliseconds, UtcTimestamp,
-    Uuid,
+    AgentRef, ClaimedExecutor, ContentHash, HarnessId, NonEmpty, OpaqueId, RuntimeCapabilities,
+    RuntimeId, RuntimeUnavailable, SessionRef as WireSessionRef, Timestamp, UtcMilliseconds,
+    UtcTimestamp, Uuid,
 };
 use byok_wire::v9::http::{MessagesSendRequest, RefusalReason};
 use byok_wire::v9::json::Json;
@@ -76,8 +77,9 @@ use byok_wire::v9::offer::Offer;
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
-    PlainComplete, PlainFail, Quota, Recovery, RecoveryKind, ResidentMemoryOverLimit,
-    RuntimeFailure, StepGranularity, TaskFailure, TokenCount, UsageScope, UsageStep,
+    PlainComplete, PlainFail, PreparedObservation, Quota, Recovery, RecoveryKind,
+    ResidentMemoryOverLimit, RuntimeFailure, StepGranularity, TaskFailure, TokenCount, UsageScope,
+    UsageStep,
 };
 use byok_wire::v9::{
     Checked, Count, Envelope, FailureReason, Int, List, MessageType, Payload, Positive, True,
@@ -131,6 +133,16 @@ const MOST_SUMMARY_BYTES: usize = 4096;
 /// The Host steers only a task whose claim says that it can. See
 /// [`Work::host_approves`](crate::executions::Work::host_approves).
 pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
+    capabilities_with_prepared(runtime, host_approves, false)
+}
+
+/// Same as [`capabilities`], advertising `preparedLane` when both the runtime and device support
+/// `agent.input.preparation`.
+pub fn capabilities_with_prepared(
+    runtime: &Descriptor,
+    host_approves: bool,
+    has_preparations: bool,
+) -> RuntimeCapabilities {
     RuntimeCapabilities {
         steer: Some(runtime.steer),
         images: Some(runtime.images),
@@ -142,7 +154,7 @@ pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabil
         message_draft: None,
         tool_authorization_auto: None,
         durable_lane: None,
-        prepared_lane: None,
+        prepared_lane: has_preparations.then_some(runtime.prepare_input),
         isolation: None,
     }
 }
@@ -152,6 +164,7 @@ pub struct TaskOutbox {
     post: Post,
     speaker: Speaker,
     profiles: Arc<Profiles>,
+    preparations: Option<Arc<Preparations>>,
     streams: Streams,
     members: Membership,
     trouble: watch::Sender<String>,
@@ -177,9 +190,16 @@ impl TaskOutbox {
             post,
             speaker,
             profiles,
+            preparations: None,
             members: Membership::default(),
             trouble: watch::Sender::default(),
         }
+    }
+
+    /// Enables `agent.input.preparation` handling and prepared offers (`ADR-0015`).
+    pub fn with_preparations(mut self, preparations: Arc<Preparations>) -> Self {
+        self.preparations = Some(preparations);
+        self
     }
 
     /// Lets the device send and receive the content of sealed tasks. It is for a new outbox.
@@ -200,9 +220,10 @@ impl TaskOutbox {
     /// offer is opened first, and declined when a rule of [`crate::sealed`] is against it.
     pub async fn assignment(&self, content: &str) -> Result<Assignment, Declined> {
         let Stored { task, offer, .. } = Stored::read(content);
+        let has_preparations = self.preparations.is_some();
         let members = self.members.now();
         let (Offer::Sealed(offer), State::Present(_) | State::Joining) = (offer, &members) else {
-            return Assignment::read(content);
+            return Assignment::read_with_preparations(content, has_preparations);
         };
         offer::supported(&offer)?;
         let State::Present(keys) = members else {
@@ -212,7 +233,9 @@ impl TaskOutbox {
             unreachable!("the clock is written in the form of the wire")
         };
         match keys.open_offer(task.clone(), &offer, &now).await {
-            Ok((_, Offer::Plain(offer))) => Assignment::plain(offer.into_inner()),
+            Ok((_, Offer::Plain(offer))) => {
+                Assignment::plain_with_preparations(offer.into_inner(), has_preparations)
+            }
             Ok((_, Offer::Sealed(_))) => unreachable!("an opened offer is plain"),
             Err(refusal) => {
                 let task = task.as_str();
@@ -282,6 +305,7 @@ impl TaskOutbox {
         let over_limit = over_limit.and_then(|bytes| Count::new(bytes.try_into().ok()?).ok());
         evidence.resident_memory_over_limit =
             over_limit.map(|byte_count| ResidentMemoryOverLimit { byte_count });
+        let prepared_observation = prepared_observation(turn);
         let failed = |reason: &str, retryable, recovery| {
             let class = match no_turn {
                 Some(NoTurn::NotStarted(TaskFailure::MemoryStart(_))) if is_sealed => failure(None),
@@ -295,7 +319,7 @@ impl TaskOutbox {
                 retryable: Some(retryable),
                 failure: Some(class),
                 usage: usage.clone(),
-                prepared_observation: None,
+                prepared_observation: prepared_observation.clone(),
                 evidence: evidence.clone(),
             }))
         };
@@ -313,7 +337,7 @@ impl TaskOutbox {
                     artifact_refs: None,
                     document: turn.document.clone(),
                     usage,
-                    prepared_observation: None,
+                    prepared_observation,
                     evidence,
                 };
                 Complete::Plain(complete).into()
@@ -395,8 +419,13 @@ impl TaskOutbox {
             device_id: self.speaker.device_id.clone(),
             agent_ref: Some(stored.offer.terms().agent_ref.clone()),
             executor: claimed(executor),
-            capabilities: admitted
-                .map(|admitted| capabilities(&admitted.runtime, admitted.host_approves)),
+            capabilities: admitted.map(|admitted| {
+                capabilities_with_prepared(
+                    &admitted.runtime,
+                    admitted.host_approves,
+                    self.preparations.is_some(),
+                )
+            }),
             admission: took.map(|total_ms| AdmissionTimings {
                 total_ms,
                 agent_home_wait_ms: None,
@@ -706,6 +735,19 @@ fn cancelled(
     })
 }
 
+fn prepared_observation(turn: Option<&Turn>) -> Option<Checked<PreparedObservation>> {
+    let (digest, initial, max) = turn?.prepared_observation.as_ref()?;
+    let request_digest = OpaqueId::new(digest).ok()?;
+    let initial_prompt_tokens = TokenCount::new((*initial).try_into().ok()?).ok()?;
+    let max_prompt_tokens = TokenCount::new((*max).try_into().ok()?).ok()?;
+    Checked::new(PreparedObservation {
+        request_digest,
+        initial_prompt_tokens,
+        max_prompt_tokens,
+    })
+    .ok()
+}
+
 fn digest(text: &str) -> String {
     let digest = Sha256::digest(text);
     let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -922,9 +964,21 @@ impl Tasks {
                     }
                 })
             }
-            Payload::AgentInputPreparation(_)
-            | Payload::ProviderProvisioningAvailable(_)
-            | Payload::AgentMemoryIntentAvailable(_) => {
+            Payload::AgentInputPreparation(push) => {
+                let Some(preparations) = &self.outbox.preparations else {
+                    let trouble = format!("`{name}` waits for a device that supports it");
+                    self.outbox.say(trouble);
+                    return Err(Unacknowledged);
+                };
+                match preparations.take(*push).await {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        self.outbox.say(error.to_string());
+                        Err(Unacknowledged)
+                    }
+                }
+            }
+            Payload::ProviderProvisioningAvailable(_) | Payload::AgentMemoryIntentAvailable(_) => {
                 let trouble = format!("`{name}` waits for a device that supports it");
                 self.outbox.say(trouble);
                 Err(Unacknowledged)

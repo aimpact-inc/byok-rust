@@ -16,6 +16,7 @@ pub mod mailbox;
 pub mod memory;
 pub mod pace;
 pub mod plugins;
+pub mod preparations;
 pub mod profiles;
 pub mod providers;
 pub mod restart;

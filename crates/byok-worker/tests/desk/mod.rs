@@ -109,6 +109,7 @@ impl Admission for Admit {
             tools: None,
             message: None,
             memory: None,
+            prepared_pin: None,
         })
     }
 }

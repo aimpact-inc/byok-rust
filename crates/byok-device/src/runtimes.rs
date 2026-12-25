@@ -56,6 +56,7 @@ impl fmt::Debug for Candidate {
 }
 
 /// See [`Runtimes::choose`].
+#[derive(Clone)]
 pub struct Runtimes {
     candidates: Vec<Candidate>,
     providers: Arc<Providers>,
@@ -216,6 +217,13 @@ impl Runtimes {
     pub fn with_accounts(mut self, accounts: Arc<Accounts>) -> Self {
         self.accounts = Some(accounts);
         self
+    }
+
+    /// Returns the first configured candidate that supports `ADR-0015` input preparation.
+    pub fn preparer(&self) -> Option<&Candidate> {
+        self.candidates
+            .iter()
+            .find(|candidate| candidate.runtime.descriptor().prepare_input)
     }
 
     async fn resolve_search(&self, host_approves: bool) -> Result<Option<ResolvedSearch>, Refusal> {

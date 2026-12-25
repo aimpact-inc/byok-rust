@@ -401,7 +401,7 @@ impl Admission for Admit {
     async fn admit(&self, _offer: &Offer, content: &str, place: &Place) -> Result<Work, Declined> {
         sleep(ADMISSION).await;
         let assignment = Assignment::read(content)?;
-        let Instruction::Text(prompt) = assignment.instruction else {
+        let Some(Instruction::Text(prompt)) = assignment.instruction else {
             panic!("the instructions here are short")
         };
         if prompt == ABSENT {
@@ -436,6 +436,7 @@ impl Admission for Admit {
             tools: None,
             message: assignment.message,
             memory: None,
+            prepared_pin: None,
         })
     }
 }

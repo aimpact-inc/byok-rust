@@ -46,7 +46,11 @@ impl Servers {
         }
         if let Some(most_bytes) = work.message {
             let message = Arc::new(SendMessage::new(at.clone(), most_bytes));
-            servers.push(message.clone());
+            // ADR-0015 Decision 8: prepared executions do not add extra tools beyond Host toolsets;
+            // the agent's final reply fulfills message_egress via `message.or(&answer)`.
+            if work.launch.prepared.is_none() {
+                servers.push(message.clone());
+            }
             servers.message = Some(message);
         }
         if let Some(contract) = work.result.clone() {
@@ -103,6 +107,25 @@ impl Servers {
         let listed = |(tools, _): &Server| listed(&**tools, self.read_only);
         let listed: Vec<_> = self.all.iter().map(listed).collect::<Result<_, _>>()?;
         Ok(of_session(listed.iter().map(|listed| &listed.digest)))
+    }
+
+    /// Computes the canonical prepared tool surface from `TaskTools` in the exact order served.
+    pub(crate) fn tool_surface(
+        tools: Option<&crate::toolsets::TaskTools>,
+        read_only: bool,
+    ) -> Result<(Vec<String>, Digest), OpenError> {
+        let mut listed_servers = Vec::new();
+        for server in tools.iter().flat_map(|tools| &tools.tools) {
+            listed_servers.push(listed(&**server, read_only)?);
+        }
+        for server in tools.iter().flat_map(|tools| &tools.stdio) {
+            listed_servers.push(listed(&**server, read_only)?);
+        }
+        for server in tools.iter().flat_map(|tools| &tools.remote) {
+            listed_servers.push(listed(&**server, read_only)?);
+        }
+        crate::preparations::tool_surface(&listed_servers)
+            .map_err(|()| OpenError::Failed("tool surface cannot be fingerprinted".into()))
     }
 
     /// What no tool may take out of the session. Call it before the agent starts.

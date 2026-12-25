@@ -470,6 +470,7 @@ impl Workspaces for World {
             tools: None,
             message: (prompt == REPLY).then_some(100),
             memory: None,
+            prepared_pin: None,
         })
     }
 

@@ -30,7 +30,7 @@ use byok_runtime::{
     ProviderKey, Runtime, SearchKeys, Session, SessionRef, StillRunning, ToolCall, ToolGate,
     ToolText, TurnEnd, UserInput, Verdict, open_unless,
 };
-use byok_store::{Entry, Journal, StoreError};
+use byok_store::{Entry, Journal, PreparationEntry, StoreError};
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::common::{InputImages, Uuid};
 use byok_wire::v9::http::EventsPollQuery;
@@ -115,6 +115,15 @@ pub struct Work {
     ///
     /// [`AgentWorkspaces`]: crate::workspaces::AgentWorkspaces
     pub memory: Option<Arc<AgentMemory>>,
+    /// Preparation record pinned atomically with the offer's claim (`ADR-0015` Decision 5).
+    pub prepared_pin: Option<PreparationEntry>,
+}
+
+pub(crate) fn prepared_tool_surface(
+    tools: Option<&TaskTools>,
+    read_only: bool,
+) -> Result<(Vec<String>, Digest), OpenError> {
+    Servers::tool_surface(tools, read_only)
 }
 
 impl Work {
@@ -228,6 +237,10 @@ pub struct Turn {
     pub memory: MemoryEvidence,
     /// A completed execution has it when [`Work::result`] asks for one.
     pub document: Option<ResultDocument>,
+    /// Latest provider rate-limit snapshot emitted during this turn.
+    pub last_rate_limits: Option<byok_runtime::RateLimits>,
+    /// `(body_sha256, initial_prompt_tokens, max_prompt_tokens)` for prepared executions (`ADR-0015`).
+    pub prepared_observation: Option<(String, u64, u64)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -881,7 +894,7 @@ impl Task {
             input,
             content,
             mut steer,
-            work,
+            mut work,
             no_turn,
             cancel_reason,
             body,
@@ -898,7 +911,12 @@ impl Task {
             self.decide(input, &content, no_turn.as_ref(), cancel_reason.as_deref());
         let effects = match decision {
             Decision::Commit { next, effects } => {
-                self.persist(next, content, report, message).await;
+                let pinned = if matches!(next.phase(), Phase::Claiming { .. }) {
+                    work.as_mut().and_then(|(w, _)| w.prepared_pin.take())
+                } else {
+                    None
+                };
+                self.persist(next, content, report, message, pinned).await;
                 if work.is_some() {
                     self.work = work;
                 }
@@ -1132,6 +1150,7 @@ impl Task {
         content: String,
         report: Option<String>,
         message: Option<String>,
+        pinned_preparation: Option<PreparationEntry>,
     ) {
         let shared = &self.at.shared;
         let entry = match self.entry.take() {
@@ -1149,7 +1168,15 @@ impl Task {
                 message,
             },
         };
-        while let Err(error) = shared.journal.commit(&entry).await {
+        while let Err(error) = match &pinned_preparation {
+            Some(preparation) => {
+                shared
+                    .journal
+                    .commit_with_preparation(&entry, preparation)
+                    .await
+            }
+            None => shared.journal.commit(&entry).await,
+        } {
             shared.again(error).await;
         }
         self.entry = Some(entry);
@@ -1270,7 +1297,17 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         tools: _,
         message: _,
         memory,
+        prepared_pin: _,
     } = work;
+    let is_prepared = launch.prepared.is_some();
+    let prepared_digest = launch
+        .prepared
+        .as_ref()
+        .map(|prepared| prepared.expected_request_body_sha256.clone());
+    let prepared_context_tokens = launch
+        .provider
+        .as_ref()
+        .map(|provider| provider.context_tokens);
     let began = Instant::now();
     let usage_per_request = runtime.descriptor().usage_per_request;
     if host_approves {
@@ -1376,6 +1413,8 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         failure: None,
         memory: MemoryEvidence::default(),
         document: None,
+        last_rate_limits: None,
+        prepared_observation: None,
     }));
     started.send_replace(Some(Started::Open(
         control.clone(),
@@ -1415,6 +1454,9 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
     ));
 
     let mut output = 0;
+    let mut initial_prompt_tokens: Option<u64> = None;
+    let mut max_prompt_tokens: u64 = 0;
+    let mut missing_input_tokens = false;
     let mut end = loop {
         let Some(event) = events.recv().await else {
             break None;
@@ -1438,6 +1480,15 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
                 cache_read_tokens,
                 cache_write_tokens,
             } => {
+                match input_tokens {
+                    Some(tokens) => {
+                        if initial_prompt_tokens.is_none() {
+                            initial_prompt_tokens = Some(*tokens);
+                        }
+                        max_prompt_tokens = max_prompt_tokens.max(*tokens);
+                    }
+                    None => missing_input_tokens = true,
+                }
                 let more = Usage {
                     input_tokens: *input_tokens,
                     output_tokens: *output_tokens,
@@ -1452,8 +1503,11 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
                     turn.more_usages = true;
                 }
             }
+            Event::RateLimits(limits) => {
+                lock(&turn).last_rate_limits = Some((**limits).clone());
+            }
             Event::ToolStarted { .. } | Event::ToolEnded { .. } => lock(&turn).reply.clear(),
-            Event::RateLimits(_) | Event::TurnEnded(_) => {}
+            Event::TurnEnded(_) => {}
         }
         let end = match &event {
             Event::TurnEnded(end) => Some(end.clone()),
@@ -1472,6 +1526,49 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         }
     };
     opened_servers.close_all().await;
+    if is_prepared {
+        match &end {
+            Some(TurnEnd::Completed) => {
+                if missing_input_tokens || initial_prompt_tokens.is_none() {
+                    end = Some(TurnEnd::Failed {
+                        message: "usage_unavailable".into(),
+                        evidence: Evidence::Structured,
+                        class: FailureClass::Unknown,
+                    });
+                } else if let Some(initial) = initial_prompt_tokens {
+                    lock(&turn).prepared_observation = prepared_digest
+                        .clone()
+                        .map(|digest| (digest, initial, max_prompt_tokens));
+                    if prepared_context_tokens
+                        .is_some_and(|context_tokens| max_prompt_tokens >= context_tokens)
+                    {
+                        end = Some(TurnEnd::Failed {
+                            message: "context_overflow".into(),
+                            evidence: Evidence::Structured,
+                            class: FailureClass::InputTooLarge,
+                        });
+                    }
+                }
+            }
+            Some(TurnEnd::Failed {
+                class: FailureClass::InputTooLarge,
+                evidence,
+                ..
+            }) => {
+                if !missing_input_tokens && let Some(initial) = initial_prompt_tokens {
+                    lock(&turn).prepared_observation = prepared_digest
+                        .clone()
+                        .map(|digest| (digest, initial, max_prompt_tokens));
+                }
+                end = Some(TurnEnd::Failed {
+                    message: "context_overflow".into(),
+                    evidence: *evidence,
+                    class: FailureClass::InputTooLarge,
+                });
+            }
+            Some(TurnEnd::Failed { .. } | TurnEnd::Interrupted) | None => {}
+        }
+    }
     let has_answered = matches!(end, Some(TurnEnd::Completed));
     if let (Some(TurnEnd::Completed), Some(submit)) = (&end, &servers.submit) {
         let document = submit.result();
