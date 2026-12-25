@@ -1191,7 +1191,13 @@ impl Thread {
         let mut rows = Vec::new();
         if superseded {
             // A newer one took its place, as in [`Self::supersede`].
-            rows.push(end(running.turn, Ending::Superseded, now));
+            rows.push(Row::TurnEnd(TurnEnd {
+                turn: running.turn,
+                at: now,
+                ending: Ending::Superseded,
+                claimed: running.claimed_at.is_some(),
+                refused: Vec::new(),
+            }));
         } else {
             let mut queue = open.queue.iter();
             let behind = queue.position(|other| other.lane >= running.lane);
@@ -1244,6 +1250,7 @@ impl Thread {
         let Some(running) = self.running.take() else {
             return (Vec::new(), Vec::new());
         };
+        let claimed = running.claimed_at.is_some();
         let ending = match outcome {
             Outcome::Succeeded { note, .. } => Ending::Succeeded { note },
             Outcome::Failed(failure) => Ending::Failed { failure },
@@ -1262,6 +1269,7 @@ impl Thread {
                 turn: running.turn,
                 at: now,
                 ending,
+                claimed,
                 refused,
             });
             return (vec![row], effects);
@@ -1304,6 +1312,7 @@ impl Thread {
             turn: running.turn,
             at: now,
             ending,
+            claimed,
             refused,
         });
         (vec![row], effects)
@@ -1449,6 +1458,7 @@ fn end(turn: TurnId, ending: Ending, at: u64) -> Row {
         turn,
         at,
         ending,
+        claimed: false,
         refused: Vec::new(),
     })
 }

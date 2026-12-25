@@ -1563,6 +1563,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Turn::thread	field	thread	
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::work_class	field	work_class	pub byok_bot_collaboration::rules::Turn::work_class: byok_bot_collaboration::rules::work::WorkClass	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd	struct	TurnEnd	pub struct byok_bot_collaboration::rules::TurnEnd	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::at	field	at	pub byok_bot_collaboration::rules::TurnEnd::at: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::claimed	field	claimed	pub byok_bot_collaboration::rules::TurnEnd::claimed: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::ending	field	ending	pub byok_bot_collaboration::rules::TurnEnd::ending: byok_bot_collaboration::rules::Ending	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::refused	field	refused	pub byok_bot_collaboration::rules::TurnEnd::refused: alloc::vec::Vec<byok_bot_collaboration::rules::Refused>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::turn	field	turn	pub byok_bot_collaboration::rules::TurnEnd::turn: byok_bot_collaboration::TurnId	all	-

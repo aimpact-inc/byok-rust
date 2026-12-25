@@ -120,6 +120,9 @@ pub struct TurnEnd {
     pub turn: TurnId,
     pub at: u64,
     pub ending: Ending,
+    /// Whether a device had claimed the run before the turn ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claimed: bool,
     /// What the turn asked for and did not get.
     pub refused: Vec<Refused>,
 }

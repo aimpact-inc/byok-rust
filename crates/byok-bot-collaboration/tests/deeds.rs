@@ -816,6 +816,7 @@ fn a_forward_keeps_the_words_and_the_authority_of_who_said_them() {
         turn: own.id.clone(),
         at: NOW,
         ending,
+        claimed: true,
         refused: Vec::new(),
     };
     let done = end(Ending::Succeeded { note: None });

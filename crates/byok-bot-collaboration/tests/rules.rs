@@ -474,6 +474,16 @@ impl World {
                     next.turns.insert(turn.id.clone(), turn);
                 }
                 Row::TurnEnd(end) => {
+                    let was_claimed = self.thread.running().is_some_and(|running| {
+                        running.turn == end.turn && running.claimed_at.is_some()
+                    });
+                    assert_eq!(end.claimed, was_claimed, "{step:?} {end:?}");
+                    let json = serde_json::to_value(&end).unwrap();
+                    assert_eq!(
+                        json.get("claimed").and_then(serde_json::Value::as_bool),
+                        was_claimed.then_some(true)
+                    );
+                    assert_eq!(serde_json::from_value::<TurnEnd>(json).unwrap(), end);
                     assert_eq!(next.ends.insert(end.turn, end.ending), None, "{step:?}");
                 }
                 Row::Root(root) => {
@@ -2043,4 +2053,46 @@ fn open_thread_checks_standing_before_provider_availability_and_keeps_no_receipt
     };
     assert_eq!(reply, Reply::Thread(ThreadId::new("t-open").unwrap()));
     assert!(rows.iter().any(|row| matches!(row, Row::Receipt(_))));
+}
+
+#[test]
+fn turn_end_records_whether_a_cancelled_turn_was_claimed() {
+    let find_end = |decision: Decision| {
+        let (rows, _, _) = rows(decision);
+        rows.into_iter()
+            .find_map(|row| match row {
+                Row::TurnEnd(end) => Some(end),
+                _ => None,
+            })
+            .expect("expected TurnEnd row")
+    };
+
+    // Queued turn cancelled before Start.
+    let queued = played(&[Step::Send(false)]);
+    let end = find_end(queued.decide(&Step::Cancel(turn("t0")), NOW).unwrap());
+    assert_eq!(end.ending, Ending::Cancelled);
+    assert!(!end.claimed);
+
+    // Offered (Start) turn ended as Cancelled before Claimed.
+    let offered = played(&[Step::Send(false), Step::Start("1", 1)]);
+    let end = find_end(offered.decide(&Step::Stopped, NOW).unwrap());
+    assert_eq!(end.ending, Ending::Cancelled);
+    assert!(!end.claimed);
+
+    // Claimed (Start -> Claimed) turn ended as Cancelled.
+    let claimed = played(&[Step::Send(false), Step::Start("1", 1), Step::Claimed]);
+    let end = find_end(claimed.decide(&Step::Stopped, NOW).unwrap());
+    assert_eq!(end.ending, Ending::Cancelled);
+    assert!(end.claimed);
+
+    // Legacy serialized TurnEnd rows omit "claimed" and default to false.
+    let legacy: TurnEnd = serde_json::from_value(json!({
+        "turn": "t0",
+        "at": NOW,
+        "ending": { "ending": "cancelled" },
+        "refused": []
+    }))
+    .unwrap();
+    assert!(!legacy.claimed);
+    assert_eq!(legacy.ending, Ending::Cancelled);
 }
