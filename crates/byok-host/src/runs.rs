@@ -27,13 +27,17 @@ use async_trait::async_trait;
 use byok_kernel::attempt;
 use byok_kernel::retention::Keep;
 use byok_kernel::run::{Change, Command, Run};
-use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
+use byok_kernel::{ApprovalId, AttemptId, InstallationId, RunId, TenantId};
 use byok_store::blob_rows;
 use byok_store::blobs::{BlobError, BlobId, BlobStore};
-use byok_store::runs::{
-    self, Cleaned, Due, JoinError, Joined, RowChange, RowCheck, RunError, RunStore, WakingRow,
+use byok_store::devices::{
+    AccessToken, Device, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
-use byok_store::{Applied, StoreError};
+use byok_store::runs::{
+    self, Cleaned, Commit, Due, JoinError, Joined, News, RowChange, RowCheck, RunError, RunStore,
+    Scope, WakingRow,
+};
+use byok_store::{Applied, AttemptStore, Delivery, StoreError, Versioned};
 use byok_wire::v9::Payload;
 use byok_wire::v9::offer::Offer;
 use readers::Readers;
@@ -67,6 +71,22 @@ pub trait Join: Send + Sync {
     async fn join(&self, change: &Change) -> Result<Added, JoinError<Self::Refusal>>;
 }
 
+/// A head tool approval transition that is about to be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalEvent<'a> {
+    Waiting {
+        approval_id: &'a ApprovalId,
+        asked_at: u64,
+    },
+    Decided {
+        approval_id: &'a ApprovalId,
+    },
+    ResolvedLocal {
+        approval_id: &'a ApprovalId,
+    },
+    Closed,
+}
+
 /// What else changes with a run, whoever changes it.
 #[async_trait]
 pub trait Follower: Send + Sync {
@@ -84,6 +104,22 @@ pub trait Follower: Send + Sync {
         _now: u64,
     ) -> Result<Vec<RowChange>, StoreError> {
         Ok(Vec::new())
+    }
+
+    /// Checks and rows for the commit that records a head tool approval transition. A lost race
+    /// calls this again, so it reads its rows inside of this call. It is not called for a replay.
+    /// `work` must be empty. During a run close (`ApprovalEvent::Closed`), rows already added by
+    /// [`Join`] and [`Follower::follow`] are visible via `load_row`, and chained writes to the
+    /// same `(area, key)` are coalesced into one write.
+    async fn approval(
+        &self,
+        _store: &dyn RunStore,
+        _tenant: &TenantId,
+        _attempt: &AttemptId,
+        _event: ApprovalEvent<'_>,
+        _now: u64,
+    ) -> Result<Added, StoreError> {
+        Ok(Added::default())
     }
 }
 
@@ -204,7 +240,6 @@ impl<J: Join> runs::Join for Together<'_, J> {
             now: self.now,
         };
         let followed = self.runs.follower.follow(followed).await?;
-        let closed_approval = approvals::closing(self.runs, self.tenant, change).await?;
         let mut joined = Joined::default();
         for (added, asked) in [(added, true), (followed, false)] {
             joined.checks.extend(added.checks);
@@ -217,9 +252,257 @@ impl<J: Join> runs::Join for Together<'_, J> {
                 joined.submissions.push((ready.submission, ready.request));
             }
         }
-        joined.rows.extend(closed_approval);
+        // Let Follower::approval(Closed) observe rows already staged by Join and Follower::follow.
+        if let Some((approval_key, closed_row, closed_added)) =
+            approvals::closing(self.runs, self.tenant, change, &joined.rows, self.now).await?
+        {
+            approvals::merge_added(
+                &approval_key,
+                &mut joined.checks,
+                &mut joined.rows,
+                closed_added,
+            )?;
+            joined.rows.push(closed_row);
+        }
         readers.finish(&mut joined);
         Ok(joined)
+    }
+}
+
+/// Exposes uncommitted `RowChange`s from `Join` and `Follower::follow` to `Follower::approval`
+/// during a run close so both hooks can advance the same row within one `commit_runs` transaction.
+pub(crate) struct RowOverlay<'a> {
+    pub(crate) store: &'a dyn RunStore,
+    pub(crate) tenant: &'a TenantId,
+    pub(crate) rows: &'a [RowChange],
+}
+
+#[async_trait]
+impl AttemptStore for RowOverlay<'_> {
+    async fn load(
+        &self,
+        tenant: &TenantId,
+        id: &AttemptId,
+    ) -> Result<Option<Versioned<attempt::Attempt>>, StoreError> {
+        self.store.load(tenant, id).await
+    }
+
+    async fn commit(
+        &self,
+        tenant: &TenantId,
+        change: byok_store::Change,
+    ) -> Result<(), StoreError> {
+        self.store.commit(tenant, change).await
+    }
+
+    async fn deliveries(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<Delivery>, StoreError> {
+        self.store
+            .deliveries(tenant, installation, after, limit)
+            .await
+    }
+
+    async fn last_seq(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<u64, StoreError> {
+        self.store.last_seq(tenant, installation).await
+    }
+}
+
+#[async_trait]
+impl DeviceStore for RowOverlay<'_> {
+    async fn issue_code(&self, code: PairingCode, now: u64) -> Result<bool, StoreError> {
+        self.store.issue_code(code, now).await
+    }
+
+    async fn enroll(&self, enrollment: Enrollment, now: u64) -> Result<Enrolled, StoreError> {
+        self.store.enroll(enrollment, now).await
+    }
+
+    async fn device(&self, id: &InstallationId) -> Result<Option<Device>, StoreError> {
+        self.store.device(id).await
+    }
+
+    async fn add_nonce(
+        &self,
+        id: &InstallationId,
+        nonce: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        self.store.add_nonce(id, nonce, expires_at, now).await
+    }
+
+    async fn redeem_nonce(
+        &self,
+        id: &InstallationId,
+        nonce: &str,
+        token: AccessToken,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        self.store.redeem_nonce(id, nonce, token, now).await
+    }
+
+    async fn use_once(
+        &self,
+        id: &InstallationId,
+        word: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        self.store.use_once(id, word, expires_at, now).await
+    }
+
+    async fn token_holder(
+        &self,
+        token: &SecretHash,
+        now: u64,
+    ) -> Result<Option<Device>, StoreError> {
+        self.store.token_holder(token, now).await
+    }
+
+    async fn revoke(&self, revocation: &Revocation) -> Result<bool, StoreError> {
+        self.store.revoke(revocation).await
+    }
+
+    async fn revocations(&self) -> Result<Vec<Revocation>, StoreError> {
+        self.store.revocations().await
+    }
+
+    async fn forget(&self, revocation: &Revocation) -> Result<(), StoreError> {
+        self.store.forget(revocation).await
+    }
+}
+
+#[async_trait]
+impl RunStore for RowOverlay<'_> {
+    async fn load_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>, StoreError> {
+        self.store.load_run(tenant, id).await
+    }
+
+    async fn request(&self, tenant: &TenantId, id: &RunId) -> Result<Option<String>, StoreError> {
+        self.store.request(tenant, id).await
+    }
+
+    async fn queue(
+        &self,
+        tenant: &TenantId,
+        key: &byok_kernel::run::QueueKey,
+    ) -> Result<Option<Versioned<byok_kernel::run::Queue>>, StoreError> {
+        self.store.queue(tenant, key).await
+    }
+
+    async fn scope(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        attempt: Option<&AttemptId>,
+    ) -> Result<Option<Scope>, StoreError> {
+        self.store.scope(tenant, run, attempt).await
+    }
+
+    async fn commit_runs(&self, tenant: &TenantId, commit: Commit) -> Result<(), StoreError> {
+        self.store.commit_runs(tenant, commit).await
+    }
+
+    async fn load_row(
+        &self,
+        tenant: &TenantId,
+        area: &str,
+        key: &str,
+    ) -> Result<Option<Versioned<String>>, StoreError> {
+        if tenant == self.tenant
+            && let Some(row) = self
+                .rows
+                .iter()
+                .rev()
+                .find(|row| row.area == area && row.key == key)
+        {
+            let revision = approvals::next_revision(row)
+                .ok_or_else(|| StoreError::Backend("uncommitted row revision overflow".into()))?;
+            return Ok(Some(Versioned {
+                revision,
+                value: row.body.clone(),
+            }));
+        }
+        self.store.load_row(tenant, area, key).await
+    }
+
+    async fn places(
+        &self,
+        tenant: &TenantId,
+        area: &str,
+        index: &str,
+        group: &str,
+        after: Option<&(u64, String)>,
+        limit: u32,
+    ) -> Result<Vec<(u64, String)>, StoreError> {
+        self.store
+            .places(tenant, area, index, group, after, limit)
+            .await
+    }
+
+    async fn waking_rows(
+        &self,
+        area: &str,
+        until: u64,
+        after: Option<&WakingRow>,
+        limit: u32,
+    ) -> Result<Vec<WakingRow>, StoreError> {
+        self.store.waking_rows(area, until, after, limit).await
+    }
+
+    async fn due(&self, now: u64, after: Option<&Due>, limit: u32) -> Result<Vec<Due>, StoreError> {
+        self.store.due(now, after, limit).await
+    }
+
+    async fn ended(
+        &self,
+        until: u64,
+        after: Option<&Due>,
+        limit: u32,
+    ) -> Result<Vec<Due>, StoreError> {
+        self.store.ended(until, after, limit).await
+    }
+
+    async fn forget_run(
+        &self,
+        tenant: &TenantId,
+        run: &Run,
+        rows: &[RowChange],
+    ) -> Result<(), StoreError> {
+        self.store.forget_run(tenant, run, rows).await
+    }
+
+    async fn next_wake(&self) -> Result<Option<u64>, StoreError> {
+        self.store.next_wake().await
+    }
+
+    async fn listen(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<News, StoreError> {
+        self.store.listen(tenant, installation).await
+    }
+
+    async fn listen_tenant(&self, tenant: &TenantId) -> Result<News, StoreError> {
+        self.store.listen_tenant(tenant).await
+    }
+
+    async fn open_run(
+        &self,
+        tenant: &TenantId,
+        installation: &InstallationId,
+    ) -> Result<Option<RunId>, StoreError> {
+        self.store.open_run(tenant, installation).await
     }
 }
 

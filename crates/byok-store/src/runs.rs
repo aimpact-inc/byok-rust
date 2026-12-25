@@ -429,13 +429,38 @@ pub async fn tell(
     row: RowChange,
     version: String,
 ) -> Result<(), StoreError> {
+    tell_with(
+        store,
+        tenant,
+        installation,
+        row,
+        version,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await
+}
+
+/// Writes a row together with additional checked and changed rows, and tells an installation about
+/// the primary row. See [`Mail::Row`]. The errors are those of [`RunStore::commit_runs`].
+pub async fn tell_with(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    installation: &InstallationId,
+    row: RowChange,
+    version: String,
+    checks: Vec<RowCheck>,
+    extra_rows: Vec<RowChange>,
+) -> Result<(), StoreError> {
     let mail = Mail::Row {
         area: row.area.clone(),
         key: row.key.clone(),
         version,
     };
-    let mail = Some((installation.clone(), mail));
-    let commit = Commit::new(Vec::new(), Vec::new(), vec![row], mail)?;
+    let mut rows = Vec::with_capacity(1 + extra_rows.len());
+    rows.push(row);
+    rows.extend(extra_rows);
+    let commit = Commit::new(Vec::new(), checks, rows, Some((installation.clone(), mail)))?;
     store.commit_runs(tenant, commit).await
 }
 

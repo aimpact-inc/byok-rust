@@ -258,9 +258,10 @@ impl App {
                     ApprovalDecision::Approve => ApprovalVerdict::Approve,
                     ApprovalDecision::Reject => ApprovalVerdict::Reject { reason: None },
                 };
+                let now = self.environment.now();
                 let applied = self
                     .runs
-                    .resolve_approval_local(&device.tenant, attempt.id(), approval_id, verdict)
+                    .resolve_approval_local(&device.tenant, attempt.id(), approval_id, verdict, now)
                     .await?;
                 if applied == Applied::Committed
                     && let Some(run) = attempt.run()

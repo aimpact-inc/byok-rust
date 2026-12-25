@@ -5,11 +5,11 @@
 //! `AwaitApproval` request while waiting, and bounded decided verdicts so `GET /byok/events` can
 //! render each `Mail::Row` deterministically even if a later approval replaces the head slot.
 
-use super::Runs;
+use super::{Added, ApprovalEvent, RowOverlay, Runs};
 use byok_kernel::approval::{self, Command, Decision, HeadApproval};
 use byok_kernel::run::Change;
 use byok_kernel::{ApprovalId, AttemptId, IdError, RunId, TenantId};
-use byok_store::runs::{RowChange, RunStore, tell, write_rows};
+use byok_store::runs::{RowChange, RowCheck, RunStore, tell_with, write_rows};
 use byok_store::{Applied, StoreError, Versioned};
 use byok_wire::v9::lifecycle::AwaitApproval;
 use byok_wire::v9::{MessageType, Payload};
@@ -118,6 +118,66 @@ pub(crate) async fn load_verdict(
         .find(|entry| entry.approval_id == approval_id))
 }
 
+pub(super) fn next_revision(row: &RowChange) -> Option<u64> {
+    match row.expected {
+        None => Some(1),
+        Some(revision) => revision.checked_add(1),
+    }
+}
+
+/// Validates and merges rows produced by `Follower::approval` into a pending commit.
+///
+/// Chained writes whose `expected` matches the uncommitted revision produced by an earlier write
+/// to the same `(area, key)` are coalesced into one row change, and redundant checks on that
+/// uncommitted revision are dropped so `check_row` (which runs before `put_row`) does not falsely
+/// conflict.
+pub(super) fn merge_added(
+    approval_key: &str,
+    checks: &mut Vec<RowCheck>,
+    rows: &mut Vec<RowChange>,
+    extra: Added,
+) -> Result<(), StoreError> {
+    if !extra.work.is_empty() {
+        return Err(StoreError::Backend(
+            "follower approval hook cannot submit runs".into(),
+        ));
+    }
+    if extra
+        .rows
+        .iter()
+        .any(|row| row.area == AREA && row.key == approval_key)
+    {
+        return Err(StoreError::Backend(
+            "follower approval hook cannot write the approval row".into(),
+        ));
+    }
+    for check in extra.checks {
+        let covered = rows
+            .iter()
+            .rev()
+            .find(|row| row.area == check.area && row.key == check.key)
+            .is_some_and(|row| next_revision(row) == Some(check.revision));
+        if !covered {
+            checks.push(check);
+        }
+    }
+    for row in extra.rows {
+        if let Some(prev) = rows
+            .iter_mut()
+            .rev()
+            .find(|prev| prev.area == row.area && prev.key == row.key)
+            && row.expected == next_revision(prev)
+        {
+            prev.body = row.body;
+            prev.places = row.places;
+            prev.wake = row.wake;
+            continue;
+        }
+        rows.push(row);
+    }
+    Ok(())
+}
+
 /// Closes the head approval row in the same commit that moves an attempt into `Cancelling` or
 /// `Settled`. When no row exists yet, writes a `Closed` tombstone so a concurrent `await_approval`
 /// collides on `expected: None` instead of opening a phantom approval on a closed attempt.
@@ -125,7 +185,9 @@ pub(super) async fn closing(
     runs: &Runs,
     tenant: &TenantId,
     change: &Change,
-) -> Result<Option<RowChange>, StoreError> {
+    pending_rows: &[RowChange],
+    now: u64,
+) -> Result<Option<(String, RowChange, Added)>, StoreError> {
     let Some(next_attempt) = &change.attempt else {
         return Ok(None);
     };
@@ -142,11 +204,30 @@ pub(super) async fn closing(
     let Decision::Commit { next, .. } = decision else {
         return Ok(None);
     };
+    let extra = if matches!(record.head, HeadApproval::Idle) {
+        Added::default()
+    } else {
+        let overlay = RowOverlay {
+            store: &*runs.store,
+            tenant,
+            rows: pending_rows,
+        };
+        runs.follower
+            .approval(
+                &overlay,
+                tenant,
+                next_attempt.id(),
+                ApprovalEvent::Closed,
+                now,
+            )
+            .await?
+    };
     let closed = Record {
         head: next,
         ..Record::default()
     };
-    row(key.to_owned(), revision, &closed).map(Some)
+    let closed_row = row(key.to_owned(), revision, &closed)?;
+    Ok(Some((key.to_owned(), closed_row, extra)))
 }
 
 fn push_verdict(verdicts: &mut Vec<StoredVerdict>, entry: StoredVerdict) {
@@ -237,7 +318,23 @@ impl Runs {
             record.asked_at = Some(now);
             record.request = Some(encoded.clone());
             let change = row(key.to_owned(), revision, &record)?;
-            match write_rows(&*self.store, tenant, Vec::new(), vec![change]).await {
+            let extra = self
+                .follower
+                .approval(
+                    &*self.store,
+                    tenant,
+                    attempt_id,
+                    ApprovalEvent::Waiting {
+                        approval_id: &approval_id,
+                        asked_at: now,
+                    },
+                    now,
+                )
+                .await?;
+            let mut checks = Vec::new();
+            let mut rows = vec![change];
+            merge_added(key, &mut checks, &mut rows, extra)?;
+            match write_rows(&*self.store, tenant, checks, rows).await {
                 Ok(()) => return Ok(Applied::Committed),
                 Err(StoreError::Conflict) => {}
                 Err(error) => return Err(error.into()),
@@ -253,6 +350,7 @@ impl Runs {
         attempt_id: &AttemptId,
         approval_id: ApprovalId,
         verdict: ApprovalVerdict,
+        now: u64,
     ) -> Result<Applied, ApprovalError> {
         let key = attempt_id.as_str();
         for _ in 0..MAX_CONFLICTS {
@@ -283,7 +381,22 @@ impl Runs {
                 .verdicts
                 .retain(|entry| entry.approval_id != approval_id.as_str());
             let change = row(key.to_owned(), revision, &record)?;
-            match write_rows(&*self.store, tenant, Vec::new(), vec![change]).await {
+            let extra = self
+                .follower
+                .approval(
+                    &*self.store,
+                    tenant,
+                    attempt_id,
+                    ApprovalEvent::ResolvedLocal {
+                        approval_id: &approval_id,
+                    },
+                    now,
+                )
+                .await?;
+            let mut checks = Vec::new();
+            let mut rows = vec![change];
+            merge_added(key, &mut checks, &mut rows, extra)?;
+            match write_rows(&*self.store, tenant, checks, rows).await {
                 Ok(()) => return Ok(Applied::Committed),
                 Err(StoreError::Conflict) => {}
                 Err(error) => return Err(error.into()),
@@ -293,7 +406,7 @@ impl Runs {
     }
 
     /// Commits the Host's decision for the waiting head approval and atomically enqueues
-    /// `Mail::Row` for delivery to the device via `byok_store::runs::tell`.
+    /// `Mail::Row` for delivery to the device via `byok_store::runs::tell_with`.
     pub async fn decide_approval(
         &self,
         tenant: &TenantId,
@@ -329,7 +442,7 @@ impl Runs {
             record.asked_at = None;
             record.request = None;
             let version = approval_id.as_str().to_owned();
-            let written = if send_verdict {
+            if send_verdict {
                 push_verdict(
                     &mut record.verdicts,
                     StoredVerdict {
@@ -338,18 +451,38 @@ impl Runs {
                         decided_at: now,
                     },
                 );
-                let change = row(key.to_owned(), revision, &record)?;
-                tell(
+            }
+            let change = row(key.to_owned(), revision, &record)?;
+            let extra = self
+                .follower
+                .approval(
+                    &*self.store,
+                    tenant,
+                    attempt_id,
+                    ApprovalEvent::Decided {
+                        approval_id: &approval_id,
+                    },
+                    now,
+                )
+                .await?;
+            let mut checks = Vec::new();
+            let mut extra_rows = Vec::new();
+            merge_added(key, &mut checks, &mut extra_rows, extra)?;
+            let written = if send_verdict {
+                tell_with(
                     &*self.store,
                     tenant,
                     attempt.installation(),
                     change,
                     version,
+                    checks,
+                    extra_rows,
                 )
                 .await
             } else {
-                let change = row(key.to_owned(), revision, &record)?;
-                write_rows(&*self.store, tenant, Vec::new(), vec![change]).await
+                let mut rows = vec![change];
+                rows.extend(extra_rows);
+                write_rows(&*self.store, tenant, checks, rows).await
             };
             match written {
                 Ok(()) => return Ok(Applied::Committed),

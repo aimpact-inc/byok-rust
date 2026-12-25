@@ -822,6 +822,167 @@ pub async fn a_row_with_its_message<S: RunStore + 'static>(open: impl AsyncFn() 
     assert_eq!(mail, [(1, told("1")), (2, told("3"))]);
 }
 
+/// `tell_with` commits the primary row, checks, extra rows, and `Mail::Row` together, or nothing.
+pub async fn a_row_with_checks_and_extra_rows<S: RunStore + 'static>(open: impl AsyncFn() -> S) {
+    let store = open().await;
+    let tenant = tenant("a");
+    let primary = |expected| RowChange {
+        area: "area".into(),
+        key: "primary".into(),
+        expected,
+        body: "primary-body".into(),
+        ..RowChange::default()
+    };
+    let extra = |key: &str, expected, body: &str| RowChange {
+        area: "other".into(),
+        key: key.into(),
+        expected,
+        body: body.into(),
+        ..RowChange::default()
+    };
+    let guard_check = |revision| {
+        vec![RowCheck {
+            area: "other".into(),
+            key: "guard".into(),
+            revision,
+        }]
+    };
+
+    // Unregistered installation rolls back primary row, extra rows, and mail.
+    assert!(matches!(
+        runs::tell_with(
+            &store,
+            &tenant,
+            &installation(),
+            primary(None),
+            "v1".into(),
+            Vec::new(),
+            vec![extra("side", None, "side-body")],
+        )
+        .await,
+        Err(StoreError::NotRegistered)
+    ));
+    assert_eq!(
+        store.load_row(&tenant, "area", "primary").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.load_row(&tenant, "other", "side").await.unwrap(),
+        None
+    );
+
+    register(&store, &tenant, &installation()).await;
+    write_rows(
+        &store,
+        &tenant,
+        Vec::new(),
+        vec![extra("guard", None, "g1")],
+    )
+    .await
+    .unwrap();
+
+    // Stale RowCheck rolls back primary row, extra rows, and mail.
+    assert!(matches!(
+        runs::tell_with(
+            &store,
+            &tenant,
+            &installation(),
+            primary(None),
+            "v1".into(),
+            guard_check(2),
+            vec![extra("side", None, "side-body")],
+        )
+        .await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(
+        store.load_row(&tenant, "area", "primary").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.load_row(&tenant, "other", "side").await.unwrap(),
+        None
+    );
+    assert_eq!(store.last_seq(&tenant, &installation()).await.unwrap(), 0);
+
+    // Extra row colliding with the primary row rolls back everything.
+    assert!(matches!(
+        runs::tell_with(
+            &store,
+            &tenant,
+            &installation(),
+            primary(None),
+            "v1".into(),
+            guard_check(1),
+            vec![primary(None)],
+        )
+        .await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(
+        store.load_row(&tenant, "area", "primary").await.unwrap(),
+        None
+    );
+    assert_eq!(store.last_seq(&tenant, &installation()).await.unwrap(), 0);
+
+    // Valid check + extra row commits atomically with one Mail::Row for the primary row.
+    runs::tell_with(
+        &store,
+        &tenant,
+        &installation(),
+        primary(None),
+        "v1".into(),
+        guard_check(1),
+        vec![extra("side", None, "side-body")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .load_row(&tenant, "area", "primary")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "primary-body"
+    );
+    assert_eq!(
+        store
+            .load_row(&tenant, "other", "side")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "side-body"
+    );
+    assert_eq!(
+        store
+            .load_row(&tenant, "other", "guard")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+    let mail = store
+        .deliveries(&tenant, &installation(), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        mail.into_iter()
+            .map(|it| (it.seq, it.mail))
+            .collect::<Vec<_>>(),
+        [(
+            1,
+            Mail::Row {
+                area: "area".into(),
+                key: "primary".into(),
+                version: "v1".into(),
+            },
+        )]
+    );
+}
+
 /// Many processes work for one installation at once, each on a queue of its own. A reader that goes
 /// on after the last message it saw must not miss one.
 pub async fn one_stream<S: RunStore + 'static>(open: impl AsyncFn() -> S) {

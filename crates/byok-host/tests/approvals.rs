@@ -16,18 +16,21 @@ use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_host::http::{Settings, Watch};
-use byok_host::runs::{ApprovalError, ApprovalVerdict, Runs};
+use byok_host::runs::{
+    Added, ApprovalError, ApprovalEvent, ApprovalVerdict, Followed, Follower, Runs,
+};
 use byok_kernel::approval::Refusal as ApprovalRefusal;
-use byok_kernel::{Executor, InstallationId};
+use byok_kernel::{AttemptId, Executor, InstallationId, TenantId};
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
     StillRunning, ToolCall, ToolGate, UserInput, Verdict as RuntimeVerdict,
 };
+use byok_store::runs::{RowChange, RowCheck, RunStore, write_rows};
 use byok_store::{
-    Applied, FileBlobs, PostgresStore, SqliteJournal, SqliteMailbox, SqliteProfileStore,
-    SqliteStore,
+    Applied, AttemptStore, FileBlobs, Mail, PostgresStore, SqliteJournal, SqliteMailbox,
+    SqliteProfileStore, SqliteStore, StoreError,
 };
 use byok_wire::v9::common::ClientVersion;
 use byok_wire::v9::conn::Inventory;
@@ -790,6 +793,11 @@ async fn real_byok_device_approval_round_trip_and_watch_wakeup() {
 const CHILD_DB: &str = "BYOK_TEST_APPROVAL_SQLITE_DIR";
 
 fn sqlite_host(dir: &Path) -> Host {
+    let store = Arc::new(SqliteStore::open(&dir.join("byok.sqlite")).unwrap());
+    sqlite_host_with(dir, store, Arc::new(byok_host::runs::Alone))
+}
+
+fn sqlite_host_with(dir: &Path, store: Arc<SqliteStore>, follower: Arc<dyn Follower>) -> Host {
     let mut host = Host::with(
         Arc::new(support::TestClock {
             now: std::sync::atomic::AtomicU64::new(START),
@@ -806,9 +814,10 @@ fn sqlite_host(dir: &Path) -> Host {
             ..Settings::default()
         },
     );
-    host.app.runs = Runs::alone(
-        Arc::new(SqliteStore::open(&dir.join("byok.sqlite")).unwrap()),
+    host.app.runs = Runs::new(
+        store,
         Arc::new(FileBlobs::open(&dir.join("blobs"), BLOBS).unwrap()),
+        follower,
     );
     host
 }
@@ -950,4 +959,411 @@ async fn approval_lifecycle_postgres() {
         ..Settings::default()
     };
     verify_core_lifecycle(&host).await;
+}
+
+struct RecordingApprovalFollower {
+    events: Mutex<Vec<String>>,
+    bump_seq_on_follow: bool,
+    inject_conflict_once: Mutex<Option<String>>,
+    fail_with_bad_row: Mutex<bool>,
+}
+
+impl RecordingApprovalFollower {
+    fn new(bump_seq_on_follow: bool) -> Self {
+        Self {
+            events: Mutex::default(),
+            bump_seq_on_follow,
+            inject_conflict_once: Mutex::default(),
+            fail_with_bad_row: Mutex::default(),
+        }
+    }
+
+    async fn bump_seq(
+        store: &dyn RunStore,
+        tenant: &TenantId,
+        key: &str,
+    ) -> Result<RowChange, StoreError> {
+        let current = store.load_row(tenant, "hook", key).await?;
+        let next = current
+            .as_ref()
+            .map_or(1, |row| row.value.parse::<u64>().unwrap() + 1);
+        Ok(RowChange {
+            area: "hook".into(),
+            key: key.into(),
+            expected: current.map(|row| row.revision),
+            body: next.to_string(),
+            ..RowChange::default()
+        })
+    }
+}
+
+#[async_trait]
+impl Follower for RecordingApprovalFollower {
+    async fn follow(&self, step: Followed<'_>) -> Result<Added, StoreError> {
+        if !self.bump_seq_on_follow {
+            return Ok(Added::default());
+        }
+        let closing = step
+            .change
+            .attempt
+            .as_ref()
+            .is_some_and(byok_kernel::approval::should_close);
+        if !closing {
+            return Ok(Added::default());
+        }
+        let row = Self::bump_seq(step.store, step.tenant, "seq").await?;
+        Ok(Added {
+            rows: vec![row],
+            ..Added::default()
+        })
+    }
+
+    async fn approval(
+        &self,
+        store: &dyn RunStore,
+        tenant: &TenantId,
+        attempt: &AttemptId,
+        event: ApprovalEvent<'_>,
+        now: u64,
+    ) -> Result<Added, StoreError> {
+        let (label, key) = match event {
+            ApprovalEvent::Waiting {
+                approval_id,
+                asked_at,
+            } => {
+                assert_eq!(asked_at, now);
+                (
+                    format!("{attempt}:waiting:{approval_id}"),
+                    format!("{attempt}:{approval_id}:waiting"),
+                )
+            }
+            ApprovalEvent::Decided { approval_id } => (
+                format!("{attempt}:decided:{approval_id}"),
+                format!("{attempt}:{approval_id}:decided"),
+            ),
+            ApprovalEvent::ResolvedLocal { approval_id } => (
+                format!("{attempt}:resolved:{approval_id}"),
+                format!("{attempt}:{approval_id}:resolved"),
+            ),
+            ApprovalEvent::Closed => (format!("{attempt}:closed"), format!("{attempt}:closed")),
+        };
+        if *self.fail_with_bad_row.lock().unwrap() {
+            return Ok(Added {
+                rows: vec![RowChange {
+                    area: "approvals".into(),
+                    key: attempt.as_str().into(),
+                    expected: None,
+                    body: "{}".into(),
+                    ..RowChange::default()
+                }],
+                ..Added::default()
+            });
+        }
+        self.events.lock().unwrap().push(label.clone());
+
+        let mut checks = Vec::new();
+        let mut rows = vec![
+            Self::bump_seq(store, tenant, "seq").await?,
+            RowChange {
+                area: "hook_event".into(),
+                key,
+                expected: None,
+                body: format!("{label}@{now}"),
+                ..RowChange::default()
+            },
+        ];
+        if let Some(guard) = store.load_row(tenant, "hook", "guard").await? {
+            checks.push(RowCheck {
+                area: "hook".into(),
+                key: "guard".into(),
+                revision: guard.revision,
+            });
+        }
+        let race_key = self
+            .inject_conflict_once
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|target| label.contains(target));
+        if let Some(target) = race_key {
+            let stale_seq = rows[0].clone();
+            let race = RowChange {
+                area: "hook".into(),
+                key: "race".into(),
+                expected: None,
+                body: target,
+                ..RowChange::default()
+            };
+            write_rows(store, tenant, Vec::new(), vec![stale_seq, race]).await?;
+            rows.push(RowChange {
+                area: "hook".into(),
+                key: "orphan".into(),
+                expected: None,
+                body: "must-roll-back".into(),
+                ..RowChange::default()
+            });
+        }
+        Ok(Added {
+            checks,
+            rows,
+            ..Added::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn approval_follower_commits_atomically_and_coalesces_on_close() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(SqliteStore::open(&dir.path().join("byok.sqlite")).unwrap());
+    let follower = Arc::new(RecordingApprovalFollower::new(true));
+    let host = sqlite_host_with(dir.path(), store.clone(), follower.clone());
+    let owner = tenant("a");
+
+    write_rows(
+        &*store,
+        &owner,
+        Vec::new(),
+        vec![RowChange {
+            area: "hook".into(),
+            key: "guard".into(),
+            expected: None,
+            body: "ok".into(),
+            ..RowChange::default()
+        }],
+    )
+    .await
+    .unwrap();
+
+    let dev = running_task(&host, "hook-run", 1).await;
+    let run = run_id("hook-run");
+    let task = attempt("hook-run.1");
+    let installation = InstallationId::new(&*dev.id).unwrap();
+
+    // Waiting + replay (replay must not invoke the follower again).
+    let ask1 = await_msg(3, "hook-run.1", "a1", "first");
+    assert_eq!(host.outcome_of(&dev, ask1.clone()).await, "accepted -");
+    assert_eq!(host.outcome_of(&dev, ask1).await, "duplicate -");
+
+    // Decided via tell_with + replay.
+    assert_eq!(
+        host.app
+            .runs
+            .decide_approval(&owner, &task, "a1", ApprovalVerdict::Approve, START + 10)
+            .await
+            .unwrap(),
+        Applied::Committed
+    );
+    assert_eq!(
+        host.app
+            .runs
+            .decide_approval(&owner, &task, "a1", ApprovalVerdict::Approve, START + 11)
+            .await
+            .unwrap(),
+        Applied::Replayed
+    );
+
+    // Waiting a2 + ResolvedLocal + replay.
+    assert_eq!(
+        host.outcome_of(&dev, await_msg(4, "hook-run.1", "a2", "second"))
+            .await,
+        "accepted -"
+    );
+    let resolve2 = resolved_msg(5, "hook-run.1", "a2", "reject");
+    assert_eq!(host.outcome_of(&dev, resolve2.clone()).await, "accepted -");
+    assert_eq!(host.outcome_of(&dev, resolve2).await, "duplicate -");
+
+    // Waiting a3 + cancel: both Follower::follow and Follower::approval(Closed) advance hook/seq
+    // in the same commit; RowOverlay coalesces them into a single revision bump.
+    assert_eq!(
+        host.outcome_of(&dev, await_msg(6, "hook-run.1", "a3", "third"))
+            .await,
+        "accepted -"
+    );
+    let before_close = store
+        .load_row(&owner, "hook", "seq")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before_close.value, "5");
+    host.app
+        .runs
+        .cancel(&owner, &run, "done".into(), START + 20)
+        .await
+        .unwrap();
+    let after_close = store
+        .load_row(&owner, "hook", "seq")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_close.value, "7");
+    assert_eq!(after_close.revision, before_close.revision + 1);
+
+    // Cancelling an attempt that never awaited an approval writes the tombstone without firing Closed.
+    let _empty = running_task(&host, "hook-empty", 2).await;
+    host.app
+        .runs
+        .cancel(&owner, &run_id("hook-empty"), "done".into(), START + 30)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        follower.events.lock().unwrap().clone(),
+        vec![
+            "hook-run.1:waiting:a1",
+            "hook-run.1:decided:a1",
+            "hook-run.1:waiting:a2",
+            "hook-run.1:resolved:a2",
+            "hook-run.1:waiting:a3",
+            "hook-run.1:closed",
+        ]
+    );
+    for event_key in [
+        "hook-run.1:a1:waiting",
+        "hook-run.1:a1:decided",
+        "hook-run.1:a2:resolved",
+        "hook-run.1:closed",
+    ] {
+        assert!(
+            store
+                .load_row(&owner, "hook_event", event_key)
+                .await
+                .unwrap()
+                .is_some(),
+            "missing hook_event/{event_key}"
+        );
+    }
+    let mail = store
+        .deliveries(&owner, &installation, 0, 10)
+        .await
+        .unwrap();
+    let row_mail: Vec<_> = mail
+        .into_iter()
+        .filter_map(|delivery| match delivery.mail {
+            Mail::Row { area, key, version } => Some((area, key, version)),
+            Mail::Attempt(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        row_mail,
+        [("approvals".into(), "hook-run.1".into(), "a1".into())]
+    );
+
+    // Hook attempting to overwrite the approvals row fails closed without committing or sending mail.
+    let bad_dev = running_task(&host, "hook-bad", 3).await;
+    let bad_installation = InstallationId::new(&*bad_dev.id).unwrap();
+    assert_eq!(
+        host.outcome_of(&bad_dev, await_msg(7, "hook-bad.1", "b1", "bad"))
+            .await,
+        "accepted -"
+    );
+    *follower.fail_with_bad_row.lock().unwrap() = true;
+    let err = host
+        .app
+        .runs
+        .decide_approval(
+            &owner,
+            &attempt("hook-bad.1"),
+            "b1",
+            ApprovalVerdict::Approve,
+            START + 40,
+        )
+        .await;
+    assert!(matches!(
+        err,
+        Err(ApprovalError::Store(StoreError::Backend(_)))
+    ));
+    assert_eq!(
+        host.app
+            .runs
+            .pending_approval(&owner, &run_id("hook-bad"))
+            .await
+            .unwrap()
+            .unwrap()
+            .approval_id
+            .as_str(),
+        "b1"
+    );
+    let bad_mail = store
+        .deliveries(&owner, &bad_installation, 0, 10)
+        .await
+        .unwrap();
+    assert!(
+        bad_mail
+            .iter()
+            .all(|delivery| matches!(delivery.mail, Mail::Attempt(_)))
+    );
+}
+
+#[tokio::test]
+async fn approval_follower_retries_on_conflict_without_orphans_or_duplicate_mail() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(SqliteStore::open(&dir.path().join("byok.sqlite")).unwrap());
+    let follower = Arc::new(RecordingApprovalFollower::new(false));
+    let host = sqlite_host_with(dir.path(), store.clone(), follower.clone());
+    let owner = tenant("a");
+
+    let dev = running_task(&host, "retry-run", 4).await;
+    let task = attempt("retry-run.1");
+    let installation = InstallationId::new(&*dev.id).unwrap();
+
+    assert_eq!(
+        host.outcome_of(&dev, await_msg(3, "retry-run.1", "r1", "run"))
+            .await,
+        "accepted -"
+    );
+    *follower.inject_conflict_once.lock().unwrap() = Some("decided:r1".into());
+    assert_eq!(
+        host.app
+            .runs
+            .decide_approval(&owner, &task, "r1", ApprovalVerdict::Approve, START + 10)
+            .await
+            .unwrap(),
+        Applied::Committed
+    );
+    assert_eq!(
+        follower.events.lock().unwrap().clone(),
+        vec![
+            "retry-run.1:waiting:r1",
+            "retry-run.1:decided:r1",
+            "retry-run.1:decided:r1",
+        ]
+    );
+    // First attempt rolled back: no orphan row and exactly one Mail::Row emitted.
+    assert_eq!(
+        store.load_row(&owner, "hook", "orphan").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .load_row(&owner, "hook", "race")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "decided:r1"
+    );
+    assert_eq!(
+        store
+            .load_row(&owner, "hook", "seq")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "3"
+    );
+    let mail = store
+        .deliveries(&owner, &installation, 0, 10)
+        .await
+        .unwrap();
+    let row_mail: Vec<_> = mail
+        .into_iter()
+        .filter_map(|delivery| match delivery.mail {
+            Mail::Row { area, key, version } => Some((area, key, version)),
+            Mail::Attempt(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        row_mail,
+        [("approvals".into(), "retry-run.1".into(), "r1".into())]
+    );
 }
