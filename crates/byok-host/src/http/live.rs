@@ -1,10 +1,11 @@
 //! What an agent does right now, for a product that looks at it.
 //!
-//! `task.progress` is not stored. A message goes to the [`Watch`]es of its run in the process that
-//! the device sent it to, and is gone when there are none. A process that hears nothing from the
-//! device still shows every state of the run, at most [`LOOK_MS`] late, but no progress. A
-//! deployment with several processes sends the devices and the product of one tenant to the same
-//! one if it wants progress.
+//! `task.progress` is not stored in the database. Each message goes to the [`Watch`]es of its run
+//! in the process that received it and into a bounded in-memory snapshot keyed by
+//! `(TenantId, RunId)` for a single active [`AttemptId`]. The snapshot is non-durable across Host
+//! restarts or switches to another process; a process that hears nothing from the device still
+//! shows every stored state of the run, at most [`LOOK_MS`] late, and clients resync from
+//! [`Seen::Run`] and product `Views`.
 
 use super::answer::{Answer, Chunks, Stop, events, internal, refuse};
 use super::limits::{Open, Place, lock};
@@ -15,13 +16,16 @@ use byok_kernel::{AttemptId, RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{News, RunStore};
 use byok_wire::v9::Payload;
+use byok_wire::v9::event::{
+    AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, is_readable_todo_result,
+};
 use byok_wire::v9::lifecycle::Progress;
 use bytes::Bytes;
 use http::request::Parts;
 use http::{Response, StatusCode};
 use percent_encoding::percent_decode_str;
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
@@ -29,6 +33,10 @@ use std::task::{Poll, Waker};
 
 /// What one slow reader may keep in memory, as bytes of the wire.
 const WAITING_BYTES: usize = 1024 * 1024;
+/// Maximum recent steps kept per active attempt snapshot.
+const MAX_ATTEMPT_STEPS: usize = 16;
+/// Maximum wire bytes kept per active attempt snapshot, including any retained `todo_progress`.
+const MAX_ATTEMPT_BYTES: usize = 64 * 1024;
 /// How long a change of the run by another process can stay unseen.
 const LOOK_MS: u64 = 5_000;
 /// How long a stream goes on after the product ended its login.
@@ -37,11 +45,40 @@ const LOGIN_MS: u64 = 30_000;
 /// can cut a connection that it thinks is dead.
 const BEAT_MS: u64 = 15_000;
 
-/// The runs that somebody looks at in this process.
-#[derive(Clone, Default)]
-pub struct Live(Arc<Mutex<Watched>>);
+/// The runs that somebody looks at in this process, plus bounded progress snapshots.
+#[derive(Clone)]
+pub struct Live(Arc<Mutex<State>>);
 
-type Watched = HashMap<(TenantId, RunId), Vec<Arc<Mutex<Waiting>>>>;
+impl Default for Live {
+    fn default() -> Self {
+        Self::with_snapshot_bytes(Self::DEFAULT_SNAPSHOT_BYTES)
+    }
+}
+
+struct State {
+    watched: HashMap<(TenantId, RunId), Vec<Arc<Mutex<Waiting>>>>,
+    snapshots: Snapshots,
+}
+
+struct Snapshots {
+    limit: usize,
+    bytes: usize,
+    next_order: u64,
+    by_run: HashMap<(TenantId, RunId), AttemptSnapshot>,
+    lru: BTreeMap<u64, (TenantId, RunId)>,
+}
+
+struct AttemptSnapshot {
+    attempt: AttemptId,
+    order: u64,
+    ring: VecDeque<(usize, Arc<Step>)>,
+    ring_bytes: usize,
+    /// Steps required to reproduce the latest readable harness todo result (one step, or a
+    /// `[ToolUse, ToolResult]` pair when split across consecutive steps in the ring).
+    latest_todo: Vec<(usize, Arc<Step>)>,
+    dropped: u64,
+    last_seq: Option<i64>,
+}
 
 /// What one reader has not taken yet.
 #[derive(Default)]
@@ -81,13 +118,24 @@ impl fmt::Debug for Live {
 }
 
 impl Live {
-    fn tell(&self, tenant: &TenantId, run: &RunId, mut news: impl FnMut(&mut Waiting)) {
-        let watched = lock(&self.0);
-        for waiting in watched
-            .get(&(tenant.clone(), run.clone()))
-            .into_iter()
-            .flatten()
-        {
+    /// Default process-wide byte budget for in-memory progress snapshots.
+    pub const DEFAULT_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Builds a [`Live`] hub with the given process-wide snapshot byte cap.
+    pub fn with_snapshot_bytes(bytes: usize) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            watched: HashMap::new(),
+            snapshots: Snapshots::new(bytes),
+        })))
+    }
+
+    pub(super) fn set_snapshot_bytes(&self, bytes: usize) {
+        let mut state = lock(&self.0);
+        state.snapshots.set_limit(bytes);
+    }
+
+    fn tell(state: &State, key: &(TenantId, RunId), mut news: impl FnMut(&mut Waiting)) {
+        for waiting in state.watched.get(key).into_iter().flatten() {
             let mut waiting = lock(waiting);
             news(&mut waiting);
             if let Some(waker) = waiting.waker.take() {
@@ -97,14 +145,281 @@ impl Live {
     }
 
     pub(super) fn changed(&self, tenant: &TenantId, run: &RunId) {
-        self.tell(tenant, run, |waiting| waiting.changed = true);
+        let key = (tenant.clone(), run.clone());
+        let state = lock(&self.0);
+        Self::tell(&state, &key, |waiting| waiting.changed = true);
     }
 
     /// `size` is the length of the message on the wire.
     pub(super) fn step(&self, tenant: &TenantId, run: &RunId, step: Step, size: usize) {
+        let key = (tenant.clone(), run.clone());
         let step = Arc::new(step);
-        self.tell(tenant, run, |waiting| waiting.push(size, &step));
+        let mut state = lock(&self.0);
+        state.snapshots.record(key.clone(), size, &step);
+        Self::tell(&state, &key, |waiting| waiting.push(size, &step));
     }
+}
+
+impl Snapshots {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            bytes: 0,
+            next_order: 0,
+            by_run: HashMap::new(),
+            lru: BTreeMap::new(),
+        }
+    }
+
+    fn set_limit(&mut self, limit: usize) {
+        if self.limit == limit {
+            return;
+        }
+        self.limit = limit;
+        self.evict_to_limit();
+    }
+
+    fn get(&self, key: &(TenantId, RunId)) -> Option<&AttemptSnapshot> {
+        self.by_run.get(key)
+    }
+
+    fn remove(&mut self, key: &(TenantId, RunId)) {
+        if let Some(removed) = self.by_run.remove(key) {
+            self.lru.remove(&removed.order);
+            self.bytes -= removed.bytes();
+        }
+    }
+
+    fn evict_to_limit(&mut self) {
+        while self.bytes > self.limit {
+            let Some((_, oldest)) = self.lru.pop_first() else {
+                break;
+            };
+            if let Some(removed) = self.by_run.remove(&oldest) {
+                self.bytes -= removed.bytes();
+            }
+        }
+    }
+
+    fn evict_for_run(&mut self, key: &(TenantId, RunId), run: &Run) {
+        if run.conclusion().is_some() {
+            self.remove(key);
+            return;
+        }
+        // Only evict attempts recorded in `run.attempts()` so a lagging store read never drops a
+        // newer retry's snapshot.
+        let stale = self.by_run.get(key).is_some_and(|snapshot| {
+            run.attempt().as_ref() != Some(&snapshot.attempt)
+                && run.attempts().any(|id| id == snapshot.attempt)
+        });
+        if stale {
+            self.remove(key);
+        }
+    }
+
+    fn take_order(&mut self) -> u64 {
+        let order = self.next_order;
+        self.next_order += 1;
+        order
+    }
+
+    fn record(&mut self, key: (TenantId, RunId), size: usize, step: &Arc<Step>) {
+        if self.limit == 0 {
+            self.remove(&key);
+            return;
+        }
+        let existing = self.by_run.remove(&key);
+        let (mut snapshot, prev_order) = match existing {
+            Some(previous) => {
+                self.lru.remove(&previous.order);
+                self.bytes -= previous.bytes();
+                if previous.attempt == step.attempt {
+                    let order = previous.order;
+                    (previous, Some(order))
+                } else {
+                    (AttemptSnapshot::new(step.attempt.clone()), None)
+                }
+            }
+            None => (AttemptSnapshot::new(step.attempt.clone()), None),
+        };
+        let accepted = snapshot.push(size, step, self.limit);
+        if snapshot.is_empty() {
+            return;
+        }
+        let order = if accepted {
+            self.take_order()
+        } else {
+            prev_order.unwrap_or_else(|| self.take_order())
+        };
+        snapshot.order = order;
+        self.bytes += snapshot.bytes();
+        self.lru.insert(order, key.clone());
+        self.by_run.insert(key, snapshot);
+        self.evict_to_limit();
+    }
+}
+
+impl AttemptSnapshot {
+    fn new(attempt: AttemptId) -> Self {
+        Self {
+            attempt,
+            order: 0,
+            ring: VecDeque::new(),
+            ring_bytes: 0,
+            latest_todo: Vec::new(),
+            dropped: 0,
+            last_seq: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ring.is_empty() && self.latest_todo.is_empty()
+    }
+
+    fn todo_extra_bytes(&self) -> usize {
+        let first_ring = self.ring.front().map(|(_, step)| step.number());
+        self.latest_todo
+            .iter()
+            .filter(|(_, step)| first_ring.is_none_or(|first| step.number() < first))
+            .map(|(size, _)| *size)
+            .sum()
+    }
+
+    fn bytes(&self) -> usize {
+        self.ring_bytes + self.todo_extra_bytes()
+    }
+
+    fn push(&mut self, size: usize, step: &Arc<Step>, global_limit: usize) -> bool {
+        let number = step.number();
+        if self.last_seq.is_some_and(|last| number <= last) {
+            return false;
+        }
+        let budget = MAX_ATTEMPT_BYTES.min(global_limit);
+        if let Some(candidate) = latest_todo_in_step(&self.ring, size, step) {
+            let candidate_bytes = candidate
+                .iter()
+                .try_fold(0usize, |acc, (bytes, _)| acc.checked_add(*bytes));
+            if candidate_bytes.is_some_and(|total| total <= budget) {
+                self.latest_todo = candidate;
+            } else {
+                // Avoid retaining a superseded todo snapshot when the newer one exceeds budget.
+                self.latest_todo.clear();
+            }
+        }
+        self.last_seq = Some(number);
+        self.ring.push_back((size, step.clone()));
+        self.ring_bytes = self.ring_bytes.saturating_add(size);
+        while self.ring.len() > MAX_ATTEMPT_STEPS || self.bytes() > budget {
+            let Some((removed, _)) = self.ring.pop_front() else {
+                break;
+            };
+            self.ring_bytes -= removed;
+            self.dropped += 1;
+        }
+        true
+    }
+
+    fn seed(&self, waiting: &mut Waiting) {
+        let first_ring = self.ring.front().map(|(_, step)| step.number());
+        for (size, step) in &self.latest_todo {
+            if first_ring.is_none_or(|first| step.number() < first) {
+                waiting.messages.push_back((*size, step.clone()));
+                waiting.bytes += *size;
+            }
+        }
+        for (size, step) in &self.ring {
+            waiting.messages.push_back((*size, step.clone()));
+            waiting.bytes += *size;
+        }
+        waiting.missed = self.dropped;
+        waiting.last = self.last_seq.map(|seq| (self.attempt.clone(), seq));
+    }
+}
+
+type TodoOrigin<'a> = Option<&'a (usize, Arc<Step>)>;
+type PendingTodo<'a> = HashMap<&'a str, (TodoOrigin<'a>, &'a AgentEvent)>;
+
+fn latest_todo_in_step(
+    ring: &VecDeque<(usize, Arc<Step>)>,
+    size: usize,
+    step: &Arc<Step>,
+) -> Option<Vec<(usize, Arc<Step>)>> {
+    // I10: never inspect sealed progress payloads.
+    let Progress::Plain(plain) = &step.progress else {
+        return None;
+    };
+    let mut pending_by_id: PendingTodo<'_> = HashMap::new();
+    let mut last_unnamed: PendingTodo<'_> = HashMap::new();
+    for entry in ring {
+        if let Progress::Plain(prior) = &entry.1.progress {
+            scan_todo_events(
+                Some(entry),
+                &prior.events,
+                &mut pending_by_id,
+                &mut last_unnamed,
+            );
+        }
+    }
+    let found = scan_todo_events(None, &plain.events, &mut pending_by_id, &mut last_unnamed)?;
+    let mut retained = Vec::with_capacity(2);
+    if let Some(use_entry) = found {
+        retained.push((use_entry.0, use_entry.1.clone()));
+    }
+    retained.push((size, step.clone()));
+    Some(retained)
+}
+
+fn scan_todo_events<'a>(
+    origin: TodoOrigin<'a>,
+    events: &'a [ReceivedEvent],
+    pending_by_id: &mut PendingTodo<'a>,
+    last_unnamed: &mut PendingTodo<'a>,
+) -> Option<TodoOrigin<'a>> {
+    let mut latest = None;
+    for received in events {
+        let ReceivedEvent::Known(event) = received else {
+            continue;
+        };
+        match event.as_ref() {
+            AgentEvent::ToolUse {
+                tool, tool_call_id, ..
+            } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
+                if let Some(id) = tool_call_id.as_ref() {
+                    pending_by_id.insert(id.as_str(), (origin, event.as_ref()));
+                } else {
+                    last_unnamed.insert(tool.as_str(), (origin, event.as_ref()));
+                }
+            }
+            AgentEvent::ToolResult {
+                tool, tool_call_id, ..
+            } if HARNESS_TODO_TOOLS.contains(&tool.as_str()) => {
+                let matched = tool_call_id
+                    .as_ref()
+                    .and_then(|id| pending_by_id.remove(id.as_str()))
+                    .or_else(|| last_unnamed.remove(tool.as_str()));
+                let matched_event = matched.map(|(_, use_event)| use_event);
+                if is_readable_todo_result(event.as_ref(), matched_event) {
+                    let prior_use = if tool == "todo" {
+                        None
+                    } else {
+                        matched.and_then(|(use_origin, _)| use_origin)
+                    };
+                    latest = Some(prior_use);
+                }
+            }
+            AgentEvent::Progress { .. }
+            | AgentEvent::ToolUse { .. }
+            | AgentEvent::ToolResult { .. }
+            | AgentEvent::Artifact { .. }
+            | AgentEvent::TurnEnd {}
+            | AgentEvent::ServiceTier { .. }
+            | AgentEvent::Error { .. }
+            | AgentEvent::SubagentStart { .. }
+            | AgentEvent::SubagentEnd { .. }
+            | AgentEvent::Usage { .. } => {}
+        }
+    }
+    latest
 }
 
 impl Waiting {
@@ -144,12 +459,14 @@ pub enum Seen {
     /// left out. The end of the run comes after all of its progress, and nothing follows it.
     Run(Box<Run>),
     Step(Arc<Step>),
-    /// So many older messages were dropped here, because the reader is slower than the device.
+    /// So many older messages were dropped here, because the reader is slower than the device or
+    /// because the snapshot ring evicted them.
     Missed(u64),
 }
 
 /// The state of one run and what its agent does, until the run ends. After an interruption, a new
-/// one starts with the stored state and goes on from there.
+/// one starts with the stored state, replays any cached snapshot for the active attempt, and goes
+/// on from there.
 pub struct Watch {
     store: Arc<dyn RunStore>,
     environment: Arc<dyn Environment>,
@@ -186,11 +503,11 @@ impl fmt::Debug for Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let mut watched = lock(&self.live.0);
-        if let Some(watches) = watched.get_mut(&self.key) {
+        let mut state = lock(&self.live.0);
+        if let Some(watches) = state.watched.get_mut(&self.key) {
             watches.retain(|waiting| !Arc::ptr_eq(waiting, &self.waiting));
             if watches.is_empty() {
-                watched.remove(&self.key);
+                state.watched.remove(&self.key);
             }
         }
     }
@@ -240,6 +557,9 @@ impl Watch {
         if let Some(run) = read.filter(|run| *run != self.run) {
             self.run = run;
             self.shown = Shown::Before;
+            lock(&self.live.0)
+                .snapshots
+                .evict_for_run(&self.key, &self.run);
         }
         let environment = self.environment.clone();
         let sleep = Box::pin(async move { environment.sleep(LOOK_MS).await });
@@ -282,12 +602,21 @@ impl App {
         };
         let key = (tenant.clone(), run.id().clone());
         let waiting = Arc::<Mutex<Waiting>>::default();
-        let mut watched = lock(&self.live.0);
-        watched
+        let mut state = lock(&self.live.0);
+        state.snapshots.set_limit(self.settings.live_snapshot_bytes);
+        state.snapshots.evict_for_run(&key, &run);
+        if let Some(attempt) = run.attempt()
+            && let Some(snapshot) = state.snapshots.get(&key)
+            && snapshot.attempt == attempt
+        {
+            snapshot.seed(&mut lock(&waiting));
+        }
+        state
+            .watched
             .entry(key.clone())
             .or_default()
             .push(waiting.clone());
-        drop(watched);
+        drop(state);
         Ok(Some(Watch {
             store: self.runs.store.clone(),
             environment: self.environment.clone(),

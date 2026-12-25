@@ -5,6 +5,7 @@
 //! same commit. It performs no I/O and reads no clock, environment or random source, so the same
 //! code runs in a daemon, in a server and in a Cloudflare Worker.
 
+pub mod approval;
 pub mod attempt;
 pub mod device;
 mod ids;

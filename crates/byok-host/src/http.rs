@@ -112,6 +112,8 @@ pub struct Settings {
     pub uploads_per_device: u32,
     /// At once, over HTTP.
     pub watches_per_tenant: u32,
+    /// Process-wide byte cap for in-memory progress snapshots replayed to reconnecting watches.
+    pub live_snapshot_bytes: usize,
 }
 
 impl Default for Settings {
@@ -123,6 +125,7 @@ impl Default for Settings {
             logins_per_minute: 60,
             uploads_per_device: 32,
             watches_per_tenant: 100,
+            live_snapshot_bytes: Live::DEFAULT_SNAPSHOT_BYTES,
         }
     }
 }
@@ -153,6 +156,8 @@ const SMALL_BODY: usize = 16 * 1024;
 
 impl App {
     pub async fn handle<B: Body>(&self, request: Request<B>) -> Response<Answer> {
+        self.live
+            .set_snapshot_bytes(self.settings.live_snapshot_bytes);
         let (mut parts, body) = request.into_parts();
         // The login of the product reads these parts, and may print them.
         for name in [header::AUTHORIZATION, header::COOKIE] {
