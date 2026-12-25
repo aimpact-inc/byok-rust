@@ -412,6 +412,14 @@ impl Follower for Ear {
 
 #[async_trait]
 impl Listener for Ear {
+    async fn lead_answer(
+        &self,
+        ended: Ended<'_>,
+        made: &[Row],
+    ) -> Result<store::LeadAnswer, StoreError> {
+        self.product.lead_answer(ended, made).await
+    }
+
     async fn heard(&self, ended: Ended<'_>) -> Result<Option<Heard>, StoreError> {
         match ended.step.said {
             Some(Payload::TaskComplete(complete)) => match &**complete {
