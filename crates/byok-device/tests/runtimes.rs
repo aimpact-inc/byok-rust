@@ -195,6 +195,7 @@ fn launch() -> Launch {
         skills: Vec::new(),
         search: None,
         search_keys: byok_runtime::SearchKeys::default(),
+        prepared: None,
     }
 }
 

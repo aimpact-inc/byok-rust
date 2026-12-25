@@ -299,7 +299,10 @@ fn push_wire_tool_events(
                     spill: None,
                 });
             }
-            Event::Text { .. } | Event::Usage { .. } | Event::TurnEnded(_) => {}
+            Event::Text { .. }
+            | Event::Usage { .. }
+            | Event::RateLimits(_)
+            | Event::TurnEnded(_) => {}
         }
     }
 }

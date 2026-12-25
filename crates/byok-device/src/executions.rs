@@ -298,7 +298,7 @@ pub trait Outbox: Send + Sync {
     fn send(&self, attempt: &AttemptId, outgoing: Outgoing);
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Outgoing {
     Execution {
         message: Message,
@@ -1453,14 +1453,15 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
                 }
             }
             Event::ToolStarted { .. } | Event::ToolEnded { .. } => lock(&turn).reply.clear(),
-            Event::TurnEnded(_) => {}
+            Event::RateLimits(_) | Event::TurnEnded(_) => {}
         }
         let end = match &event {
             Event::TurnEnded(end) => Some(end.clone()),
             Event::Text { .. }
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
-            | Event::Usage { .. } => None,
+            | Event::Usage { .. }
+            | Event::RateLimits(_) => None,
         };
         // After the report the Host has no use for it.
         if !*ended.borrow() {
@@ -1553,7 +1554,7 @@ fn weight(event: &Event) -> usize {
             Event::Text { delta } => delta.len(),
             Event::ToolStarted { input, .. } => tool(input),
             Event::ToolEnded { output, .. } => tool(output),
-            Event::Usage { .. } | Event::TurnEnded(_) => 0,
+            Event::Usage { .. } | Event::RateLimits(_) | Event::TurnEnded(_) => 0,
         }
 }
 

@@ -954,6 +954,7 @@ mod tests {
                 skills: Vec::new(),
                 search: None,
                 search_keys: byok_runtime::SearchKeys::default(),
+                prepared: None,
             };
             let records = tempfile::tempdir().unwrap();
             let trees = Arc::new(ProcessTrees::open(records.path()).unwrap());

@@ -29,6 +29,7 @@ fn launch() -> Launch {
         skills: Vec::new(),
         search: None,
         search_keys: SearchKeys::default(),
+        prepared: None,
     }
 }
 
@@ -414,4 +415,100 @@ fn search_policy_host_fallback_and_query_validation() {
         .validate()
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
+    use byok_runtime::pipe::{ToDevice, ToWorker, encode};
+    use byok_runtime::{
+        Event, PrepareInput, PreparedHistoryMessage, PreparedLaunch, PreparedOutput, PreparedRole,
+        Protocol, RateLimitWindow, RateLimits,
+    };
+    use std::collections::BTreeMap;
+
+    let runtime = ScriptedRuntime::plain();
+    let mut prepared_launch = launch();
+    prepared_launch.prepared = Some(PreparedLaunch {
+        session_id: "sess-1".into(),
+        history: vec![PreparedHistoryMessage {
+            role: PreparedRole::User,
+            text: "hi".into(),
+        }],
+        expected_request_body_sha256: "a".repeat(64),
+        hide_built_in_tools: true,
+    });
+    assert_eq!(
+        open(&runtime, prepared_launch).await.unwrap_err(),
+        OpenError::Unsupported("prepare_input".into())
+    );
+
+    let input = PrepareInput {
+        cwd: "/work".into(),
+        scratch: "/scratch".into(),
+        records: "/records".into(),
+        env: BTreeMap::new(),
+        executable: Some("/bin/pi-runtime".into()),
+        instructions: Some("sys".into()),
+        provider: Provider {
+            protocol: Protocol::OpenAiChat,
+            vendor: None,
+            plan: None,
+            base_url: "https://api.example/v1".into(),
+            model: "model-x".into(),
+            context_tokens: 128_000,
+            output_tokens: 4_096,
+            cache_retention: None,
+            allow_lan_http: false,
+            ca_cert_path: None,
+            headers: BTreeMap::new(),
+        },
+        mcp_servers: Vec::new(),
+        images: false,
+        session_id: "sess-1".into(),
+        history: vec![PreparedHistoryMessage {
+            role: PreparedRole::Assistant,
+            text: "prev".into(),
+        }],
+        prompt: "next".into(),
+        hide_built_in_tools: true,
+    };
+    assert_eq!(
+        runtime.prepare(input.clone()).await.unwrap_err(),
+        OpenError::Unsupported("prepare_input".into())
+    );
+    let encoded_req = encode(&ToWorker::Prepare(Box::new(input))).unwrap();
+    let decoded_req: ToWorker = serde_json::from_slice(&encoded_req[4..]).unwrap();
+    assert!(matches!(decoded_req, ToWorker::Prepare(_)));
+
+    let output = PreparedOutput {
+        runtime_name: "pi-runtime".into(),
+        runtime_version: "0.1.2".into(),
+        runtime_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+        body_sha256: "b".repeat(64),
+        body_bytes: 256,
+        tool_definitions_json: "[]".into(),
+        tool_names: Vec::new(),
+    };
+    let encoded_res = encode(&ToDevice::Prepared(output.clone())).unwrap();
+    let decoded_res: ToDevice = serde_json::from_slice(&encoded_res[4..]).unwrap();
+    assert!(matches!(decoded_res, ToDevice::Prepared(got) if got == output));
+
+    let empty = RateLimits::default();
+    assert!(empty.is_empty());
+    let populated = RateLimits {
+        requests: Some(RateLimitWindow {
+            limit: Some(100),
+            remaining: Some(0),
+            reset_at: Some("2027-01-01T00:00:00Z".into()),
+            reset_after_seconds: Some(12.5),
+        }),
+        ..RateLimits::default()
+    };
+    assert!(!populated.is_empty());
+    let encoded_ev = encode(&ToDevice::Event(Event::RateLimits(Box::new(
+        populated.clone(),
+    ))))
+    .unwrap();
+    let decoded_ev: ToDevice = serde_json::from_slice(&encoded_ev[4..]).unwrap();
+    assert!(matches!(decoded_ev, ToDevice::Event(Event::RateLimits(got)) if *got == populated));
 }

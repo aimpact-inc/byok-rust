@@ -42,7 +42,7 @@ pub mod testing;
 
 #[cfg(feature = "files")]
 pub use file_blobs::FileBlobs;
-pub use journal::{Entry, Journal};
+pub use journal::{Entry, Journal, PreparationEntry};
 pub use mailbox::{Letter, Mailbox, Waiting};
 pub use members::MemberStore;
 #[cfg(feature = "postgres")]

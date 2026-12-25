@@ -647,6 +647,7 @@ impl SubagentRunner {
             Event::Text { .. }
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
+            | Event::RateLimits(_)
             | Event::TurnEnded(_) => {}
         }
     }
@@ -1164,6 +1165,7 @@ impl SubagentRunner {
                     Some(Event::ToolStarted { .. } | Event::ToolEnded { .. }) => {
                         final_text.clear();
                     }
+                    Some(Event::RateLimits(_)) => {}
                     Some(Event::TurnEnded(end)) => break end,
                     None => {
                         break TurnEnd::Failed {
@@ -1578,6 +1580,7 @@ mod tests {
             skills: Vec::new(),
             search: None,
             search_keys: SearchKeys::default(),
+            prepared: None,
         };
         let parent_tools = Tools::open(&launch, trees.clone()).unwrap();
         let runner = SubagentRunner::new(SubagentConfig {

@@ -298,6 +298,18 @@ async fn session(
             }
             return Ok(());
         }
+        Some(ToWorker::Prepare(_)) => {
+            let redactor = Redactor::new(None, &[]);
+            send(
+                out,
+                ToDevice::Refused(refusal(
+                    OpenError::Unsupported("prepare_input".into()),
+                    &redactor,
+                )),
+            )
+            .await;
+            return Ok(());
+        }
         Some(_) => return Err(PipeError::Unexpected("the launch comes first")),
     };
     let provider_key = if launch.provider_key {
@@ -356,6 +368,7 @@ async fn session(
             skills: launch.skills,
             search: launch.search,
             search_keys,
+            prepared: launch.prepared,
         };
         if is_probe {
             let found = byok_runtime::probe(&*runtime, launch).await;
@@ -432,6 +445,7 @@ async fn session(
                 | ToWorker::ListModels { .. }
                 | ToWorker::AccountStatus { .. }
                 | ToWorker::AccountUsage { .. }
+                | ToWorker::Prepare(_)
                 | ToWorker::Key(_)
                 | ToWorker::SearchKeys(_),
             ) => {
@@ -488,6 +502,7 @@ fn probe_launch(cwd: std::ffi::OsString, executable: Option<std::ffi::OsString>)
         skills: Vec::new(),
         search: None,
         search_keys: byok_runtime::SearchKeys::default(),
+        prepared: None,
     }
 }
 

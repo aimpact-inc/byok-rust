@@ -128,6 +128,47 @@ impl Journal for Disk {
     async fn keep_session_tools(&self, session: &str, tools: &Digest) -> Result<(), StoreError> {
         self.journal.keep_session_tools(session, tools).await
     }
+
+    async fn preparations(
+        &self,
+    ) -> Result<Vec<byok_kernel::preparation::PreparationRecord>, StoreError> {
+        self.journal.preparations().await
+    }
+
+    async fn load_preparation(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<byok_store::PreparationEntry>, StoreError> {
+        self.journal.load_preparation(request_id).await
+    }
+
+    async fn load_preparation_by_reference(
+        &self,
+        reference: &str,
+    ) -> Result<Option<byok_store::PreparationEntry>, StoreError> {
+        self.journal.load_preparation_by_reference(reference).await
+    }
+
+    async fn commit_preparation(
+        &self,
+        entry: &byok_store::PreparationEntry,
+    ) -> Result<(), StoreError> {
+        self.journal.commit_preparation(entry).await
+    }
+
+    async fn remove_preparations(&self, request_ids: &[String]) -> Result<(), StoreError> {
+        self.journal.remove_preparations(request_ids).await
+    }
+
+    async fn commit_with_preparation(
+        &self,
+        execution: &Entry,
+        preparation: &byok_store::PreparationEntry,
+    ) -> Result<(), StoreError> {
+        self.journal
+            .commit_with_preparation(execution, preparation)
+            .await
+    }
 }
 
 #[derive(Debug)]
