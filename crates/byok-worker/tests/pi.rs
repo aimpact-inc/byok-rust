@@ -522,7 +522,7 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
     let launch = rig.launch();
     let runtime = rig.runtime(&launch).await;
     let found = probe(&runtime, launch.clone()).await.unwrap();
-    assert_eq!(found.version.as_deref(), Some("0.1.1"));
+    assert_eq!(found.version.as_deref(), Some("0.1.2"));
 
     let tampered = rig.stage.path("pi-tampered");
     fs::copy(launch.executable.as_ref().unwrap(), &tampered).unwrap();
