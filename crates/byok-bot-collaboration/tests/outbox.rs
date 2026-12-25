@@ -667,6 +667,7 @@ async fn card_approval_immediately_resolves_outbox_and_supersedes_unsent_deliver
             routine: false,
             title: Title::new("Mail").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         }),
         NOW,
     )
@@ -944,6 +945,7 @@ async fn blocked_idempotency_set_limits_cancel_and_review_later_wake() {
             routine: false,
             title: Title::new("Work").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         }),
         NOW,
     )
@@ -1131,6 +1133,7 @@ async fn blocked_idempotency_set_limits_cancel_and_review_later_wake() {
             routine: false,
             title: Title::new("Review").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         }),
         NOW + 20,
     )
