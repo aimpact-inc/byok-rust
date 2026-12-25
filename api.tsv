@@ -2706,6 +2706,7 @@ byok-device	byok_device::toolsets::BadToolset::Id	variant	Id	pub byok_device::to
 byok-device	byok_device::toolsets::BadToolset::Path	variant	Path	pub byok_device::toolsets::BadToolset::Path(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::BadToolset::Remote	variant	Remote	pub byok_device::toolsets::BadToolset::Remote(alloc::string::String)	all	-
 byok-device	byok_device::toolsets::BadToolset::Server	variant	Server	pub byok_device::toolsets::BadToolset::Server(alloc::string::String)	all	-
+byok-device	byok_device::toolsets::BadToolset::StdioNotEnabled	variant	StdioNotEnabled	pub byok_device::toolsets::BadToolset::StdioNotEnabled	all	-
 byok-device	byok_device::toolsets::HostTools	struct	HostTools	pub struct byok_device::toolsets::HostTools	all	-
 byok-device	byok_device::toolsets::RemoteTaskTools	struct	RemoteTaskTools	pub struct byok_device::toolsets::RemoteTaskTools	all	-
 byok-device	byok_device::toolsets::RemoteTaskTools::close	method	close	pub async fn byok_device::toolsets::RemoteTaskTools::close(&self)	all	-
@@ -2739,7 +2740,7 @@ byok-device	byok_device::toolsets::Toolset::path	field	path	pub byok_device::too
 byok-device	byok_device::toolsets::Toolsets	struct	Toolsets	pub struct byok_device::toolsets::Toolsets(_)	all	-
 byok-device	byok_device::toolsets::Toolsets::active_ids	method	active_ids	pub fn byok_device::toolsets::Toolsets::active_ids(&self) -> core::result::Result<byok_wire::v9::common::ConfiguredToolsets, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::add_remote	method	add_remote	pub fn byok_device::toolsets::Toolsets::add_remote(&self, byok_device::gateway::RemoteMcpStore, byok_device::toolsets::RemoteToolset) -> core::result::Result<byok_wire::v9::common::ConfiguredToolsets, byok_device::toolsets::BadToolset>	all	-
-byok-device	byok_device::toolsets::Toolsets::add_stdio	method	add_stdio	pub fn byok_device::toolsets::Toolsets::add_stdio(&self, &byok_device::home::Homes, byok_device::toolsets::StdioToolset) -> core::result::Result<byok_wire::v9::common::ConfiguredToolsets, byok_device::toolsets::BadToolset>	all	-
+byok-device	byok_device::toolsets::Toolsets::add_stdio	method	add_stdio	pub fn byok_device::toolsets::Toolsets::add_stdio(&self, byok_device::toolsets::StdioToolset) -> core::result::Result<byok_wire::v9::common::ConfiguredToolsets, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::ids	method	ids	pub fn byok_device::toolsets::Toolsets::ids(&self) -> byok_wire::v9::common::ConfiguredToolsets	all	-
 byok-device	byok_device::toolsets::Toolsets::new	method	new	pub fn byok_device::toolsets::Toolsets::new(byok_device::assertions::Assertions, alloc::vec::Vec<byok_device::toolsets::Toolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::plugins	method	plugins	pub fn byok_device::toolsets::Toolsets::plugins(byok_device::plugins::Plugins, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>, core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>) -> Self	all	-
