@@ -12,8 +12,9 @@ use byok_runtime::pipe::{
 };
 use byok_runtime::{
     AccountStatus, AccountUsage, Control, ControlError, Descriptor, DiscoveredModel, Event,
-    Evidence, FailureClass, Found, Launch, OpenError, Provider, ProviderKey, ProviderPreset,
-    Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd, UserInput, Verdict,
+    Evidence, FailureClass, Found, Launch, OpenError, PrepareInput, PreparedOutput, Provider,
+    ProviderKey, ProviderPreset, Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd,
+    UserInput, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -464,6 +465,22 @@ impl Runtime for WorkerRuntime {
         };
         Ok(usage)
     }
+
+    async fn prepare(&self, input: PrepareInput) -> Result<PreparedOutput, OpenError> {
+        let mut env = input.env.clone();
+        let temporary = ["TMPDIR", "TEMP", "TMP"];
+        env.retain(|name, _| !temporary.iter().any(|t| name.eq_ignore_ascii_case(t)));
+        env.extend(temporary.map(|name| (name.into(), input.scratch.clone().into())));
+        let cwd = input.cwd.clone();
+        let frame = ToWorker::Prepare(Box::new(input));
+        let mut worker = self.workers.start(env, cwd).await?;
+        let answer = worker.ask(std::iter::once(frame), &self.descriptor).await;
+        worker.tree.end().await?;
+        let ToDevice::Prepared(prepared) = answer? else {
+            return Err(unexpected());
+        };
+        Ok(prepared)
+    }
 }
 
 /// A launch in the ways that it takes to a worker.
@@ -499,6 +516,7 @@ impl WorkerRuntime {
             skills,
             search,
             search_keys,
+            prepared,
         } = launch;
         // What the agent and its driver leave there goes away with the session.
         let temporary = ["TMPDIR", "TEMP", "TMP"];
@@ -528,6 +546,7 @@ impl WorkerRuntime {
             search,
             provider_key: provider_key.is_some(),
             search_keys: has_search_keys,
+            prepared,
         };
         Parts {
             env,
@@ -737,6 +756,7 @@ impl Link {
                 | ToDevice::Models(_)
                 | ToDevice::AccountStatus(_)
                 | ToDevice::AccountUsage(_)
+                | ToDevice::Prepared(_)
                 | ToDevice::Opened(_)
                 | ToDevice::Refused(_) => Err(PipeError::Unexpected("the session is already open")),
             };

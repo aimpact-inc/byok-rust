@@ -4,6 +4,7 @@
 //! to it, so a Bot cannot escape a limit by starting more turns.
 
 use super::channel::Audience;
+use super::work::WorkClass;
 use super::{Refusal, Reports};
 use crate::{ThreadId, TurnId};
 use byok_kernel::RunId;
@@ -20,6 +21,8 @@ pub struct Root {
     pub(super) of_main: bool,
     #[serde(default)]
     audience: Audience,
+    #[serde(default = "WorkClass::required")]
+    work_class: WorkClass,
     spent: Spent,
     /// When a device took each run that has not ended. A run counts from then on, not while it
     /// waits for its device.
@@ -68,11 +71,17 @@ pub struct Usage {
 }
 
 impl Root {
-    pub(super) fn new_with_audience(id: TurnId, of_main: bool, audience: Audience) -> Self {
+    pub(super) fn new_with_context(
+        id: TurnId,
+        of_main: bool,
+        audience: Audience,
+        work_class: WorkClass,
+    ) -> Self {
         Self {
             id,
             of_main,
             audience,
+            work_class,
             spent: Spent::default(),
             running: BTreeMap::new(),
             limits: Limits::default(),
@@ -90,6 +99,10 @@ impl Root {
 
     pub fn audience(&self) -> Audience {
         self.audience
+    }
+
+    pub fn work_class(&self) -> WorkClass {
+        self.work_class
     }
 
     /// What the main thread has not heard yet. See [`super::Command::Report`].

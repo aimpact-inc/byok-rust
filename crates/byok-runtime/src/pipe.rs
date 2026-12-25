@@ -16,8 +16,8 @@
 
 use crate::{
     AccountStatus, AccountUsage, ControlError, Descriptor, DiscoveredModel, Event, FileRoot, Found,
-    McpServer, OpenError, Provider, ProviderKey, ProviderPreset, SearchKeys, SessionRef, Skill,
-    ToolCall, UserInput, Verdict, WebSearch,
+    McpServer, OpenError, PrepareInput, PreparedLaunch, PreparedOutput, Provider, ProviderKey,
+    ProviderPreset, SearchKeys, SessionRef, Skill, ToolCall, UserInput, Verdict, WebSearch,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -99,6 +99,8 @@ pub enum ToWorker {
         cwd: OsString,
         executable: Option<OsString>,
     },
+    /// Ask the runtime driver to compute the exact `ADR-0015` first request digest without keys.
+    Prepare(Box<PrepareInput>),
     Key(#[serde(with = "key")] ProviderKey),
     SearchKeys(#[serde(with = "search_keys")] SearchKeys),
     Call {
@@ -131,6 +133,8 @@ pub enum ToDevice {
     AccountStatus(AccountStatus),
     /// The answer to [`ToWorker::AccountUsage`], and the last frame then.
     AccountUsage(AccountUsage),
+    /// The answer to [`ToWorker::Prepare`], and the last frame then.
+    Prepared(PreparedOutput),
     Opened(SessionRef),
     Refused(OpenError),
     Event(Event),
@@ -175,6 +179,9 @@ pub struct Launch {
     pub provider_key: bool,
     /// Follows [`ToWorker::Key`] when present as [`ToWorker::SearchKeys`].
     pub search_keys: bool,
+    /// Optional `ADR-0015` prepared execution contract checked before the first model request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<PreparedLaunch>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -282,6 +289,22 @@ pub(crate) mod path {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<PathBuf, D::Error> {
         OsString::deserialize(from).map(PathBuf::from)
+    }
+}
+
+pub(crate) mod opt_path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    pub fn serialize<S: Serializer>(path: &Option<PathBuf>, to: S) -> Result<S::Ok, S::Error> {
+        path.as_deref()
+            .map(std::path::Path::as_os_str)
+            .serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<PathBuf>, D::Error> {
+        Option::<OsString>::deserialize(from).map(|value| value.map(PathBuf::from))
     }
 }
 

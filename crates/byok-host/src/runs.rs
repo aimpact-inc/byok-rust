@@ -13,6 +13,7 @@
 pub(crate) mod approvals;
 mod artifacts;
 pub(crate) mod homes;
+pub(crate) mod preparations;
 mod readers;
 mod work;
 
@@ -20,6 +21,7 @@ pub use approvals::{ApprovalError, ApprovalVerdict, PendingApproval};
 pub use artifacts::Made;
 pub(crate) use artifacts::NotKept;
 pub use homes::{Home, HomeError, NotTaken, fits};
+pub use preparations::{PreparationHostError, PreparationNotTaken};
 pub use readers::UnknownBlob;
 pub use work::Work;
 
@@ -101,6 +103,18 @@ pub trait Follower: Send + Sync {
         _store: &dyn RunStore,
         _tenant: &TenantId,
         _home: &Home,
+        _now: u64,
+    ) -> Result<Vec<RowChange>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Rows for the commit that stores what a device answered for [`Runs::prepare_input`].
+    async fn preparation(
+        &self,
+        _store: &dyn RunStore,
+        _tenant: &TenantId,
+        _installation: &InstallationId,
+        _readback: &byok_wire::v9::http::InputPreparationReadback,
         _now: u64,
     ) -> Result<Vec<RowChange>, StoreError> {
         Ok(Vec::new())

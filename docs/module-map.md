@@ -42,7 +42,7 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | 模型档案、厂商目录和选择界面用的逻辑（`protocol/model-profiles.ts`、`keys` 的 `model-route`、`pi-model-catalog*`） | 展示用的目录归产品，随 M5 移出 |
 | `conformance`、`testkit` | 仓内的检查，不发布，继续保留，按新的包改引用 |
 | `unsafe`、管道协议、worker 进程 | 只在 Rust |
-| Bun 打包、koffi、npm 子进程、Pi launcher | 只在 TS，留在 `worker` 和 `platform`（移除 `pi-rpc-host.ts:28` 的 `'pi-auth-store'`，对齐 `check_runtime` 合约；因 `pi-runtime` 保持零宿主策略的纯 JSONL RPC，后续 `@byok-sdk/worker` 亦可按需切换为直接驱动按平台分发的 `pi-runtime` 可执行文件） |
+| Bun 打包、koffi、npm 子进程、Pi launcher | TS 的 `worker` 和 `platform` 负责。保留现有 `pi-auth-store` 与 `keys-profile` 入口，按 [M5](plan.md) 验证迁移和 `check_runtime` 后再决定是否切换到独立的 `pi-runtime` |
 
 ## TS 版余下的功能
 

@@ -586,6 +586,30 @@ impl Accounts {
         Ok(runtime.account_usage(launch).await?)
     }
 
+    /// Probes non-secret usage and projects it into a normalized [`crate::pace::AccountCapacitySnapshot`]
+    /// using only declarative [`crate::pace::PaceConfig`]. Missing config falls back to `Unknown`.
+    pub async fn probe_capacity(
+        &self,
+        runtime: &dyn Runtime,
+        account: Option<&str>,
+        launch: Launch,
+        pace_config: &crate::pace::PaceConfig,
+        observed_at: u64,
+    ) -> Result<crate::pace::AccountCapacitySnapshot> {
+        let usage = self.probe_usage(runtime, account, launch).await?;
+        let key = crate::pace::AccountKey::new(
+            runtime.descriptor().id.as_str(),
+            account.unwrap_or(DEFAULT_ACCOUNT_ID),
+        );
+        let cfg = pace_config.account(&key);
+        Ok(crate::pace::AccountCapacitySnapshot::from_usage(
+            key,
+            &usage,
+            cfg,
+            observed_at,
+        ))
+    }
+
     /// Runs a runtime's own login command for `target`, verifies the resulting non-secret account
     /// identity via `runtime.account_status`, and cleans up on failure, duplicate, or timeout.
     pub async fn run_login(
@@ -1078,6 +1102,7 @@ mod tests {
             skills: Vec::new(),
             search: None,
             search_keys: byok_runtime::SearchKeys::default(),
+            prepared: None,
         }
     }
 

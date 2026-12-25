@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use byok_platform::directory::{Directory, FileVersion, Kind, ReplaceError, links};
 use byok_runtime::ToolCall;
 use byok_wire::v9::terminal::{ChangedPath, ChangedPaths, MemoryChange, MemoryStartRefusal};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
+use unicode_normalization::UnicodeNormalization;
 
 /// The limits of the TypeScript SDK (`messages-task-terminal.ts:244`). Directories count too.
 const MOST_ENTRIES: usize = 256;
@@ -534,5 +535,643 @@ impl Tools for AgentMemory {
 impl Permission for AgentMemory {
     async fn ask(&self, _: &ToolCall) -> Result<Grant, String> {
         Ok(self.grant.1.clone())
+    }
+}
+
+/// Scope partition key for durable memory retrieval, deduplication, and consolidation (`ADR-0025`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MemoryScope {
+    Global,
+    Project { repo_key: String },
+    ThreadLocal { thread_id: String },
+}
+
+impl MemoryScope {
+    /// Infers a file's scope from its authoritative relative path under `MEMORY.md` or `notes/`.
+    pub fn from_path(path: &str) -> Self {
+        let rest = path.strip_prefix("notes/");
+        if let Some(rest) = rest
+            && let Some((repo, _)) = rest
+                .strip_prefix("projects/")
+                .and_then(|s| s.split_once('/'))
+            && !repo.is_empty()
+        {
+            return Self::Project {
+                repo_key: repo.to_owned(),
+            };
+        }
+        if let Some(rest) = rest
+            && let Some((thread, _)) = rest
+                .strip_prefix("threads/")
+                .and_then(|s| s.split_once('/'))
+            && !thread.is_empty()
+        {
+            return Self::ThreadLocal {
+                thread_id: thread.to_owned(),
+            };
+        }
+        Self::Global
+    }
+}
+
+/// Hard isolation key `(tenant, bot_id, scope)` preventing cross-tenant, cross-bot, or cross-project leakage.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryPartition {
+    pub tenant: String,
+    pub bot_id: String,
+    pub scope: MemoryScope,
+}
+
+/// Entry checked by [`exact_duplicates`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedMemoryEntry {
+    pub partition: MemoryPartition,
+    pub path: String,
+    pub text: String,
+    pub revision: String,
+    /// Must be `false` when anchors or effective intervals conflict.
+    pub conflict_free: bool,
+}
+
+/// Canonical exact-match deduplication key (`ADR-0025 §3.5`).
+///
+/// Applies Unicode NFKC, collapses contiguous ASCII whitespace to one space, trims, and lowercases
+/// ASCII only. Intentionally preserves punctuation, negation words, stopwords, and non-ASCII case
+/// so opposite instructions never collide.
+pub fn exact_dedup_key(text: &str) -> String {
+    let nfkc: String = text.nfkc().collect();
+    let mut out = String::with_capacity(nfkc.len());
+    let mut pending_space = false;
+    for ch in nfkc.chars() {
+        if ch.is_ascii_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Returns groups of indices (`len >= 2`) eligible for automatic exact deduplication.
+///
+/// Only entries sharing an identical `(tenant, bot_id, scope)`, identical [`exact_dedup_key`],
+/// and `conflict_free == true` are grouped. Vector similarity is never used.
+pub fn exact_duplicates(entries: &[ScopedMemoryEntry]) -> Vec<Vec<usize>> {
+    let mut groups: BTreeMap<(&MemoryPartition, String), Vec<usize>> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if !entry.conflict_free {
+            continue;
+        }
+        let key = exact_dedup_key(&entry.text);
+        if key.is_empty() {
+            continue;
+        }
+        groups
+            .entry((&entry.partition, key))
+            .or_default()
+            .push(index);
+    }
+    groups
+        .into_values()
+        .filter(|indices| indices.len() >= 2)
+        .collect()
+}
+
+const INDEX_VERSION: u32 = 1;
+const INDEX_FILE: &str = "memory-index.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexedDoc {
+    scope: MemoryScope,
+    revision: String,
+    doc_len: usize,
+    terms: BTreeMap<String, u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexFile {
+    version: u32,
+    tenant: String,
+    bot_id: String,
+    docs: BTreeMap<String, IndexedDoc>,
+}
+
+/// Ranked hit returned by [`MemoryIndex::search`], read from the authoritative file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub path: String,
+    pub scope: MemoryScope,
+    pub revision: String,
+    pub score: f64,
+    pub snippet: String,
+}
+
+/// Rebuildable, zero-embedding lexical + CJK bigram search index stored outside `notes/`.
+///
+/// Contains no editable authority and no note text copies: every hit's snippet is read directly
+/// from the authoritative `MEMORY.md` / `notes/*` file, and a corrupt or missing index file is
+/// discarded and rebuilt automatically without blocking callers.
+#[derive(Clone, Debug)]
+pub struct MemoryIndex {
+    cache_dir: PathBuf,
+    tenant: String,
+    bot_id: String,
+}
+
+impl MemoryIndex {
+    pub fn new(cache_dir: PathBuf, tenant: impl Into<String>, bot_id: impl Into<String>) -> Self {
+        Self {
+            cache_dir,
+            tenant: tenant.into(),
+            bot_id: bot_id.into(),
+        }
+    }
+
+    pub fn cache_path(&self) -> PathBuf {
+        self.cache_dir.join(INDEX_FILE)
+    }
+
+    /// Searches authoritative files under `home_path`, restricting results to `Global` plus
+    /// `current_project` (if provided). Never returns other projects or `ThreadLocal` files.
+    pub fn search(
+        &self,
+        home: &Directory,
+        home_path: &Path,
+        current_project: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> io::Result<Vec<SearchHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query_terms = tokenize_query(query);
+        if query_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut index = self.load_or_reset();
+        let mut dirty = false;
+        let mut texts = BTreeMap::new();
+        let listed = entries(home_path)?;
+        let present: BTreeSet<String> = listed.iter().map(|(name, _)| name.clone()).collect();
+        let before_len = index.docs.len();
+        index.docs.retain(|path, _| present.contains(path));
+        if index.docs.len() != before_len {
+            dirty = true;
+        }
+
+        for (path, _) in listed {
+            if !is_memory(&path) {
+                continue;
+            }
+            let scope = MemoryScope::from_path(&path);
+            let allowed = match (&scope, current_project) {
+                (MemoryScope::Global, _) => true,
+                (MemoryScope::Project { repo_key }, Some(active)) => repo_key == active,
+                _ => false,
+            };
+            if !allowed {
+                continue;
+            }
+            let Ok(Some(Found { text, .. })) = read(home, &path, MOST_NOTE_BYTES) else {
+                continue;
+            };
+            let rev = revision(&text);
+            let stale = index
+                .docs
+                .get(&path)
+                .is_none_or(|doc| doc.revision != rev || doc.scope != scope);
+            if stale {
+                let (terms, doc_len) = term_counts(&path, &text);
+                index.docs.insert(
+                    path.clone(),
+                    IndexedDoc {
+                        scope,
+                        revision: rev,
+                        doc_len,
+                        terms,
+                    },
+                );
+                dirty = true;
+            }
+            texts.insert(path, text);
+        }
+        if dirty {
+            // Best-effort cache write: index persistence failure must never block recall.
+            let _ = self.persist(&index);
+        }
+
+        let eligible: Vec<_> = index
+            .docs
+            .iter()
+            .filter(|(path, _)| texts.contains_key(*path))
+            .collect();
+        if eligible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let doc_count = eligible.len() as f64;
+        let avg_len = eligible
+            .iter()
+            .map(|(_, doc)| doc.doc_len as f64)
+            .sum::<f64>()
+            / doc_count;
+        let mut df: BTreeMap<&str, usize> = BTreeMap::new();
+        for term in &query_terms {
+            let count = eligible
+                .iter()
+                .filter(|(_, doc)| doc.terms.contains_key(term.as_str()))
+                .count();
+            df.insert(term.as_str(), count);
+        }
+
+        let (k1, b) = (1.2f64, 0.75f64);
+        let mut hits = Vec::new();
+        for (path, doc) in eligible {
+            let mut score = 0.0f64;
+            for term in &query_terms {
+                let Some(&tf) = doc.terms.get(term.as_str()) else {
+                    continue;
+                };
+                let n = *df.get(term.as_str()).unwrap_or(&0) as f64;
+                let idf = ((doc_count - n + 0.5) / (n + 0.5) + 1.0).ln();
+                let tf = tf as f64;
+                let norm = 1.0 - b + b * (doc.doc_len as f64 / avg_len.max(1.0));
+                score += idf * (tf * (k1 + 1.0)) / (tf + k1 * norm);
+            }
+            if score > 0.0
+                && let Some(text) = texts.get(path)
+            {
+                hits.push(SearchHit {
+                    path: path.clone(),
+                    scope: doc.scope.clone(),
+                    revision: doc.revision.clone(),
+                    score,
+                    snippet: extract_snippet(text, &query_terms),
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    fn empty(&self) -> IndexFile {
+        IndexFile {
+            version: INDEX_VERSION,
+            tenant: self.tenant.clone(),
+            bot_id: self.bot_id.clone(),
+            docs: BTreeMap::new(),
+        }
+    }
+
+    fn load_or_reset(&self) -> IndexFile {
+        let path = self.cache_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return self.empty();
+        };
+        match serde_json::from_str::<IndexFile>(&raw) {
+            Ok(parsed)
+                if parsed.version == INDEX_VERSION
+                    && parsed.tenant == self.tenant
+                    && parsed.bot_id == self.bot_id =>
+            {
+                parsed
+            }
+            _ => {
+                let _ = fs::remove_file(&path);
+                self.empty()
+            }
+        }
+    }
+
+    fn persist(&self, index: &IndexFile) -> io::Result<()> {
+        fs::create_dir_all(&self.cache_dir)?;
+        let path = self.cache_path();
+        let tmp = self.cache_dir.join(format!("{INDEX_FILE}.tmp"));
+        let body = serde_json::to_vec(index).map_err(io::Error::other)?;
+        fs::write(&tmp, body)?;
+        fs::rename(tmp, path)
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FFFF}'
+    )
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
+}
+
+fn push_ascii_token(out: &mut Vec<String>, word: &mut String) {
+    let trimmed = word.trim_matches(|ch| matches!(ch, '.' | '-' | '_'));
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+    word.clear();
+}
+
+fn push_cjk_tokens(out: &mut Vec<String>, run: &mut Vec<char>, include_unigrams: bool) {
+    if run.len() == 1 || include_unigrams {
+        for &ch in run.iter() {
+            out.push(ch.to_string());
+        }
+    }
+    if run.len() >= 2 {
+        for pair in run.windows(2) {
+            let mut gram = String::with_capacity(pair[0].len_utf8() + pair[1].len_utf8());
+            gram.push(pair[0]);
+            gram.push(pair[1]);
+            out.push(gram);
+        }
+    }
+    run.clear();
+}
+
+fn tokenize(text: &str, include_cjk_unigrams: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut cjk = Vec::new();
+    for ch in text.nfkc() {
+        let lower = ch.to_ascii_lowercase();
+        if is_cjk(lower) {
+            if !word.is_empty() {
+                push_ascii_token(&mut out, &mut word);
+            }
+            cjk.push(lower);
+        } else if is_word_char(lower) {
+            if !cjk.is_empty() {
+                push_cjk_tokens(&mut out, &mut cjk, include_cjk_unigrams);
+            }
+            word.push(lower);
+        } else {
+            if !word.is_empty() {
+                push_ascii_token(&mut out, &mut word);
+            }
+            if !cjk.is_empty() {
+                push_cjk_tokens(&mut out, &mut cjk, include_cjk_unigrams);
+            }
+        }
+    }
+    if !word.is_empty() {
+        push_ascii_token(&mut out, &mut word);
+    }
+    if !cjk.is_empty() {
+        push_cjk_tokens(&mut out, &mut cjk, include_cjk_unigrams);
+    }
+    out
+}
+
+fn tokenize_query(query: &str) -> Vec<String> {
+    let mut terms = BTreeSet::new();
+    let tokens = tokenize(query, false);
+    for token in tokens {
+        terms.insert(token);
+    }
+    terms.into_iter().collect()
+}
+
+fn term_counts(path: &str, text: &str) -> (BTreeMap<String, u32>, usize) {
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    let mut total = 0usize;
+    for segment in path.split('/') {
+        for token in tokenize(segment, true) {
+            *counts.entry(token).or_insert(0) += 1;
+            total += 1;
+        }
+    }
+    for token in tokenize(text, true) {
+        *counts.entry(token).or_insert(0) += 1;
+        total += 1;
+    }
+    (counts, total)
+}
+
+fn extract_snippet(text: &str, query_terms: &[String]) -> String {
+    let first_match = text.lines().find(|line| {
+        let lower: String = line.nfkc().map(|c| c.to_ascii_lowercase()).collect();
+        query_terms.iter().any(|term| lower.contains(term.as_str()))
+    });
+    let chosen = first_match.or_else(|| text.lines().next()).unwrap_or("");
+    let mut out = String::new();
+    for ch in chosen.chars() {
+        if out.len() + ch.len_utf8() > 240 {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Rolling retention caps for local consolidation snapshots (`ADR-0025 §3.6.4`).
+pub const MAX_BACKUPS: usize = 14;
+pub const MAX_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotEntry {
+    path: String,
+    before_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+}
+
+/// Metadata identifying one pre-consolidation backup stored outside `notes/`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotManifest {
+    pub id: String,
+    pub night: String,
+    pub manifest_sha256: String,
+    entries: Vec<SnapshotEntry>,
+}
+
+/// Conflict reported when a file changed after consolidation and rollback refuses to overwrite it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackConflict {
+    pub path: String,
+    pub expected_revision: String,
+    pub current_revision: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub restored: Vec<String>,
+    pub conflicts: Vec<RollbackConflict>,
+}
+
+/// Local backup and CAS rollback store kept outside `MEMORY.md` and `notes/`.
+#[derive(Clone, Debug)]
+pub struct MemoryBackupStore {
+    backup_dir: PathBuf,
+}
+
+impl MemoryBackupStore {
+    pub fn new(backup_dir: PathBuf) -> Self {
+        Self { backup_dir }
+    }
+
+    pub fn save_snapshot(
+        &self,
+        home: &Directory,
+        night: &str,
+        paths: &[String],
+    ) -> io::Result<SnapshotManifest> {
+        let mut entries = Vec::with_capacity(paths.len());
+        let mut unique = BTreeSet::new();
+        for path in paths {
+            if !is_memory(path) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("not a memory path: {path}"),
+                ));
+            }
+            if !unique.insert(path.as_str()) {
+                continue;
+            }
+            let found = read(home, path, MOST_NOTE_BYTES).map_err(io::Error::other)?;
+            let (content, before_revision) = match found {
+                Some(found) => {
+                    let rev = revision(&found.text);
+                    (Some(found.text), rev)
+                }
+                None => (None, revision("")),
+            };
+            entries.push(SnapshotEntry {
+                path: path.clone(),
+                before_revision,
+                content,
+            });
+        }
+        let payload = serde_json::to_vec(&entries).map_err(io::Error::other)?;
+        let digest = Sha256::digest(&payload);
+        let manifest_sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let safe_night: String = night
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .collect();
+        if safe_night.is_empty() {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "invalid night key"));
+        }
+        let id = format!("{safe_night}-{manifest_sha256}");
+        let manifest = SnapshotManifest {
+            id: id.clone(),
+            night: night.to_owned(),
+            manifest_sha256,
+            entries,
+        };
+        fs::create_dir_all(&self.backup_dir)?;
+        let file = self.backup_dir.join(format!("{id}.json"));
+        let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
+        fs::write(&file, bytes)?;
+        self.prune()?;
+        Ok(manifest)
+    }
+
+    /// Restores every file whose current revision equals `applied_after[path]`.
+    /// Files modified after consolidation are never overwritten and are listed in `conflicts`.
+    pub fn rollback_snapshot(
+        &self,
+        home: &Directory,
+        snapshot_id: &str,
+        applied_after: &BTreeMap<String, String>,
+    ) -> io::Result<RollbackReport> {
+        if snapshot_id.is_empty()
+            || !snapshot_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid snapshot id",
+            ));
+        }
+        let file = self.backup_dir.join(format!("{snapshot_id}.json"));
+        let raw = fs::read_to_string(file)?;
+        let manifest: SnapshotManifest = serde_json::from_str(&raw).map_err(io::Error::other)?;
+        let mut report = RollbackReport::default();
+        for entry in manifest.entries {
+            let expected = applied_after
+                .get(&entry.path)
+                .map(String::as_str)
+                .unwrap_or(&entry.before_revision);
+            let current = read(home, &entry.path, MOST_NOTE_BYTES).map_err(io::Error::other)?;
+            let (current_rev, seen) = match &current {
+                Some(found) => (revision(&found.text), Some(found.version)),
+                None => (revision(""), None),
+            };
+            if current_rev != expected {
+                report.conflicts.push(RollbackConflict {
+                    path: entry.path,
+                    expected_revision: expected.to_owned(),
+                    current_revision: current_rev,
+                });
+                continue;
+            }
+            let target = Path::new(&entry.path);
+            let written = match &entry.content {
+                Some(text) => {
+                    let parent = target.parent().unwrap_or(Path::new(""));
+                    home.create_dir_all(parent)
+                        .map_err(ReplaceError::Io)
+                        .and_then(|_| home.replace_file(target, text.as_bytes(), seen))
+                }
+                None => seen.map_or(Ok(()), |seen| home.remove_seen_file(target, seen)),
+            };
+            match written {
+                Ok(()) => report.restored.push(entry.path),
+                Err(ReplaceError::Changed) => {
+                    report.conflicts.push(RollbackConflict {
+                        path: entry.path,
+                        expected_revision: expected.to_owned(),
+                        current_revision: current_rev,
+                    });
+                }
+                Err(ReplaceError::Io(error)) => return Err(error),
+            }
+        }
+        Ok(report)
+    }
+
+    fn prune(&self) -> io::Result<()> {
+        let mut files = Vec::new();
+        for item in fs::read_dir(&self.backup_dir)? {
+            let item = item?;
+            let path = item.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let meta = item.metadata()?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            files.push((name, path, meta.len()));
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut total_bytes = 0u64;
+        for (index, (_, path, len)) in files.into_iter().enumerate() {
+            if index >= MAX_BACKUPS || total_bytes.saturating_add(len) > MAX_BACKUP_BYTES {
+                let _ = fs::remove_file(path);
+            } else {
+                total_bytes = total_bytes.saturating_add(len);
+            }
+        }
+        Ok(())
     }
 }

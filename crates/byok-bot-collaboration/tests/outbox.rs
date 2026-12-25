@@ -529,6 +529,7 @@ fn working_state_utf8_byte_cap_validation_and_i12_digest() {
         ordinal: 1,
         authority: Authority::Owner,
         audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
         source: Source::Event {
             request: "go".into(),
         },
@@ -675,6 +676,7 @@ async fn approve_card_with_delivery(send_before_approval: bool) {
             routine: false,
             title: Title::new("Mail").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         }),
         NOW,
     )
@@ -709,6 +711,7 @@ async fn approve_card_with_delivery(send_before_approval: bool) {
             of_main: false,
             authority: Authority::Owner,
             audience: Audience::DirectOwner,
+            work_class: WorkClass::Required,
             owner: owner(),
         },
         digest: "d-ok".into(),
@@ -977,6 +980,7 @@ async fn blocked_idempotency_set_limits_cancel_and_review_later_wake() {
             routine: false,
             title: Title::new("Work").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         }),
         NOW,
     )
@@ -1164,6 +1168,7 @@ async fn blocked_idempotency_set_limits_cancel_and_review_later_wake() {
             routine: false,
             title: Title::new("Review").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         }),
         NOW + 20,
     )

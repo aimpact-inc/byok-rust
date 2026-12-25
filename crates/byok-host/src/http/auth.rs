@@ -240,6 +240,7 @@ impl App {
         self.runs.retire(tenant, installation, cause, now).await?;
         self.forget_member(tenant, installation).await?;
         self.runs.forget_homes(tenant, installation).await?;
+        self.runs.forget_preparations(tenant, installation).await?;
         Ok(self.runs.store.forget(revocation).await?)
     }
 }

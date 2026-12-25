@@ -1,8 +1,9 @@
 //! Joins what an offer asks for with what this device can run.
 
 use crate::blobs::{BlobError, Download};
-use crate::executions::{Declined, Refusal, Work};
+use crate::executions::{Declined, Refusal, Work, prepared_tool_surface};
 use crate::images::Images;
+use crate::preparations::{Preparations, check_prepared_target};
 use crate::runtimes::Runtimes;
 use crate::skills::{Skills, skill_missing};
 use crate::tasks::{Assignment, TaskOutbox};
@@ -14,7 +15,7 @@ use byok_kernel::device::Offer;
 use byok_runtime::{FileRoot, McpServer, Skill, pipe};
 use byok_wire::v9::common::{AgentRef, BlobRef, SkillId, ToolsetId};
 use byok_wire::v9::lifecycle::DeclineCode;
-use byok_wire::v9::offer::Instruction;
+use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, Instruction};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
@@ -36,6 +37,7 @@ pub struct TaskAdmission {
     toolsets: Option<Toolsets>,
     consent: watch::Receiver<bool>,
     skills: Option<Skills>,
+    preparations: Option<Arc<Preparations>>,
 }
 
 impl TaskAdmission {
@@ -58,7 +60,14 @@ impl TaskAdmission {
             toolsets: None,
             consent: watch::channel(false).1,
             skills: None,
+            preparations: None,
         }
+    }
+
+    /// Enables pre-claim verification and atomic pinning of prepared offers (`ADR-0015`).
+    pub fn with_preparations(mut self, preparations: Arc<Preparations>) -> Self {
+        self.preparations = Some(preparations);
+        self
     }
 
     /// While it is `true`, the user of this device lets the agents work without asking, see
@@ -195,6 +204,8 @@ impl Admission for TaskAdmission {
         let Assignment {
             agent,
             instruction,
+            preparation,
+            policy_revision,
             resume,
             target,
             time_limit,
@@ -215,6 +226,141 @@ impl Admission for TaskAdmission {
             .map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
         let mut brief = self.outbox.profiles().brief(&agent).await?;
+        if let Some(binding) = preparation {
+            let Some(preparations) = &self.preparations else {
+                return Err(Declined::Unable(Refusal {
+                    reason: "this device prepares no input".into(),
+                    code: Some(DeclineCode::InputPreparationUnconfigured),
+                    cause: None,
+                    retryable: false,
+                }));
+            };
+            check_prepared_target(&target)?;
+            launch.read_only = coordinator;
+            launch.without_asking = !coordinator && *self.consent.borrow();
+            launch.images = false;
+            launch.skills = projected_skills;
+            let (chosen_runtime, mut chosen_launch, chosen_provider, requested_model_id) =
+                match &target {
+                    ExecutionTarget::Harness(harness) => match &harness.selection {
+                        HarnessSelection::Byok { model_id, .. } => {
+                            let Some(candidate) =
+                                self.runtimes.preparer_for(harness.harness_id.as_str())
+                            else {
+                                return Err(Declined::Unable(Refusal {
+                                    reason: "no runtime on this device supports prepared input"
+                                        .into(),
+                                    code: Some(DeclineCode::PreparationLaneUnconfigured),
+                                    cause: None,
+                                    retryable: false,
+                                }));
+                            };
+                            launch.executable.clone_from(&candidate.executable);
+                            launch.effort = harness.effort.as_ref().map(|e| e.as_str().to_owned());
+                            (
+                                candidate.runtime.clone(),
+                                launch,
+                                None,
+                                model_id.as_ref().map(|m| m.as_str().to_owned()),
+                            )
+                        }
+                        HarnessSelection::ByokProfile { .. } => {
+                            let chosen = self
+                                .runtimes
+                                .choose(&target, launch, self.host_approves)
+                                .await
+                                .map_err(Declined::Unable)?;
+                            if !chosen.runtime.descriptor().prepare_input {
+                                return Err(Declined::Unable(Refusal {
+                                    reason: "selected runtime does not support prepared input"
+                                        .into(),
+                                    code: Some(DeclineCode::PreparationLaneUnconfigured),
+                                    cause: None,
+                                    retryable: false,
+                                }));
+                            }
+                            let provider = chosen.launch.provider.clone();
+                            (chosen.runtime, chosen.launch, provider, None)
+                        }
+                        HarnessSelection::DeviceDefault {}
+                        | HarnessSelection::AdapterModel { .. }
+                        | HarnessSelection::Subscription { .. } => {
+                            unreachable!("checked by check_prepared_target")
+                        }
+                    },
+                    ExecutionTarget::Auto => unreachable!("checked by check_prepared_target"),
+                };
+            let tools = self
+                .tools(&toolsets, &offer.attempt, &agent, &place.home)
+                .await
+                .map_err(Declined::Unable)?;
+            let (tool_names, tool_manifest_digest) =
+                match prepared_tool_surface(tools.as_ref(), coordinator) {
+                    Ok(surface) => surface,
+                    Err(error) => {
+                        if let Some(tools) = tools {
+                            tools.close().await;
+                        }
+                        return Err(Declined::Unable(Refusal {
+                            reason: error.to_string(),
+                            code: Some(DeclineCode::PreparationToolSurfaceUnfingerprintable),
+                            cause: None,
+                            retryable: false,
+                        }));
+                    }
+                };
+            let pinned = match preparations
+                .prepare_pin(
+                    &offer.attempt,
+                    &agent,
+                    policy_revision.as_deref().unwrap_or_default(),
+                    &binding,
+                    chosen_launch.executable.as_deref(),
+                    chosen_provider.as_ref(),
+                    requested_model_id.as_deref(),
+                    &tool_names,
+                    &tool_manifest_digest,
+                    preparations.now_ms(),
+                )
+                .await
+            {
+                Ok(pinned) => pinned,
+                Err(declined) => {
+                    if let Some(tools) = tools {
+                        tools.close().await;
+                    }
+                    return Err(declined);
+                }
+            };
+            chosen_launch.instructions = Some(pinned.system_prompt);
+            chosen_launch.provider = Some(pinned.provider);
+            chosen_launch.prepared = Some(pinned.launch);
+            let runtime = match brief
+                .bind(&offer.attempt, chosen_runtime, &chosen_launch)
+                .await
+            {
+                Ok(runtime) => runtime,
+                Err(declined) => {
+                    if let Some(tools) = tools {
+                        tools.close().await;
+                    }
+                    return Err(declined);
+                }
+            };
+            return Ok(Work {
+                runtime,
+                prompt: pinned.prompt,
+                host_approves: self.host_approves,
+                time_limit,
+                images: None,
+                launch: chosen_launch,
+                result: None,
+                tools,
+                message,
+                memory: None,
+                prepared_pin: Some(pinned.entry),
+            });
+        }
         launch.instructions = brief.instructions.take();
         launch.resume = resume;
         launch.read_only = coordinator;
@@ -248,6 +394,9 @@ impl Admission for TaskAdmission {
                 },
             ]);
         }
+        let Some(instruction) = instruction else {
+            unreachable!("a non-prepared offer has an instruction")
+        };
         let prompt = match instruction {
             Instruction::Text(text) => text,
             Instruction::Blob(blob) => self.fetch(&blob).await?,
@@ -273,6 +422,7 @@ impl Admission for TaskAdmission {
             tools,
             message,
             memory: None,
+            prepared_pin: None,
         })
     }
 }

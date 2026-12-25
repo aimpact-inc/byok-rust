@@ -758,6 +758,7 @@ impl Thread {
             ordinal,
             authority: new.authority,
             audience: new.audience,
+            work_class: new.work_class,
             source: new.source,
         })
     }
@@ -1409,6 +1410,7 @@ pub(super) struct New {
     pub lane: Lane,
     pub authority: Authority,
     pub audience: super::channel::Audience,
+    pub work_class: super::work::WorkClass,
     pub source: Source,
     pub joins_until: Option<u64>,
 }
