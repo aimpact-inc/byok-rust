@@ -276,6 +276,7 @@ impl Stage {
             Shown::Refused(Refused::Platform { code, .. }) => format!("refused {code}"),
             Shown::Refused(why) => format!("{why:?}"),
             Shown::Unknown => "unknown".into(),
+            Shown::Superseded => "superseded".into(),
         }
     }
 

@@ -69,6 +69,7 @@ fn send(new: &str) -> Intent {
         thread: main_thread(),
         new: turn(new),
         sender: "owner".into(),
+        audience: byok_bot_collaboration::rules::Audience::DirectOwner,
         message: Message {
             id: new.into(),
             text: new.into(),

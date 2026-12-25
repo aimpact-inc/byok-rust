@@ -86,12 +86,14 @@ pub(super) fn of(role: Role, actions: &[Proposable]) -> Result<Json, serde_json:
                 up_to(2, &closed(&[("routineId", text(160))], &[])),
             ),
             ("status_note", text(120)),
+            ("working_state", working_state()),
         ],
         Role::Worker => vec![
             ("continue_thread", closed(&[("request", text(1000))], &[])),
             ("ask_user", ask_user()),
             ("react", react()),
             ("status_note", text(120)),
+            ("working_state", working_state()),
         ],
     };
     if role == Role::Worker && !actions.is_empty() {
@@ -223,4 +225,17 @@ fn ask_user() -> String {
         )],
     );
     format!(r#"{{"oneOf":[{any},{choice}]}}"#)
+}
+
+fn working_state() -> String {
+    let entries = r#"{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}}"#.to_owned();
+    closed(
+        &[("goal", text(512))],
+        &[
+            ("completed", entries.clone()),
+            ("pending", entries.clone()),
+            ("constraints", entries.clone()),
+            ("artifacts", entries),
+        ],
+    )
 }

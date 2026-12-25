@@ -1,6 +1,7 @@
 //! Talks over a channel: who is heard, what the owner is told, and one message on its way out.
 
-use super::{Ending, Proposal, Row, Thread, Turn};
+use super::outbox::Subject;
+use super::{Block, Ending, Proposal, Row, Thread, Turn};
 use crate::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -178,11 +179,140 @@ pub enum Content {
     },
 }
 
+/// Orthogonal coordination context attached to an inbound turn or root.
+///
+/// Direct owner conversations default to [`Self::DirectOwner`]. Coordinated multi-Bot workflows
+/// express whether the Bot is the final delivery owner via `is_lead` without introducing product
+/// group or topic types into the SDK.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "audience", rename_all = "snake_case")]
+pub enum Audience {
+    #[default]
+    DirectOwner,
+    Coordinated {
+        is_lead: bool,
+    },
+}
+
+/// Importance tier of an outbound event, orthogonal to [`Audience`] and [`DeliveryPolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attention {
+    /// Silent record: business row only; never enters Outbox, touches `bot.outbox_head`, or queues
+    /// a `Delivery`.
+    L0,
+    /// Visible but non-urgent.
+    L1,
+    /// Demands owner attention or intervention.
+    L2,
+}
+
+/// Whether and how a visible event leaves over an external channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryPolicy {
+    InSessionReply,
+    ProactivePush,
+    RecordOnly,
+}
+
+/// Class of event being evaluated by [`attention`] and [`decide_output`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    Answer,
+    Dream,
+    NeedsAttention,
+}
+
+/// Result of evaluating the three orthogonal output dimensions for one event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OutputDecision {
+    pub attention: Attention,
+    pub policy: DeliveryPolicy,
+}
+
+/// Determines the [`Attention`] tier for an event without touching I/O.
+pub fn attention(audience: Audience, kind: OutputKind) -> Attention {
+    match kind {
+        OutputKind::Dream => Attention::L0,
+        OutputKind::NeedsAttention => Attention::L2,
+        OutputKind::Answer => match audience {
+            Audience::DirectOwner | Audience::Coordinated { is_lead: true } => Attention::L1,
+            Audience::Coordinated { is_lead: false } => Attention::L0,
+        },
+    }
+}
+
+/// Evaluates [`Audience`] × [`OutputKind`] × route availability per ADR-0021 §2.
+///
+/// `push_direct_answers` records whether the product enabled proactive completion pushes for
+/// `DirectOwner` `L1` answers when no unexpired `Route::Reply` exists.
+pub fn decide_output(
+    audience: Audience,
+    kind: OutputKind,
+    has_reply: bool,
+    has_push: bool,
+    push_direct_answers: bool,
+) -> OutputDecision {
+    let attention = attention(audience, kind);
+    let policy = match (attention, audience) {
+        (Attention::L0, _) => DeliveryPolicy::RecordOnly,
+        (Attention::L2, _) | (Attention::L1, Audience::Coordinated { is_lead: true }) => {
+            if has_reply {
+                DeliveryPolicy::InSessionReply
+            } else if has_push {
+                DeliveryPolicy::ProactivePush
+            } else {
+                DeliveryPolicy::RecordOnly
+            }
+        }
+        (Attention::L1, Audience::DirectOwner) => {
+            if has_reply {
+                DeliveryPolicy::InSessionReply
+            } else if has_push && push_direct_answers {
+                DeliveryPolicy::ProactivePush
+            } else {
+                DeliveryPolicy::RecordOnly
+            }
+        }
+        (Attention::L1, Audience::Coordinated { is_lead: false }) => DeliveryPolicy::RecordOnly,
+    };
+    OutputDecision { attention, policy }
+}
+
+/// Kind of thread block surfaced via [`Waits::Blocked`] and Outbox subjects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockKind {
+    BudgetExhausted,
+    NoOffer,
+}
+
+impl BlockKind {
+    pub fn of(block: &Block) -> Self {
+        match block {
+            Block::BudgetExhausted => Self::BudgetExhausted,
+            Block::NoOffer { .. } => Self::NoOffer,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::NoOffer => "no_offer",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Waits {
     Question,
     Card,
+    ToolApproval,
+    Blocked(BlockKind),
+    Failed,
 }
 
 /// What a turn that ends has for the owner, each with a name. `text` is its answer, and `made` is
@@ -197,12 +327,44 @@ pub fn contents(
         matches!(row, Row::TurnEnd(end)
             if end.turn == turn.id && matches!(end.ending, Ending::Succeeded { .. }))
     });
+    let has_failed = !turn.is_dream()
+        && made.iter().any(|row| {
+            matches!(row, Row::TurnEnd(end)
+                if end.turn == turn.id && matches!(end.ending, Ending::Failed { .. }))
+        });
+    let after_thread = made.iter().find_map(|row| {
+        if let Row::Thread(t) = row
+            && t.id() == thread.id()
+        {
+            Some(t)
+        } else {
+            None
+        }
+    });
     let mut contents = Vec::new();
+    let answer_attention = if turn.is_dream() {
+        attention(turn.audience, OutputKind::Dream)
+    } else {
+        attention(turn.audience, OutputKind::Answer)
+    };
     let text = text.filter(|text| {
-        has_succeeded && thread.is_main() && !turn.is_dream() && !text.trim().is_empty()
+        has_succeeded
+            && thread.is_main()
+            && answer_attention != Attention::L0
+            && !text.trim().is_empty()
     });
     if let Some(text) = text {
         contents.push(("answer".to_owned(), Content::Answer { text: text.into() }));
+    }
+    if has_failed {
+        contents.push((
+            "failed".to_owned(),
+            Content::NeedsYou {
+                thread: thread.id().clone(),
+                title: thread.title().as_str().into(),
+                why: Waits::Failed,
+            },
+        ));
     }
     for row in made {
         let (id, why, content) = match row {
@@ -214,6 +376,13 @@ pub fn contents(
                 (question.id.as_str(), Waits::Question, content)
             }
             Row::Card(card) => {
+                if let Some(after) = after_thread
+                    && after.asks().iter().any(|ask| {
+                        matches!(ask, super::Ask::Card { card: id, .. } if *id == card.id && !ask.is_pending())
+                    })
+                {
+                    continue;
+                }
                 let summary = match &card.proposal {
                     Proposal::Action(action) => &action.summary,
                     Proposal::Rule { reason, .. } => reason,
@@ -236,7 +405,8 @@ pub fn contents(
             | Row::Receipt(_)
             | Row::Reactions(_)
             | Row::Routine(_)
-            | Row::OpenRoutines(_) => continue,
+            | Row::OpenRoutines(_)
+            | Row::WorkingState(_) => continue,
         };
         if thread.is_main() {
             contents.push((id.to_owned(), content));
@@ -270,6 +440,12 @@ pub struct Delivery {
     pub(crate) attempts: u32,
     /// The owner sent it again. What becomes of this one is history.
     pub(crate) is_replaced: bool,
+    /// When the underlying Outbox reminder was cancelled or resolved while waiting or sending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) superseded_at: Option<u64>,
+    /// Outbox subject owning this delivery so cancellation finds unsent reminders in O(1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) subject: Option<Subject>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -286,6 +462,11 @@ pub(crate) enum State {
         message: Option<String>,
     },
     Refused(Refused),
+    /// Cancelled before acceptance. A `Waiting` delivery becomes `Superseded` immediately and is
+    /// never sent; an in-flight `Sending` delivery converges here if the attempt fails.
+    Superseded {
+        at: u64,
+    },
 }
 
 /// Why a message certainly did not arrive.
@@ -312,6 +493,7 @@ pub enum Shown<'a> {
     /// Perhaps it did not arrive. The reason stands in the record of its action, because the owner
     /// can do the same in every case: look, and send it again.
     Unknown,
+    Superseded,
 }
 
 /// Why one attempt certainly sent nothing.
@@ -326,6 +508,7 @@ pub enum Failed {
     },
     NotThere,
     NoRoute(NoRoute),
+    Superseded,
 }
 
 /// Why the way of a message is closed.
@@ -354,10 +537,21 @@ impl Delivery {
         (route, channel): (Route, String),
         now: u64,
     ) -> Self {
+        Self::new_for_turn(id, turn.id.clone(), bot, content, (route, channel), now)
+    }
+
+    pub fn new_for_turn(
+        id: String,
+        turn: TurnId,
+        bot: BotId,
+        content: Content,
+        (route, channel): (Route, String),
+        now: u64,
+    ) -> Self {
         Self {
             id,
             bot,
-            turn: turn.id.clone(),
+            turn,
             created_at: now,
             channel,
             content,
@@ -366,6 +560,46 @@ impl Delivery {
             state: State::Waiting { at: now },
             attempts: 0,
             is_replaced: false,
+            superseded_at: None,
+            subject: None,
+        }
+    }
+
+    /// Binds this delivery to its Outbox subject for atomic cancellation lookup.
+    pub fn with_subject(mut self, subject: Subject) -> Self {
+        self.subject = Some(subject);
+        self
+    }
+
+    /// The Outbox subject that owns this delivery, if any.
+    pub fn subject(&self) -> Option<&Subject> {
+        self.subject.as_ref()
+    }
+
+    /// Whether this delivery was superseded or marked for cancellation while in flight.
+    pub fn is_superseded(&self) -> bool {
+        matches!(self.state, State::Superseded { .. }) || self.superseded_at.is_some()
+    }
+
+    /// Honest 3-state cancellation:
+    /// - `Waiting` transitions immediately to `State::Superseded` (guaranteed never sent).
+    /// - `Sending` records `superseded_at` (failure converges to `Superseded` without retry;
+    ///   acceptance still transitions to `Arrived`).
+    /// - `Arrived`, `Refused`, and `Superseded` return `None`.
+    pub fn cancel(&self, at: u64) -> Option<Self> {
+        match self.state {
+            State::Waiting { .. } => Some(Self {
+                superseded_at: Some(at),
+                ..self.with(State::Superseded { at })
+            }),
+            State::Sending { .. } if self.superseded_at.is_none() => Some(Self {
+                superseded_at: Some(at),
+                ..self.clone()
+            }),
+            State::Sending { .. }
+            | State::Arrived { .. }
+            | State::Refused(_)
+            | State::Superseded { .. } => None,
         }
     }
 
@@ -378,6 +612,7 @@ impl Delivery {
             route,
             attempts: 0,
             is_replaced: false,
+            superseded_at: None,
             ..self.with(State::Waiting { at: now })
         }
     }
@@ -412,6 +647,7 @@ impl Delivery {
             State::Sending { .. } => Shown::Unknown,
             State::Arrived { .. } => Shown::Arrived,
             State::Refused(why) => Shown::Refused(why),
+            State::Superseded { .. } => Shown::Superseded,
         }
     }
 
@@ -419,7 +655,10 @@ impl Delivery {
     pub fn message(&self) -> Option<&str> {
         match &self.state {
             State::Arrived { message } => message.as_deref(),
-            State::Waiting { .. } | State::Sending { .. } | State::Refused(_) => None,
+            State::Waiting { .. }
+            | State::Sending { .. }
+            | State::Refused(_)
+            | State::Superseded { .. } => None,
         }
     }
 
@@ -428,7 +667,7 @@ impl Delivery {
         match self.state {
             State::Waiting { .. } => true,
             State::Sending { .. } => !self.is_replaced,
-            State::Arrived { .. } | State::Refused(_) => false,
+            State::Arrived { .. } | State::Refused(_) | State::Superseded { .. } => false,
         }
     }
 
@@ -474,12 +713,21 @@ impl Delivery {
             Ok(message) => return Some(self.with(State::Arrived { message })),
             // The new one is on its way.
             Err(_) if self.is_replaced => return None,
+            // Marked cancelled while in flight: converge directly to Superseded without retrying.
+            Err(_) if self.superseded_at.is_some() => {
+                let at = self.superseded_at.unwrap_or(now);
+                return Some(self.with(State::Superseded { at }));
+            }
             Err(failed) => failed,
         };
         let (again, refused) = match failed {
             Failed::Platform { code, words, again } => (again, Refused::Platform { code, words }),
             Failed::NotThere => (Some(0), Refused::Lost),
             Failed::NoRoute(why) => (None, why.into()),
+            Failed::Superseded => {
+                let at = self.superseded_at.unwrap_or(now);
+                return Some(self.with(State::Superseded { at }));
+            }
         };
         let pause = again.map(|after| after.max(PAUSE_MS << (self.attempts.clamp(1, 8) - 1)));
         let pause = pause.filter(|pause| self.attempts < MAX_ATTEMPTS && *pause <= MAX_PAUSE_MS);
@@ -497,7 +745,7 @@ impl Delivery {
             State::Waiting { .. } => self.attempts > 0,
             State::Sending { .. } => true,
             State::Arrived { message } => message.is_none(),
-            State::Refused(_) => false,
+            State::Refused(_) | State::Superseded { .. } => false,
         };
         let message = Some(message.to_owned());
         can_be_there.then(|| self.with(State::Arrived { message }))
@@ -516,23 +764,29 @@ impl Delivery {
     /// From when [`Self::can_be_replaced`] says so, if nothing changes until then.
     pub(crate) fn can_be_replaced_from(&self) -> Option<u64> {
         match self.state {
-            _ if self.is_replaced => None,
+            _ if self.is_replaced || self.superseded_at.is_some() => None,
             State::Refused(_) => Some(self.created_at),
             State::Sending { until } => Some(until),
-            State::Waiting { .. } | State::Arrived { .. } => None,
+            State::Waiting { .. } | State::Arrived { .. } | State::Superseded { .. } => None,
         }
     }
 
     /// Nothing can happen to it any more.
     pub fn is_settled(&self) -> bool {
-        matches!(self.state, State::Arrived { .. } | State::Refused(_))
+        matches!(
+            self.state,
+            State::Arrived { .. } | State::Refused(_) | State::Superseded { .. }
+        )
     }
 
     /// It waits for its first or next attempt.
     pub fn waits_until(&self) -> Option<u64> {
         match self.state {
             State::Waiting { at } => Some(at),
-            State::Sending { .. } | State::Arrived { .. } | State::Refused(_) => None,
+            State::Sending { .. }
+            | State::Arrived { .. }
+            | State::Refused(_)
+            | State::Superseded { .. } => None,
         }
     }
 }

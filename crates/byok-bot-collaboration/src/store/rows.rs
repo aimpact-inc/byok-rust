@@ -1,10 +1,12 @@
 //! Which row of the store holds what, and what one command reads and writes.
 
 use super::Error;
+use crate::outbox::{ATTEMPT_ACTIVE, OWNER_OPEN, OWNER_SEQ, THREAD_ACTIVE};
 use crate::rules::{
     ACTIVE_THREADS_MAX, About, ActionOutcome, Ask, Block, Bot, Card, CardEnd, CardEnding, Effect,
-    Full, Lane, Later, Live, Plan, Question, QuestionEnd, Reactions, Receipt, Root, Row, Rule,
-    Scope, Slots, SlotsOf, Status, Step, Thread, Turn, TurnEnd, WhyNot,
+    Full, Lane, Later, Live, OutboxHead, OutboxItem, Plan, Question, QuestionEnd, Reactions,
+    Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Status, Step, Subject, Thread, Turn, TurnEnd,
+    WhyNot, WorkingStateRow,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::runs::{Added, UnknownBlob};
@@ -508,6 +510,64 @@ impl Record for Outgoing {
     }
 }
 
+impl Record for OutboxHead {
+    const AREA: &'static str = "bot.outbox_head";
+
+    fn key(&self) -> String {
+        self.owner.to_string()
+    }
+}
+
+impl Record for OutboxItem {
+    const AREA: &'static str = "bot.outbox_item";
+
+    fn key(&self) -> String {
+        self.subject.key()
+    }
+
+    fn places(&self) -> Vec<Place> {
+        let mut places = vec![Place {
+            index: OWNER_SEQ.into(),
+            group: self.owner.to_string(),
+            at: self.change_seq,
+        }];
+        if self.state.is_open() {
+            places.push(Place {
+                index: OWNER_OPEN.into(),
+                group: self.owner.to_string(),
+                at: self.created_at,
+            });
+        }
+        if !self.state.is_terminal() {
+            places.push(Place {
+                index: THREAD_ACTIVE.into(),
+                group: self.thread.to_string(),
+                at: self.created_at,
+            });
+            if let Subject::ToolApproval { attempt, .. } = &self.subject {
+                places.push(Place {
+                    index: ATTEMPT_ACTIVE.into(),
+                    group: attempt.to_string(),
+                    at: self.created_at,
+                });
+            }
+        }
+        places
+    }
+
+    fn wake(&self) -> Option<u64> {
+        self.state.wake_at()
+    }
+}
+
+impl Record for WorkingStateRow {
+    const AREA: &'static str = "bot.working_state";
+
+    fn key(&self) -> String {
+        self.thread.to_string()
+    }
+}
+
 fn slots_key(of: &SlotsOf) -> String {
     match of {
         SlotsOf::Bot(bot) => format!("bot/{bot}"),
@@ -771,6 +831,14 @@ impl<'a> Rows<'a> {
                 Row::Reactions(it) => self.put(it)?,
                 Row::Routine(it) => self.put(it)?,
                 Row::OpenRoutines(it) => self.put(it)?,
+                Row::WorkingState(it) => {
+                    // Never create a tombstone row when a thread had no WorkingState yet.
+                    let key = (WorkingStateRow::AREA, it.key());
+                    let exists = self.seen.get(&key).copied().flatten().is_some();
+                    if it.state.is_some() || exists {
+                        self.put(it)?;
+                    }
+                }
             }
         }
         // No other decision writes this revision of the row, so the name is unique.

@@ -14,13 +14,14 @@ pub(crate) mod rows;
 
 pub use rows::{Find, NEWEST_FIRST};
 
+use crate::outbox::{self, SyncInput};
 use crate::rules::{
-    self, ActionReport, Approver, Ask, Authority, Bot, Card, CardEnd, Choice, Coalesce, Command,
-    Decision, Deed, Effect, Failure, Forwarded, Full, Gone, Kind, Limits, Live, Message, Mode,
-    NewAsk, Offer, OnCard, OnQuestion, OpenRoutines, Outcome, Plan, Proposal, Question,
+    self, ActionReport, Approver, Ask, Audience, Authority, Bot, Card, CardEnd, Choice, Coalesce,
+    Command, Decision, Deed, Effect, Failure, Forwarded, Full, Gone, Kind, Limits, Live, Message,
+    Mode, NewAsk, Offer, OnCard, OnQuestion, OpenRoutines, Outcome, Plan, Proposal, Question,
     QuestionEnd, Reach, Reacted, Reactions, Receipt, Refusal, Replaced, Reply, Report, Room, Root,
     Routine, Row, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread, Title, Turn,
-    TurnEnd, Usage, Verdict, decide, decide_once,
+    TurnEnd, Usage, Verdict, WorkingStateRow, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
@@ -155,6 +156,7 @@ pub enum Intent {
         thread: ThreadId,
         new: TurnId,
         sender: String,
+        audience: Audience,
         message: Message,
         coalesce: Option<Coalesce>,
     },
@@ -163,6 +165,7 @@ pub enum Intent {
         new: TurnId,
         request: String,
         authority: Authority,
+        audience: Audience,
     },
     Dream {
         thread: ThreadId,
@@ -172,6 +175,7 @@ pub enum Intent {
     Forward {
         thread: ThreadId,
         new: TurnId,
+        audience: Audience,
         what: PassOn,
         note: Option<String>,
     },
@@ -868,6 +872,16 @@ impl Bots {
                 Decision::Unchanged(reply) => return Ok(reply),
             };
             rows.add(untold(self.store(), tenant, &loaded, &changed).await?);
+            let outbox_rows = outbox::sync_decision(SyncInput {
+                store: self.store(),
+                tenant,
+                intent: Some(intent),
+                before_thread: loaded.thread.as_ref(),
+                made: &changed,
+                now,
+            })
+            .await?;
+            rows.add(outbox_rows);
             rows.decided(changed, effects, now)?;
             rows.add(beside.clone());
             if self.write(tenant, rows.finish(basis).await?).await? {
@@ -901,6 +915,16 @@ impl Bots {
                 Decision::Unchanged(_) => return Ok(None),
             };
             rows.add(untold(self.store(), tenant, &loaded, &changed).await?);
+            let outbox_rows = outbox::sync_decision(SyncInput {
+                store: self.store(),
+                tenant,
+                intent: None,
+                before_thread: loaded.thread.as_ref(),
+                made: &changed,
+                now,
+            })
+            .await?;
+            rows.add(outbox_rows);
             rows.decided(changed, effects, now)?;
             let Added { checks, rows, .. } = rows.finish(&[]).await?;
             if matches!(reply, Reply::Act { .. }) {
@@ -1011,6 +1035,16 @@ impl Bots {
                 }
                 Err(refusal) => return Err(refusal.into()),
             };
+            let outbox_rows = outbox::sync_decision(SyncInput {
+                store: self.store(),
+                tenant,
+                intent: None,
+                before_thread: Some(&thread),
+                made: &changed,
+                now,
+            })
+            .await?;
+            rows.add(outbox_rows);
             let Some(begin) = rows.decided(changed, effects, now)? else {
                 if self.write(tenant, rows.finish(&start.basis).await?).await? {
                     return Ok(Started::Nothing);
@@ -1095,6 +1129,16 @@ pub(crate) async fn end_of_action(
         return Ok(None);
     };
     rows.add(untold(store, tenant, &loaded, &changed).await?);
+    let outbox_rows = outbox::sync_decision(SyncInput {
+        store,
+        tenant,
+        intent: Some(&intent),
+        before_thread: loaded.thread.as_ref(),
+        made: &changed,
+        now,
+    })
+    .await?;
+    rows.add(outbox_rows);
     rows.decided(changed, effects, now)?;
     Ok(Some(rows.finish(&[]).await?.rows))
 }
@@ -1227,9 +1271,12 @@ impl Loaded {
                 }
                 loaded.thread = Some(thread);
             }
+            Intent::ClearContext { thread } => {
+                loaded.thread = rows.read(thread.as_str()).await?;
+                rows.read::<WorkingStateRow>(thread.as_str()).await?;
+            }
             Intent::CloseIdleThread { thread, .. }
             | Intent::ReopenThread { thread }
-            | Intent::ClearContext { thread }
             | Intent::RenameThread { thread, .. }
             | Intent::ViewThread { thread, .. }
             | Intent::ReviewThread { thread, .. } => {
@@ -1442,6 +1489,7 @@ impl Loaded {
             Intent::Send {
                 new,
                 sender,
+                audience,
                 message,
                 coalesce,
                 ..
@@ -1451,6 +1499,7 @@ impl Loaded {
                 joinable: self.joinable.as_ref(),
                 new: new.clone(),
                 sender: sender.clone(),
+                audience: *audience,
                 message: message.clone(),
                 coalesce: coalesce.as_ref(),
             },
@@ -1458,6 +1507,7 @@ impl Loaded {
                 new,
                 request,
                 authority,
+                audience,
                 ..
             } => Command::Trigger {
                 bot: the_bot()?,
@@ -1465,6 +1515,7 @@ impl Loaded {
                 new: new.clone(),
                 request: request.clone(),
                 authority: *authority,
+                audience: *audience,
             },
             Intent::Dream { new, request, .. } => Command::Dream {
                 bot: the_bot()?,
@@ -1473,7 +1524,11 @@ impl Loaded {
                 request: request.clone(),
             },
             Intent::Forward {
-                new, what, note, ..
+                new,
+                audience,
+                what,
+                note,
+                ..
             } => {
                 let turn = self.said.as_ref().ok_or(Error::NotFound)?;
                 let what = match what {
@@ -1490,6 +1545,7 @@ impl Loaded {
                     bot: the_bot()?,
                     thread: the_thread()?,
                     new: new.clone(),
+                    audience: *audience,
                     what,
                     note: note.clone(),
                 }
@@ -1817,6 +1873,18 @@ impl Follow<'_> {
             replaces: offered.replaces.as_ref(),
             limits: &offered.limits,
         };
+        if matches!(
+            &report,
+            Report::Ended {
+                outcome: Outcome::Succeeded {
+                    working_state: Some(_),
+                    ..
+                },
+                ..
+            }
+        ) {
+            rows.read::<WorkingStateRow>(thread.id().as_str()).await?;
+        }
         let command = Command::End {
             bot: &bot,
             thread: &thread,
@@ -1835,6 +1903,22 @@ impl Follow<'_> {
             && made.iter().any(|row| matches!(row, Row::TurnEnd(_)))
         {
             rows.add(self.listener.beside(ended, heard, made).await?);
+            let text = match heard {
+                Some(Heard::Ended { text, .. }) => text.as_deref(),
+                Some(Heard::NotStarted { .. }) | None => None,
+            };
+            let outbox_rows = outbox::sync_turn_end(outbox::TurnEndSync {
+                store,
+                tenant,
+                before_thread: &thread,
+                turn: &turn,
+                owner: &work.owner,
+                text,
+                made,
+                now,
+            })
+            .await?;
+            rows.add(outbox_rows);
         }
         put(rows, decision, now)
     }

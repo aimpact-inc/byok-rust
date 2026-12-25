@@ -205,7 +205,11 @@ pub(super) fn decide(
                 authority: Authority::Owner,
                 ..question.about.clone()
             };
-            let rows = vec![Row::Root(Root::new(new.clone(), about.of_main))];
+            let rows = vec![Row::Root(Root::new_with_audience(
+                new.clone(),
+                about.of_main,
+                about.audience,
+            ))];
             let answer = (answer, Answerer::Owner);
             answered(thread, question, &about, new, answer, now, rows)
         }

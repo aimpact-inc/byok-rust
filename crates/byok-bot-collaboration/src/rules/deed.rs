@@ -297,6 +297,7 @@ impl Doing<'_> {
                     root: self.root.id().clone(),
                     lane: Lane::Background,
                     authority: quote.authority,
+                    audience: self.root.audience(),
                     source: Source::Forward { quote, note },
                     joins_until: None,
                 };
@@ -427,6 +428,7 @@ impl Doing<'_> {
             root: self.root.id().clone(),
             lane,
             authority,
+            audience: self.root.audience(),
             source: Source::Bot {
                 thread: by.thread.clone(),
                 turn: by.id.clone(),

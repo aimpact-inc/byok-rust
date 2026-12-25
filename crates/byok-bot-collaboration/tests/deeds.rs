@@ -208,6 +208,7 @@ impl World {
             note: None,
             asks: Vec::new(),
             deeds,
+            working_state: None,
         };
         self.end_as(more, id, (outcome, Vec::new()), limits)
     }
@@ -286,6 +287,7 @@ impl World {
                 joinable: None,
                 new,
                 sender: "owner".into(),
+                audience: Audience::DirectOwner,
                 message: Message {
                     id: "m".into(),
                     text: "Do it".into(),
@@ -301,6 +303,7 @@ impl World {
                 new,
                 request: "event".into(),
                 authority: *authority,
+                audience: Audience::DirectOwner,
             },
             Step::Mode(mode) => Command::SetMode { bot, mode: *mode },
             Step::Stop => Command::SetStanding {
@@ -815,6 +818,7 @@ fn a_forward_keeps_the_words_and_the_authority_of_who_said_them() {
             bot: &world.bot,
             thread: main,
             new: turn("f"),
+            audience: Audience::DirectOwner,
             what,
             note: None,
         };
@@ -901,6 +905,7 @@ fn a_new_occurrence_of_a_routine_leaves_the_work_of_another_thread() {
             new: turn(new),
             request: "event".into(),
             authority: Authority::Owner,
+            audience: Audience::DirectOwner,
         };
         let rows = commit(decide(command, NOW).unwrap());
         world = world.after(&Step::Event(Authority::Owner), rows);
@@ -919,6 +924,7 @@ fn another_model_unblocks_every_turn_that_waits() {
         joinable: None,
         new: turn("mine"),
         sender: "owner".into(),
+        audience: Audience::DirectOwner,
         message: Message {
             id: "mine".into(),
             text: "And this".into(),
