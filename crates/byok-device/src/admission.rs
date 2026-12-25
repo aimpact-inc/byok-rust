@@ -244,11 +244,9 @@ impl Admission for TaskAdmission {
                 match &target {
                     ExecutionTarget::Harness(harness) => match &harness.selection {
                         HarnessSelection::Byok { model_id, .. } => {
-                            let Some(candidate) = self.runtimes.preparer().filter(|candidate| {
-                                candidate.runtime.descriptor().id.as_str()
-                                    == harness.harness_id.as_str()
-                                    && candidate.runtime.descriptor().prepare_input
-                            }) else {
+                            let Some(candidate) =
+                                self.runtimes.preparer_for(harness.harness_id.as_str())
+                            else {
                                 return Err(Declined::Unable(Refusal {
                                     reason: "no runtime on this device supports prepared input"
                                         .into(),

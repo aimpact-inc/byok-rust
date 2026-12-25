@@ -32,7 +32,7 @@ use byok_runtime::{
 use byok_store::{
     Entry, Journal, PreparationEntry, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError,
 };
-use byok_wire::v9::common::{BlobRef, ClientVersion, ToolsetId};
+use byok_wire::v9::common::{AgentRef, BlobRef, ClientVersion, ToolsetId};
 use byok_wire::v9::http::{
     ActivityIngress, Body as _, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
     InputPreparationCompletionRequest, InputPreparationReadback, MessagesSendRequest,
@@ -211,6 +211,7 @@ impl PreparationReceipts for MockHost {
     async fn readback(
         &self,
         request_id: &str,
+        _agent_ref: &AgentRef,
     ) -> Result<InputPreparationReadback, PreparationUploadError> {
         let body = json!({ "requestId": request_id, "status": "pending" });
         InputPreparationReadback::decode(&body.to_string())
@@ -789,10 +790,27 @@ async fn salesko_v1_rejections_and_permanent_host_reply_settlement() {
             .host_settled()
     );
 
-    // Permanent coded Host refusal settles and acknowledges.
+    // Legacy non-TS error codes stay unsettled for retry.
     host.queue_completion_reply(Err(PreparationUploadError::Refused {
         status: 409,
         code: Some("receipt_conflict".into()),
+    }));
+    let err = preps.take(retry_req.clone()).await.unwrap_err();
+    assert!(matches!(err, PreparationError::Unavailable(_)));
+    assert!(
+        !journal
+            .load_preparation(&uuid(4))
+            .await
+            .unwrap()
+            .unwrap()
+            .record
+            .host_settled()
+    );
+
+    // Permanent TS cloud coded Host refusal settles and acknowledges.
+    host.queue_completion_reply(Err(PreparationUploadError::Refused {
+        status: 409,
+        code: Some("input_preparation_completion_conflict".into()),
     }));
     preps.take(retry_req).await.unwrap();
     assert!(
@@ -1022,11 +1040,26 @@ async fn prepared_offer_guards_reject_unsupported_terms() {
     );
 
     // Non-none agent memory rejected.
-    let mut with_mem = base;
+    let mut with_mem = base.clone();
     with_mem["agentMemory"] = json!("read");
     let err = Assignment::read_with_preparations(&decode(&with_mem), true).unwrap_err();
     assert!(
         matches!(err, Declined::Unable(ref r) if r.code == Some(DeclineCode::AgentMemoryMismatch))
+    );
+
+    // Coordinator flag rejected on prepared offers before claim even on an unchecked PlainOffer.
+    let Payload::TaskOffer(offer) = Envelope::decode(&decode(&base)).unwrap().typed().unwrap()
+    else {
+        panic!("expected task.offer payload");
+    };
+    let byok_wire::v9::offer::Offer::Plain(checked) = *offer else {
+        panic!("expected plain offer");
+    };
+    let mut with_coord = checked.into_inner();
+    with_coord.coordinator = Some(byok_wire::v9::True);
+    let err = Assignment::plain_with_preparations(with_coord, true).unwrap_err();
+    assert!(
+        matches!(err, Declined::Unable(ref r) if r.code == Some(DeclineCode::CoordinatorUnsupported))
     );
 }
 
