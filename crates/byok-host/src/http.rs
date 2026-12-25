@@ -24,6 +24,7 @@ mod limits;
 mod live;
 mod members;
 mod messages;
+mod preparations;
 pub(crate) mod secret;
 mod tool_calls;
 
@@ -197,6 +198,12 @@ impl App {
             (&Method::POST, "/byok/blobs") => self.create_blob(parts, body).await,
             (&Method::PUT, path) if path.starts_with(homes::PATH) => {
                 self.home_taken(parts, body).await
+            }
+            (&Method::PUT, path) if path.starts_with(preparations::PATH) => {
+                self.preparation_taken(parts, body).await
+            }
+            (&Method::GET, path) if path.starts_with(preparations::PATH) => {
+                self.preparation_status(parts).await
             }
             (_, path) if members::serves(path) => self.members(parts, body).await,
             _ => self.blob(parts, body).await,
