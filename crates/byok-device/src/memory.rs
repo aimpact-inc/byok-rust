@@ -595,43 +595,26 @@ pub struct ScopedMemoryEntry {
     pub conflict_free: bool,
 }
 
-/// Canonical exact-match deduplication key (`ADR-0025 §3.5`).
+/// UTF-8 byte-exact deduplication key (`ADR-0025 §3.5`).
 ///
-/// Applies Unicode NFKC, collapses contiguous ASCII whitespace to one space, trims, and lowercases
-/// ASCII only. Intentionally preserves punctuation, negation words, stopwords, and non-ASCII case
-/// so opposite instructions never collide.
+/// Preserves case, ASCII/Unicode whitespace, fullwidth/halfwidth forms, punctuation, and
+/// negations so only byte-identical entries may auto-merge. NFKC and lowercase folding remain
+/// strictly inside [`MemoryIndex`] search tokenization.
 pub fn exact_dedup_key(text: &str) -> String {
-    let nfkc: String = text.nfkc().collect();
-    let mut out = String::with_capacity(nfkc.len());
-    let mut pending_space = false;
-    for ch in nfkc.chars() {
-        if ch.is_ascii_whitespace() {
-            pending_space = !out.is_empty();
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(ch.to_ascii_lowercase());
-        }
-    }
-    out
+    text.to_owned()
 }
 
 /// Returns groups of indices (`len >= 2`) eligible for automatic exact deduplication.
 ///
-/// Only entries sharing an identical `(tenant, bot_id, scope)`, identical [`exact_dedup_key`],
-/// and `conflict_free == true` are grouped. Vector similarity is never used.
+/// Only non-blank entries sharing an identical `(tenant, bot_id, scope)`, identical
+/// [`exact_dedup_key`], and `conflict_free == true` are grouped. Vector similarity is never used.
 pub fn exact_duplicates(entries: &[ScopedMemoryEntry]) -> Vec<Vec<usize>> {
     let mut groups: BTreeMap<(&MemoryPartition, String), Vec<usize>> = BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
-        if !entry.conflict_free {
+        if !entry.conflict_free || entry.text.trim().is_empty() {
             continue;
         }
         let key = exact_dedup_key(&entry.text);
-        if key.is_empty() {
-            continue;
-        }
         groups
             .entry((&entry.partition, key))
             .or_default()
@@ -992,6 +975,16 @@ struct SnapshotEntry {
     before_revision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_revision: Option<String>,
+}
+
+/// Multi-file apply progress derived from a persisted plan snapshot after interruption or conflict.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanProgress {
+    pub applied: Vec<String>,
+    pub pending: Vec<String>,
+    pub diverged: Vec<String>,
 }
 
 /// Metadata identifying one pre-consolidation backup stored outside `notes/`.
@@ -1035,6 +1028,28 @@ impl MemoryBackupStore {
         night: &str,
         paths: &[String],
     ) -> io::Result<SnapshotManifest> {
+        self.save_snapshot_inner(home, night, paths, None)
+    }
+
+    /// Persists pre-write contents, `before_revision`, and planned `after_revision` for every file
+    /// before a multi-file consolidation plan writes its first file.
+    pub fn save_plan_snapshot(
+        &self,
+        home: &Directory,
+        night: &str,
+        planned_after: &BTreeMap<String, String>,
+    ) -> io::Result<SnapshotManifest> {
+        let paths: Vec<String> = planned_after.keys().cloned().collect();
+        self.save_snapshot_inner(home, night, &paths, Some(planned_after))
+    }
+
+    fn save_snapshot_inner(
+        &self,
+        home: &Directory,
+        night: &str,
+        paths: &[String],
+        planned_after: Option<&BTreeMap<String, String>>,
+    ) -> io::Result<SnapshotManifest> {
         let mut entries = Vec::with_capacity(paths.len());
         let mut unique = BTreeSet::new();
         for path in paths {
@@ -1055,10 +1070,13 @@ impl MemoryBackupStore {
                 }
                 None => (None, revision("")),
             };
+            let after_revision =
+                planned_after.and_then(|planned| planned.get(path.as_str()).cloned());
             entries.push(SnapshotEntry {
                 path: path.clone(),
                 before_revision,
                 content,
+                after_revision,
             });
         }
         let payload = serde_json::to_vec(&entries).map_err(io::Error::other)?;
@@ -1086,14 +1104,7 @@ impl MemoryBackupStore {
         Ok(manifest)
     }
 
-    /// Restores every file whose current revision equals `applied_after[path]`.
-    /// Files modified after consolidation are never overwritten and are listed in `conflicts`.
-    pub fn rollback_snapshot(
-        &self,
-        home: &Directory,
-        snapshot_id: &str,
-        applied_after: &BTreeMap<String, String>,
-    ) -> io::Result<RollbackReport> {
+    fn load_manifest(&self, snapshot_id: &str) -> io::Result<SnapshotManifest> {
         if snapshot_id.is_empty()
             || !snapshot_id
                 .bytes()
@@ -1106,18 +1117,59 @@ impl MemoryBackupStore {
         }
         let file = self.backup_dir.join(format!("{snapshot_id}.json"));
         let raw = fs::read_to_string(file)?;
-        let manifest: SnapshotManifest = serde_json::from_str(&raw).map_err(io::Error::other)?;
+        serde_json::from_str(&raw).map_err(io::Error::other)
+    }
+
+    /// Classifies each file in a persisted snapshot as `applied`, `pending`, or `diverged`.
+    /// Never writes files or resumes an interrupted plan.
+    pub fn inspect_progress(
+        &self,
+        home: &Directory,
+        snapshot_id: &str,
+    ) -> io::Result<PlanProgress> {
+        let manifest = self.load_manifest(snapshot_id)?;
+        let mut progress = PlanProgress::default();
+        for entry in manifest.entries {
+            let current = read(home, &entry.path, MOST_NOTE_BYTES).map_err(io::Error::other)?;
+            let current_rev = current
+                .as_ref()
+                .map_or_else(|| revision(""), |found| revision(&found.text));
+            match entry.after_revision.as_deref() {
+                Some(after) if current_rev == after => progress.applied.push(entry.path),
+                _ if current_rev == entry.before_revision => progress.pending.push(entry.path),
+                _ => progress.diverged.push(entry.path),
+            }
+        }
+        Ok(progress)
+    }
+
+    /// Restores every file whose current revision equals the applied/planned `after_revision`.
+    /// Pending files still at `before_revision` (when `after_revision != before_revision`) are left
+    /// untouched without conflict. Files matching neither are reported in `conflicts`.
+    pub fn rollback_snapshot(
+        &self,
+        home: &Directory,
+        snapshot_id: &str,
+        applied_after: &BTreeMap<String, String>,
+    ) -> io::Result<RollbackReport> {
+        let manifest = self.load_manifest(snapshot_id)?;
         let mut report = RollbackReport::default();
         for entry in manifest.entries {
-            let expected = applied_after
+            let after = applied_after
                 .get(&entry.path)
                 .map(String::as_str)
-                .unwrap_or(&entry.before_revision);
+                .or(entry.after_revision.as_deref());
+            let expected = after.unwrap_or(&entry.before_revision);
             let current = read(home, &entry.path, MOST_NOTE_BYTES).map_err(io::Error::other)?;
             let (current_rev, seen) = match &current {
                 Some(found) => (revision(&found.text), Some(found.version)),
                 None => (revision(""), None),
             };
+            if after.is_some_and(|planned| planned != entry.before_revision)
+                && current_rev == entry.before_revision
+            {
+                continue;
+            }
             if current_rev != expected {
                 report.conflicts.push(RollbackConflict {
                     path: entry.path,
