@@ -21,7 +21,7 @@ use crate::rules::{
     Mode, NewAsk, Offer, OnCard, OnQuestion, OpenRoutines, Outcome, Plan, Proposal, Question,
     QuestionEnd, Reach, Reacted, Reactions, Receipt, Refusal, Replaced, Reply, Report, Room, Root,
     Routine, Row, Rule, Running, Scope, Setup, SlotsOf, Standing, Target, Thread, Title, Turn,
-    TurnEnd, Usage, Verdict, WorkingStateRow, decide, decide_once,
+    TurnEnd, Usage, Verdict, WorkClass, WorkingStateRow, decide, decide_once,
 };
 use crate::{BotId, CardId, ClaimId, PersonId, QuestionId, ThreadId, TurnId};
 use async_trait::async_trait;
@@ -166,6 +166,7 @@ pub enum Intent {
         request: String,
         authority: Authority,
         audience: Audience,
+        work_class: WorkClass,
     },
     Dream {
         thread: ThreadId,
@@ -1508,6 +1509,7 @@ impl Loaded {
                 request,
                 authority,
                 audience,
+                work_class,
                 ..
             } => Command::Trigger {
                 bot: the_bot()?,
@@ -1516,6 +1518,7 @@ impl Loaded {
                 request: request.clone(),
                 authority: *authority,
                 audience: *audience,
+                work_class: *work_class,
             },
             Intent::Dream { new, request, .. } => Command::Dream {
                 bot: the_bot()?,

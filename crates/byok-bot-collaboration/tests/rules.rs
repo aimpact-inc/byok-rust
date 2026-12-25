@@ -316,6 +316,7 @@ impl World {
                 request: "event".into(),
                 authority: Authority::Bot,
                 audience: Audience::DirectOwner,
+                work_class: WorkClass::Maintenance,
             },
             Step::Start(opening, device) => {
                 let next = thread.next().ok_or(Refusal::NothingToStart)?;
@@ -1015,7 +1016,15 @@ fn every_state_of_the_plan_of_a_routine_keeps_the_rules() {
     );
     let first = |authority| {
         let (id, bot) = (id.clone(), bot.clone());
-        Routine::new(id, bot, daily(9), prompt("Report"), authority, begin)
+        Routine::new(
+            id,
+            bot,
+            daily(9),
+            prompt("Report"),
+            authority,
+            WorkClass::Maintenance,
+            begin,
+        )
     };
     let mut seen = HashSet::new();
     let mut met = BTreeSet::new();
@@ -1140,7 +1149,15 @@ fn a_time_that_was_missed_long_ago_starts_nothing() {
     let (id, bot) = (ThreadId::new("r").unwrap(), BotId::new("bot").unwrap());
     let prompt = Prompt::new("Report").unwrap();
     let begin = 1_767_225_600_000;
-    let routine = Routine::new(id, bot, schedule, prompt, Authority::Owner, begin);
+    let routine = Routine::new(
+        id,
+        bot,
+        schedule,
+        prompt,
+        Authority::Owner,
+        WorkClass::Maintenance,
+        begin,
+    );
     let at = routine.next.unwrap();
     assert_eq!(at, begin + day);
     assert!(matches!(routine.come(at + 7 * day), Some(Come::Start(_))));
@@ -1503,6 +1520,7 @@ fn a_full_queue_refuses_more_work() {
         request: "event".into(),
         authority: Authority::Bot,
         audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
     };
     assert_eq!(decide(command, NOW), Err(Refusal::QueueFull));
 }
@@ -1523,6 +1541,7 @@ fn a_repeated_request_gets_the_first_reply() {
             request: "event".into(),
             authority: Authority::Bot,
             audience: Audience::DirectOwner,
+            work_class: WorkClass::Maintenance,
         };
         decide_once(request, command, NOW)
     };
@@ -1560,6 +1579,7 @@ fn rows_that_do_not_belong_together_are_refused() {
         request: "event".into(),
         authority: Authority::Bot,
         audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
     };
     let start = |root, workers, device| Command::Start {
         bot: &waits.bot,

@@ -6,10 +6,16 @@
 //! keeping the last processed night, so re-enabling or changing the schedule on the same night
 //! never starts a second turn for that night.
 
+use super::memory::{
+    DedupDecision, MOST_RESIDENT_BYTES, MemoryEntryRef, MemoryOriginAnchor, MemoryPartition,
+    MemoryScope, ReviewCandidate, ReviewCandidateKind, VerifiedOrigin, can_auto_merge,
+    exact_dedup_key, sha256_bytes,
+};
 use super::{Bot, Refusal, Standing};
 use crate::{BotId, TurnId};
 use byok_host::schedule::{Fields, Schedule, Unfit};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Default local hour for nightly memory consolidation (03:00).
@@ -435,6 +441,295 @@ fn missed(schedule: &Nightly, scheduled: u64, now: u64) -> Option<u64> {
         time = schedule.next(at);
     }
     latest
+}
+
+/// Kind of dry-run memory consolidation action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsolidationAction {
+    MergeExact,
+    CompactResident,
+    FlagReview,
+}
+
+/// One planned operation inside a [`ConsolidationPlan`] guarded by `expected_revision`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsolidationOp {
+    pub path: String,
+    pub expected_revision: String,
+    pub action: ConsolidationAction,
+    pub before_sha256: [u8; 32],
+    pub after_sha256: [u8; 32],
+    pub diff_summary: String,
+    pub anchors: Vec<MemoryOriginAnchor>,
+}
+
+/// Dry-run preview produced before applying memory consolidation edits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsolidationPlan {
+    pub night: Night,
+    pub scope: MemoryScope,
+    pub ops: Vec<ConsolidationOp>,
+    pub blocked_candidates: Vec<ReviewCandidate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanConflict {
+    pub path: String,
+    pub expected_revision: String,
+    pub actual_revision: Option<String>,
+    pub reason: String,
+}
+
+/// Pre-consolidation full file content captured outside `notes/` for CAS rollback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsolidationSnapshotFile {
+    pub path: String,
+    pub content: String,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsolidationSnapshot {
+    pub night: Night,
+    pub manifest_sha256: [u8; 32],
+    pub files: Vec<ConsolidationSnapshotFile>,
+}
+
+/// Observed state of one consolidated file when planning a CAS rollback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackEntry {
+    pub path: String,
+    pub current_revision: [u8; 32],
+    pub applied_after_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackConflict {
+    pub path: String,
+    pub expected_sha256: [u8; 32],
+    pub actual_sha256: Option<[u8; 32]>,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackOutcome {
+    pub restore: Vec<ConsolidationSnapshotFile>,
+    pub conflicts: Vec<RollbackConflict>,
+}
+
+impl ConsolidationPlan {
+    /// Rejects any operation whose target revision changed or disappeared since preview generation.
+    pub fn validate(
+        &self,
+        current_revisions: &BTreeMap<String, String>,
+    ) -> Result<(), Vec<PlanConflict>> {
+        let mut conflicts = Vec::new();
+        for op in &self.ops {
+            match current_revisions.get(&op.path) {
+                None => conflicts.push(PlanConflict {
+                    path: op.path.clone(),
+                    expected_revision: op.expected_revision.clone(),
+                    actual_revision: None,
+                    reason: "file missing before consolidation apply".into(),
+                }),
+                Some(actual) if actual != &op.expected_revision => conflicts.push(PlanConflict {
+                    path: op.path.clone(),
+                    expected_revision: op.expected_revision.clone(),
+                    actual_revision: Some(actual.clone()),
+                    reason: "file revision changed since preview".into(),
+                }),
+                Some(_) => {}
+            }
+        }
+        if conflicts.is_empty() {
+            Ok(())
+        } else {
+            Err(conflicts)
+        }
+    }
+}
+
+impl ConsolidationSnapshot {
+    /// Captures exact UTF-8 contents and computes a deterministic SHA-256 manifest digest.
+    pub fn capture(night: Night, files: Vec<(String, String)>) -> Self {
+        let mut captured: Vec<ConsolidationSnapshotFile> = files
+            .into_iter()
+            .map(|(path, content)| {
+                let sha256 = sha256_bytes(content.as_bytes());
+                ConsolidationSnapshotFile {
+                    path,
+                    content,
+                    sha256,
+                }
+            })
+            .collect();
+        captured.sort_by(|left, right| left.path.cmp(&right.path));
+        let manifest_pairs: Vec<(&str, &[u8; 32])> = captured
+            .iter()
+            .map(|file| (file.path.as_str(), &file.sha256))
+            .collect();
+        let encoded = serde_json::to_vec(&manifest_pairs).expect("manifest pairs are JSON");
+        Self {
+            night,
+            manifest_sha256: sha256_bytes(&encoded),
+            files: captured,
+        }
+    }
+}
+
+/// Computes CAS rollback restorations: files edited after consolidation become conflicts instead
+/// of being silently overwritten.
+pub fn plan_rollback(
+    snapshot: &ConsolidationSnapshot,
+    current: &[RollbackEntry],
+) -> RollbackOutcome {
+    let by_path: BTreeMap<&str, &RollbackEntry> = current
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let mut restore = Vec::new();
+    let mut conflicts = Vec::new();
+    for file in &snapshot.files {
+        match by_path.get(file.path.as_str()) {
+            None => conflicts.push(RollbackConflict {
+                path: file.path.clone(),
+                expected_sha256: file.sha256,
+                actual_sha256: None,
+                reason: "file missing or untracked during rollback".into(),
+            }),
+            Some(entry) if entry.current_revision != entry.applied_after_sha256 => {
+                conflicts.push(RollbackConflict {
+                    path: file.path.clone(),
+                    expected_sha256: entry.applied_after_sha256,
+                    actual_sha256: Some(entry.current_revision),
+                    reason: "file was modified after consolidation".into(),
+                });
+            }
+            Some(_) => restore.push(file.clone()),
+        }
+    }
+    RollbackOutcome { restore, conflicts }
+}
+
+/// Builds a dry-run [`ConsolidationPlan`] scoped strictly to `partition`.
+///
+/// Only exact normalized-text duplicates within the same `(tenant, bot_id, scope)` and without
+/// anchor/validity conflicts become `MergeExact` ops. Verified owner anchors are preserved.
+pub fn build_consolidation_plan(
+    night: Night,
+    partition: &MemoryPartition,
+    entries: &[MemoryEntryRef],
+    resident: Option<(&str, &str)>,
+) -> ConsolidationPlan {
+    let mut ops = Vec::new();
+    let mut blocked_candidates = Vec::new();
+    let mut groups: BTreeMap<String, Vec<&MemoryEntryRef>> = BTreeMap::new();
+
+    for entry in entries {
+        if entry.partition != *partition {
+            blocked_candidates.push(ReviewCandidate {
+                kind: ReviewCandidateKind::PossibleConflict,
+                entry_revisions: vec![entry.revision.clone()],
+                reason: "entry belongs to a different (tenant, bot_id, scope) partition".into(),
+            });
+            continue;
+        }
+        groups
+            .entry(exact_dedup_key(&entry.text))
+            .or_default()
+            .push(entry);
+    }
+
+    for group in groups.into_values() {
+        if group.len() < 2 {
+            continue;
+        }
+        // Prefer a representative backed by a verified owner utterance so anchors stay intact.
+        let rep_idx = group
+            .iter()
+            .position(|entry| {
+                entry
+                    .anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.origin == VerifiedOrigin::RealOwnerMessage)
+            })
+            .unwrap_or(0);
+        let rep = group[rep_idx];
+        let mut conflicted = false;
+        let mut mergeable = Vec::new();
+        for (idx, candidate) in group.iter().enumerate() {
+            if idx == rep_idx {
+                continue;
+            }
+            match can_auto_merge(rep, candidate) {
+                DedupDecision::AutoMergeExact => mergeable.push(*candidate),
+                DedupDecision::FlagConflict
+                | DedupDecision::KeepSeparateDifferentPartition
+                | DedupDecision::KeepSeparateDifferentText => {
+                    conflicted = true;
+                }
+            }
+        }
+        if conflicted {
+            blocked_candidates.push(ReviewCandidate {
+                kind: ReviewCandidateKind::PossibleConflict,
+                entry_revisions: group.iter().map(|entry| entry.revision.clone()).collect(),
+                reason: "exact normalized text matches but anchors or validity intervals conflict"
+                    .into(),
+            });
+            continue;
+        }
+        let anchors: Vec<MemoryOriginAnchor> = group
+            .iter()
+            .filter_map(|entry| entry.anchor.clone())
+            .collect();
+        let after_sha256 = sha256_bytes(rep.text.as_bytes());
+        for dup in mergeable {
+            ops.push(ConsolidationOp {
+                path: dup.path.clone(),
+                expected_revision: dup.revision.clone(),
+                action: ConsolidationAction::MergeExact,
+                before_sha256: sha256_bytes(dup.text.as_bytes()),
+                after_sha256,
+                diff_summary: format!("merge exact duplicate in {} into {}", dup.path, rep.path),
+                anchors: anchors.clone(),
+            });
+        }
+    }
+
+    if let Some((revision, content)) = resident
+        && content.len() > MOST_RESIDENT_BYTES
+    {
+        let before_sha256 = sha256_bytes(content.as_bytes());
+        ops.push(ConsolidationOp {
+            path: "MEMORY.md".into(),
+            expected_revision: revision.to_owned(),
+            action: ConsolidationAction::CompactResident,
+            before_sha256,
+            after_sha256: before_sha256,
+            diff_summary: format!(
+                "MEMORY.md is {} UTF-8 bytes (exceeds {MOST_RESIDENT_BYTES}); compact details into notes/",
+                content.len()
+            ),
+            anchors: Vec::new(),
+        });
+    }
+
+    ConsolidationPlan {
+        night,
+        scope: partition.scope.clone(),
+        ops,
+        blocked_candidates,
+    }
 }
 
 #[cfg(test)]

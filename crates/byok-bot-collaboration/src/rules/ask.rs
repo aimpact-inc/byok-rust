@@ -4,6 +4,7 @@
 use super::card::Step;
 use super::channel::Audience;
 use super::thread::New;
+use super::work::WorkClass;
 use super::{
     Action, Answers, Authority, Bot, Card, Deed, Kind, Lane, Proposal, Question, Reach, Refusal,
     Root, Row, Rule, Source, Target, Thread, Turn,
@@ -63,6 +64,8 @@ pub struct About {
     pub authority: Authority,
     #[serde(default)]
     pub audience: Audience,
+    #[serde(default = "WorkClass::required")]
+    pub work_class: WorkClass,
     /// Only this person can answer.
     pub owner: PersonId,
 }
@@ -268,6 +271,7 @@ impl Asking<'_> {
             of_main: root.of_main,
             authority: self.turn.authority,
             audience: self.turn.audience,
+            work_class: self.turn.work_class,
             owner: self.owner.clone(),
         };
         let card = |id: CardId, digest: String, proposal: Proposal| Card {
@@ -347,6 +351,7 @@ pub(super) fn follow(
         lane: Lane::Foreground,
         authority: about.authority,
         audience: about.audience,
+        work_class: about.work_class,
         source,
         joins_until: None,
     };

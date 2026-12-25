@@ -179,6 +179,15 @@ fn owner_turn() -> Turn {
 }
 
 fn turn(authority: Authority, source: Source) -> Turn {
+    let work_class = match source {
+        Source::Dream { .. } | Source::Event { .. } => WorkClass::Maintenance,
+        Source::Owner { .. }
+        | Source::Bot { .. }
+        | Source::Forward { .. }
+        | Source::Reports { .. }
+        | Source::Answer { .. }
+        | Source::Action { .. } => WorkClass::Required,
+    };
     Turn {
         id: TurnId::new("turn").unwrap(),
         thread: ThreadId::new("thread").unwrap(),
@@ -186,6 +195,7 @@ fn turn(authority: Authority, source: Source) -> Turn {
         ordinal: 1,
         authority,
         audience: Audience::DirectOwner,
+        work_class,
         source,
     }
 }

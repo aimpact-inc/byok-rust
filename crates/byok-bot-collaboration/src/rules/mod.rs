@@ -14,6 +14,7 @@ mod card;
 pub mod channel;
 mod deed;
 pub mod dream;
+pub mod memory;
 pub mod outbox;
 mod question;
 mod quote;
@@ -24,6 +25,7 @@ mod rule;
 mod slots;
 mod thread;
 mod turn;
+pub mod work;
 pub mod working_state;
 
 pub use ask::{ASKS_MAX, About, Ask, NewAsk, Refused, Wanted, WhyNot};
@@ -42,6 +44,17 @@ pub use deed::{
     ACTIVE_THREADS_MAX, CONTINUED_PER_ROOT, CONTINUED_PER_THREAD, Deed, FORWARDS_PER_TURN,
     MESSAGES_PER_ROOT, OPENED_PER_ROOT, REACTIONS_PER_MESSAGE, REACTIONS_PER_TURN, Reach, Reacted,
     Reactions,
+};
+pub use dream::{
+    ConsolidationAction, ConsolidationOp, ConsolidationPlan, ConsolidationSnapshot,
+    ConsolidationSnapshotFile, PlanConflict, RollbackConflict, RollbackEntry, RollbackOutcome,
+    build_consolidation_plan, plan_rollback,
+};
+pub use memory::{
+    AnchorError, DedupDecision, MOST_RESIDENT_BYTES, MemoryEntryRef, MemoryOriginAnchor,
+    MemoryPartition, MemoryScope, PromotionDecision, ReviewCandidate, ReviewCandidateKind,
+    ScopeError, VerifiedOrigin, build_owner_anchor, can_auto_merge, can_auto_promote_global,
+    exact_dedup_key, origin_of, verify_owner_anchor,
 };
 pub use outbox::{OutboxEvent, OutboxHead, OutboxItem, OutboxPage, OutboxState, Subject};
 pub use question::{
@@ -64,6 +77,10 @@ pub use thread::{
 };
 pub use turn::{
     Authority, Coalesce, CoalesceError, Ending, Failure, Message, Quota, Source, Turn, TurnEnd,
+};
+pub use work::{
+    AdmissionDenial, AdmissionInput, AuthDenial, CollaborationAdmission, NecessityDenial,
+    WorkClass, check_admission, event_work_class, inherit_work_class,
 };
 pub use working_state::{
     MAX_WORKING_STATE_BYTES, WorkingState, WorkingStateError, WorkingStateInput, WorkingStateRow,
@@ -136,6 +153,8 @@ pub enum Command<'a> {
         /// from outside.
         authority: Authority,
         audience: Audience,
+        /// Elasticity class (defaults to [`WorkClass::Maintenance`] via [`event_work_class`]).
+        work_class: WorkClass,
     },
     /// Nightly memory consolidation on the Bot's main thread.
     Dream {
@@ -668,6 +687,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 lane: Lane::Foreground,
                 authority,
                 audience,
+                work_class: WorkClass::Required,
                 source: Source::Owner { sender, messages },
                 joins_until: window.map(|coalesce| now.saturating_add(coalesce.window_ms())),
             };
@@ -696,6 +716,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             request,
             authority,
             audience,
+            work_class,
         } => {
             thread.belongs_to(&bot.id)?;
             bot.takes_work()?;
@@ -707,6 +728,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 lane: Lane::Background,
                 authority,
                 audience,
+                work_class,
                 source: Source::Event { request },
                 joins_until: None,
             };
@@ -731,6 +753,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 lane: Lane::Background,
                 authority: Authority::Bot,
                 audience: Audience::DirectOwner,
+                work_class: WorkClass::Maintenance,
                 source: Source::Dream { request },
                 joins_until: None,
             };
@@ -1001,9 +1024,10 @@ fn new_root(
     mut rows: Vec<Row>,
 ) -> Result<Decision, Refusal> {
     let audience = new.audience;
+    let work_class = new.work_class;
     let turn = thread.add(new, now)?;
     let id = turn.id.clone();
-    let root = Root::new_with_audience(id.clone(), thread.is_main(), audience);
+    let root = Root::new_with_context(id.clone(), thread.is_main(), audience, work_class);
     rows.extend([Row::Thread(thread), Row::Turn(turn), Row::Root(root)]);
     Ok(commit(rows, Reply::Turn(id)))
 }

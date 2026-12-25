@@ -320,6 +320,33 @@ byok-bot-collaboration	byok_bot_collaboration::dream::Became::Nothing::why	field
 byok-bot-collaboration	byok_bot_collaboration::dream::Became::Turn	variant	Turn	pub byok_bot_collaboration::dream::Became::Turn	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Became::Turn::is_late	field	is_late	pub byok_bot_collaboration::dream::Became::Turn::is_late: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Became::Turn::turn	field	turn	pub byok_bot_collaboration::dream::Became::Turn::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationAction	enum	ConsolidationAction	pub enum byok_bot_collaboration::dream::ConsolidationAction	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationAction::CompactResident	variant	CompactResident	pub byok_bot_collaboration::dream::ConsolidationAction::CompactResident	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationAction::FlagReview	variant	FlagReview	pub byok_bot_collaboration::dream::ConsolidationAction::FlagReview	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationAction::MergeExact	variant	MergeExact	pub byok_bot_collaboration::dream::ConsolidationAction::MergeExact	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationOp	struct	ConsolidationOp	pub struct byok_bot_collaboration::dream::ConsolidationOp	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationOp::action	field	action	pub byok_bot_collaboration::dream::ConsolidationOp::action: byok_bot_collaboration::rules::dream::ConsolidationAction	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationOp::after_sha256	field	after_sha256	pub byok_bot_collaboration::dream::ConsolidationOp::after_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationOp::anchors	field	anchors	pub byok_bot_collaboration::dream::ConsolidationOp::anchors: alloc::vec::Vec<byok_bot_collaboration::rules::memory::MemoryOriginAnchor>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationOp::before_sha256	field	before_sha256	pub byok_bot_collaboration::dream::ConsolidationOp::before_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationOp::diff_summary	field	diff_summary	pub byok_bot_collaboration::dream::ConsolidationOp::diff_summary: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationOp::expected_revision	field	expected_revision	pub byok_bot_collaboration::dream::ConsolidationOp::expected_revision: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationOp::path	field	path	pub byok_bot_collaboration::dream::ConsolidationOp::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationPlan	struct	ConsolidationPlan	pub struct byok_bot_collaboration::dream::ConsolidationPlan	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationPlan::blocked_candidates	field	blocked_candidates	pub byok_bot_collaboration::dream::ConsolidationPlan::blocked_candidates: alloc::vec::Vec<byok_bot_collaboration::rules::memory::ReviewCandidate>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationPlan::night	field	night	pub byok_bot_collaboration::dream::ConsolidationPlan::night: byok_bot_collaboration::rules::dream::Night	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationPlan::ops	field	ops	pub byok_bot_collaboration::dream::ConsolidationPlan::ops: alloc::vec::Vec<byok_bot_collaboration::rules::dream::ConsolidationOp>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationPlan::scope	field	scope	pub byok_bot_collaboration::dream::ConsolidationPlan::scope: byok_bot_collaboration::rules::memory::MemoryScope	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationPlan::validate	method	validate	pub fn byok_bot_collaboration::rules::dream::ConsolidationPlan::validate(&self, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> core::result::Result<(), alloc::vec::Vec<byok_bot_collaboration::rules::dream::PlanConflict>>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationSnapshot	struct	ConsolidationSnapshot	pub struct byok_bot_collaboration::dream::ConsolidationSnapshot	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationSnapshot::capture	method	capture	pub fn byok_bot_collaboration::rules::dream::ConsolidationSnapshot::capture(byok_bot_collaboration::rules::dream::Night, alloc::vec::Vec<(alloc::string::String, alloc::string::String)>) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationSnapshot::files	field	files	pub byok_bot_collaboration::dream::ConsolidationSnapshot::files: alloc::vec::Vec<byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationSnapshot::manifest_sha256	field	manifest_sha256	pub byok_bot_collaboration::dream::ConsolidationSnapshot::manifest_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationSnapshot::night	field	night	pub byok_bot_collaboration::dream::ConsolidationSnapshot::night: byok_bot_collaboration::rules::dream::Night	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationSnapshotFile	struct	ConsolidationSnapshotFile	pub struct byok_bot_collaboration::dream::ConsolidationSnapshotFile	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationSnapshotFile::content	field	content	pub byok_bot_collaboration::dream::ConsolidationSnapshotFile::content: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationSnapshotFile::path	field	path	pub byok_bot_collaboration::dream::ConsolidationSnapshotFile::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::ConsolidationSnapshotFile::sha256	field	sha256	pub byok_bot_collaboration::dream::ConsolidationSnapshotFile::sha256: [u8; 32]	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DEFAULT_HOUR	constant	DEFAULT_HOUR	pub const byok_bot_collaboration::dream::DEFAULT_HOUR: i8	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DEFAULT_MINUTE	constant	DEFAULT_MINUTE	pub const byok_bot_collaboration::dream::DEFAULT_MINUTE: i8	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Dream	struct	Dream	pub struct byok_bot_collaboration::dream::Dream	all	-
@@ -364,6 +391,26 @@ byok-bot-collaboration	byok_bot_collaboration::dream::Passed	struct	Passed	pub s
 byok-bot-collaboration	byok_bot_collaboration::dream::Passed::became	field	became	pub byok_bot_collaboration::dream::Passed::became: byok_bot_collaboration::rules::dream::Became	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Passed::night	field	night	pub byok_bot_collaboration::dream::Passed::night: byok_bot_collaboration::rules::dream::Night	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Passed::planned	field	planned	pub byok_bot_collaboration::dream::Passed::planned: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::PlanConflict	struct	PlanConflict	pub struct byok_bot_collaboration::dream::PlanConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::PlanConflict::actual_revision	field	actual_revision	pub byok_bot_collaboration::dream::PlanConflict::actual_revision: core::option::Option<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::PlanConflict::expected_revision	field	expected_revision	pub byok_bot_collaboration::dream::PlanConflict::expected_revision: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::PlanConflict::path	field	path	pub byok_bot_collaboration::dream::PlanConflict::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::PlanConflict::reason	field	reason	pub byok_bot_collaboration::dream::PlanConflict::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackConflict	struct	RollbackConflict	pub struct byok_bot_collaboration::dream::RollbackConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackConflict::actual_sha256	field	actual_sha256	pub byok_bot_collaboration::dream::RollbackConflict::actual_sha256: core::option::Option<[u8; 32]>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackConflict::expected_sha256	field	expected_sha256	pub byok_bot_collaboration::dream::RollbackConflict::expected_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackConflict::path	field	path	pub byok_bot_collaboration::dream::RollbackConflict::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackConflict::reason	field	reason	pub byok_bot_collaboration::dream::RollbackConflict::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackEntry	struct	RollbackEntry	pub struct byok_bot_collaboration::dream::RollbackEntry	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackEntry::applied_after_sha256	field	applied_after_sha256	pub byok_bot_collaboration::dream::RollbackEntry::applied_after_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackEntry::current_revision	field	current_revision	pub byok_bot_collaboration::dream::RollbackEntry::current_revision: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackEntry::path	field	path	pub byok_bot_collaboration::dream::RollbackEntry::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackOutcome	struct	RollbackOutcome	pub struct byok_bot_collaboration::dream::RollbackOutcome	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackOutcome::conflicts	field	conflicts	pub byok_bot_collaboration::dream::RollbackOutcome::conflicts: alloc::vec::Vec<byok_bot_collaboration::rules::dream::RollbackConflict>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::RollbackOutcome::restore	field	restore	pub byok_bot_collaboration::dream::RollbackOutcome::restore: alloc::vec::Vec<byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::build_consolidation_plan	function	build_consolidation_plan	pub fn byok_bot_collaboration::dream::build_consolidation_plan(byok_bot_collaboration::rules::dream::Night, &byok_bot_collaboration::rules::memory::MemoryPartition, &[byok_bot_collaboration::rules::memory::MemoryEntryRef], core::option::Option<(&str, &str)>) -> byok_bot_collaboration::rules::dream::ConsolidationPlan	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::plan_rollback	function	plan_rollback	pub fn byok_bot_collaboration::dream::plan_rollback(&byok_bot_collaboration::rules::dream::ConsolidationSnapshot, &[byok_bot_collaboration::rules::dream::RollbackEntry]) -> byok_bot_collaboration::rules::dream::RollbackOutcome	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::preview_consolidation	function	preview_consolidation	pub fn byok_bot_collaboration::dream::preview_consolidation(byok_bot_collaboration::rules::dream::Night, &byok_bot_collaboration::rules::memory::MemoryPartition, &[byok_bot_collaboration::rules::memory::MemoryEntryRef], core::option::Option<(&str, &str)>) -> byok_bot_collaboration::rules::dream::ConsolidationPlan	all	-
 byok-bot-collaboration	byok_bot_collaboration::outbox	module	outbox	pub mod byok_bot_collaboration::outbox	all	-
 byok-bot-collaboration	byok_bot_collaboration::outbox::ATTEMPT_ACTIVE	constant	ATTEMPT_ACTIVE	pub const byok_bot_collaboration::outbox::ATTEMPT_ACTIVE: &str	all	-
 byok-bot-collaboration	byok_bot_collaboration::outbox::OWNER_OPEN	constant	OWNER_OPEN	pub const byok_bot_collaboration::outbox::OWNER_OPEN: &str	all	-
@@ -389,6 +436,7 @@ byok-bot-collaboration	byok_bot_collaboration::routine::New::bot	field	bot	pub b
 byok-bot-collaboration	byok_bot_collaboration::routine::New::id	field	id	pub byok_bot_collaboration::routine::New::id: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine::New::prompt	field	prompt	pub byok_bot_collaboration::routine::New::prompt: byok_bot_collaboration::rules::Prompt	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine::New::schedule	field	schedule	pub byok_bot_collaboration::routine::New::schedule: byok_host::schedule::Schedule	all	-
+byok-bot-collaboration	byok_bot_collaboration::routine::New::work_class	field	work_class	pub byok_bot_collaboration::routine::New::work_class: core::option::Option<byok_bot_collaboration::rules::work::WorkClass>	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine::Routines	struct	Routines	pub struct byok_bot_collaboration::routine::Routines	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine::Routines::advance	method	advance	pub async fn byok_bot_collaboration::routine::Routines::advance(&self, u64) -> core::result::Result<alloc::vec::Vec<(byok_store::runs::WakingRow, byok_bot_collaboration::routine::Error)>, byok_store::StoreError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::routine::Routines::create	method	create	pub async fn byok_bot_collaboration::routine::Routines::create(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, &byok_bot_collaboration::routine::New, u64) -> core::result::Result<(), byok_bot_collaboration::routine::Error>	all	-
@@ -410,6 +458,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::About::owner	field	owner	p
 byok-bot-collaboration	byok_bot_collaboration::rules::About::root	field	root	pub byok_bot_collaboration::rules::About::root: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::About::thread	field	thread	pub byok_bot_collaboration::rules::About::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::About::turn	field	turn	pub byok_bot_collaboration::rules::About::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::About::work_class	field	work_class	pub byok_bot_collaboration::rules::About::work_class: byok_bot_collaboration::rules::work::WorkClass	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Account	enum	Account	pub enum byok_bot_collaboration::rules::Account	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Account::Default	variant	Default	pub byok_bot_collaboration::rules::Account::Default	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Account::Named	variant	Named	pub byok_bot_collaboration::rules::Account::Named(alloc::string::String)	all	-
@@ -434,6 +483,30 @@ byok-bot-collaboration	byok_bot_collaboration::rules::ActionReport::Done::result
 byok-bot-collaboration	byok_bot_collaboration::rules::ActionReport::Failed	variant	Failed	pub byok_bot_collaboration::rules::ActionReport::Failed	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::ActionReport::Failed::error	field	error	pub byok_bot_collaboration::rules::ActionReport::Failed::error: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::ActionReport::NotFoundOut	variant	NotFoundOut	pub byok_bot_collaboration::rules::ActionReport::NotFoundOut	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionDenial	enum	AdmissionDenial	pub enum byok_bot_collaboration::rules::AdmissionDenial	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionDenial::Authorization	variant	Authorization	pub byok_bot_collaboration::rules::AdmissionDenial::Authorization(byok_bot_collaboration::rules::work::AuthDenial)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionDenial::Necessity	variant	Necessity	pub byok_bot_collaboration::rules::AdmissionDenial::Necessity(byok_bot_collaboration::rules::work::NecessityDenial)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionDenial::RootBudgetExhausted	variant	RootBudgetExhausted	pub byok_bot_collaboration::rules::AdmissionDenial::RootBudgetExhausted	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput	struct	AdmissionInput	pub struct byok_bot_collaboration::rules::AdmissionInput<'a>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::bot	field	bot	pub byok_bot_collaboration::rules::AdmissionInput::bot: &'a byok_bot_collaboration::rules::Bot	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::dream_enabled	field	dream_enabled	pub byok_bot_collaboration::rules::AdmissionInput::dream_enabled: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::limits	field	limits	pub byok_bot_collaboration::rules::AdmissionInput::limits: &'a byok_bot_collaboration::rules::Limits	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::min_class	field	min_class	pub byok_bot_collaboration::rules::AdmissionInput::min_class: core::option::Option<byok_bot_collaboration::rules::work::WorkClass>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::now	field	now	pub byok_bot_collaboration::rules::AdmissionInput::now: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::product_authorized	field	product_authorized	pub byok_bot_collaboration::rules::AdmissionInput::product_authorized: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::root	field	root	pub byok_bot_collaboration::rules::AdmissionInput::root: &'a byok_bot_collaboration::rules::Root	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::thread	field	thread	pub byok_bot_collaboration::rules::AdmissionInput::thread: &'a byok_bot_collaboration::rules::Thread	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::turn	field	turn	pub byok_bot_collaboration::rules::AdmissionInput::turn: &'a byok_bot_collaboration::rules::Turn	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AdmissionInput::turn_active	field	turn_active	pub byok_bot_collaboration::rules::AdmissionInput::turn_active: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AnchorError	enum	AnchorError	pub enum byok_bot_collaboration::rules::AnchorError	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AnchorError::IdentityMismatch	variant	IdentityMismatch	pub byok_bot_collaboration::rules::AnchorError::IdentityMismatch	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AnchorError::InvalidQuoteRange	variant	InvalidQuoteRange	pub byok_bot_collaboration::rules::AnchorError::InvalidQuoteRange	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AnchorError::MessageDigestMismatch	variant	MessageDigestMismatch	pub byok_bot_collaboration::rules::AnchorError::MessageDigestMismatch	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AnchorError::MessageNotFound	variant	MessageNotFound	pub byok_bot_collaboration::rules::AnchorError::MessageNotFound	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AnchorError::NotOwnerSource	variant	NotOwnerSource	pub byok_bot_collaboration::rules::AnchorError::NotOwnerSource	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AnchorError::NotRealOwnerOrigin	variant	NotRealOwnerOrigin	pub byok_bot_collaboration::rules::AnchorError::NotRealOwnerOrigin	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AnchorError::QuoteMismatch	variant	QuoteMismatch	pub byok_bot_collaboration::rules::AnchorError::QuoteMismatch	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AnchorError::TimestampMismatch	variant	TimestampMismatch	pub byok_bot_collaboration::rules::AnchorError::TimestampMismatch	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Answer	struct	Answer	pub struct byok_bot_collaboration::rules::Answer	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Answer::at	field	at	pub byok_bot_collaboration::rules::Answer::at: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Answer::digest	field	digest	pub byok_bot_collaboration::rules::Answer::digest: alloc::string::String	all	-
@@ -474,6 +547,11 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Audience	enum	Audience	pub
 byok-bot-collaboration	byok_bot_collaboration::rules::Audience::Coordinated	variant	Coordinated	pub byok_bot_collaboration::rules::Audience::Coordinated	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Audience::Coordinated::is_lead	field	is_lead	pub byok_bot_collaboration::rules::Audience::Coordinated::is_lead: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Audience::DirectOwner	variant	DirectOwner	pub byok_bot_collaboration::rules::Audience::DirectOwner	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AuthDenial	enum	AuthDenial	pub enum byok_bot_collaboration::rules::AuthDenial	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AuthDenial::BotArchived	variant	BotArchived	pub byok_bot_collaboration::rules::AuthDenial::BotArchived	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AuthDenial::BotSuspended	variant	BotSuspended	pub byok_bot_collaboration::rules::AuthDenial::BotSuspended	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AuthDenial::DreamDisabled	variant	DreamDisabled	pub byok_bot_collaboration::rules::AuthDenial::DreamDisabled	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::AuthDenial::ProductDenied	variant	ProductDenied	pub byok_bot_collaboration::rules::AuthDenial::ProductDenied	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Authority	enum	Authority	pub enum byok_bot_collaboration::rules::Authority	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Authority::Bot	variant	Bot	pub byok_bot_collaboration::rules::Authority::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Authority::Outside	variant	Outside	pub byok_bot_collaboration::rules::Authority::Outside	all	-
@@ -541,6 +619,13 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Coalesce::MAX_MESSAGES	ass
 byok-bot-collaboration	byok_bot_collaboration::rules::Coalesce::WINDOW_MS	assoc_const	WINDOW_MS	pub const byok_bot_collaboration::rules::Coalesce::WINDOW_MS: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Coalesce::new	method	new	pub fn byok_bot_collaboration::rules::Coalesce::new(u64, usize, usize, usize) -> core::result::Result<Self, byok_bot_collaboration::rules::CoalesceError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::CoalesceError	struct	CoalesceError	pub struct byok_bot_collaboration::rules::CoalesceError(_)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CollaborationAdmission	struct	CollaborationAdmission	pub struct byok_bot_collaboration::rules::CollaborationAdmission	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CollaborationAdmission::authorized	field	authorized	pub byok_bot_collaboration::rules::CollaborationAdmission::authorized: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CollaborationAdmission::denial	field	denial	pub byok_bot_collaboration::rules::CollaborationAdmission::denial: core::option::Option<byok_bot_collaboration::rules::work::AdmissionDenial>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CollaborationAdmission::is_admitted	method	is_admitted	pub fn byok_bot_collaboration::rules::work::CollaborationAdmission::is_admitted(&self) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CollaborationAdmission::necessary	field	necessary	pub byok_bot_collaboration::rules::CollaborationAdmission::necessary: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CollaborationAdmission::within_budget	field	within_budget	pub byok_bot_collaboration::rules::CollaborationAdmission::within_budget: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CollaborationAdmission::work_class	field	work_class	pub byok_bot_collaboration::rules::CollaborationAdmission::work_class: byok_bot_collaboration::rules::work::WorkClass	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Come	enum	Come	pub enum byok_bot_collaboration::rules::Come	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Come::Start	variant	Start	pub byok_bot_collaboration::rules::Come::Start(byok_bot_collaboration::rules::Start)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Come::TooOld	variant	TooOld	pub byok_bot_collaboration::rules::Come::TooOld	all	-
@@ -674,18 +759,51 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger::bot	fiel
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger::new	field	new	pub byok_bot_collaboration::rules::Command::Trigger::new: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger::request	field	request	pub byok_bot_collaboration::rules::Command::Trigger::request: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger::thread	field	thread	pub byok_bot_collaboration::rules::Command::Trigger::thread: &'a byok_bot_collaboration::rules::Thread	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Trigger::work_class	field	work_class	pub byok_bot_collaboration::rules::Command::Trigger::work_class: byok_bot_collaboration::rules::work::WorkClass	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::ViewThread	variant	ViewThread	pub byok_bot_collaboration::rules::Command::ViewThread	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::ViewThread::result	field	result	pub byok_bot_collaboration::rules::Command::ViewThread::result: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::ViewThread::thread	field	thread	pub byok_bot_collaboration::rules::Command::ViewThread::thread: &'a byok_bot_collaboration::rules::Thread	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Withdraw	variant	Withdraw	pub byok_bot_collaboration::rules::Command::Withdraw	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Withdraw::bot	field	bot	pub byok_bot_collaboration::rules::Command::Withdraw::bot: &'a byok_bot_collaboration::rules::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Withdraw::thread	field	thread	pub byok_bot_collaboration::rules::Command::Withdraw::thread: &'a byok_bot_collaboration::rules::Thread	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationAction	enum	ConsolidationAction	pub enum byok_bot_collaboration::rules::ConsolidationAction	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationAction::CompactResident	variant	CompactResident	pub byok_bot_collaboration::rules::ConsolidationAction::CompactResident	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationAction::FlagReview	variant	FlagReview	pub byok_bot_collaboration::rules::ConsolidationAction::FlagReview	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationAction::MergeExact	variant	MergeExact	pub byok_bot_collaboration::rules::ConsolidationAction::MergeExact	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationOp	struct	ConsolidationOp	pub struct byok_bot_collaboration::rules::ConsolidationOp	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationOp::action	field	action	pub byok_bot_collaboration::rules::ConsolidationOp::action: byok_bot_collaboration::rules::dream::ConsolidationAction	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationOp::after_sha256	field	after_sha256	pub byok_bot_collaboration::rules::ConsolidationOp::after_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationOp::anchors	field	anchors	pub byok_bot_collaboration::rules::ConsolidationOp::anchors: alloc::vec::Vec<byok_bot_collaboration::rules::memory::MemoryOriginAnchor>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationOp::before_sha256	field	before_sha256	pub byok_bot_collaboration::rules::ConsolidationOp::before_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationOp::diff_summary	field	diff_summary	pub byok_bot_collaboration::rules::ConsolidationOp::diff_summary: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationOp::expected_revision	field	expected_revision	pub byok_bot_collaboration::rules::ConsolidationOp::expected_revision: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationOp::path	field	path	pub byok_bot_collaboration::rules::ConsolidationOp::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationPlan	struct	ConsolidationPlan	pub struct byok_bot_collaboration::rules::ConsolidationPlan	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationPlan::blocked_candidates	field	blocked_candidates	pub byok_bot_collaboration::rules::ConsolidationPlan::blocked_candidates: alloc::vec::Vec<byok_bot_collaboration::rules::memory::ReviewCandidate>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationPlan::night	field	night	pub byok_bot_collaboration::rules::ConsolidationPlan::night: byok_bot_collaboration::rules::dream::Night	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationPlan::ops	field	ops	pub byok_bot_collaboration::rules::ConsolidationPlan::ops: alloc::vec::Vec<byok_bot_collaboration::rules::dream::ConsolidationOp>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationPlan::scope	field	scope	pub byok_bot_collaboration::rules::ConsolidationPlan::scope: byok_bot_collaboration::rules::memory::MemoryScope	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationPlan::validate	method	validate	pub fn byok_bot_collaboration::rules::dream::ConsolidationPlan::validate(&self, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> core::result::Result<(), alloc::vec::Vec<byok_bot_collaboration::rules::dream::PlanConflict>>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationSnapshot	struct	ConsolidationSnapshot	pub struct byok_bot_collaboration::rules::ConsolidationSnapshot	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationSnapshot::capture	method	capture	pub fn byok_bot_collaboration::rules::dream::ConsolidationSnapshot::capture(byok_bot_collaboration::rules::dream::Night, alloc::vec::Vec<(alloc::string::String, alloc::string::String)>) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationSnapshot::files	field	files	pub byok_bot_collaboration::rules::ConsolidationSnapshot::files: alloc::vec::Vec<byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationSnapshot::manifest_sha256	field	manifest_sha256	pub byok_bot_collaboration::rules::ConsolidationSnapshot::manifest_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationSnapshot::night	field	night	pub byok_bot_collaboration::rules::ConsolidationSnapshot::night: byok_bot_collaboration::rules::dream::Night	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationSnapshotFile	struct	ConsolidationSnapshotFile	pub struct byok_bot_collaboration::rules::ConsolidationSnapshotFile	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationSnapshotFile::content	field	content	pub byok_bot_collaboration::rules::ConsolidationSnapshotFile::content: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationSnapshotFile::path	field	path	pub byok_bot_collaboration::rules::ConsolidationSnapshotFile::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ConsolidationSnapshotFile::sha256	field	sha256	pub byok_bot_collaboration::rules::ConsolidationSnapshotFile::sha256: [u8; 32]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Decision	enum	Decision	pub enum byok_bot_collaboration::rules::Decision	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Decision::Commit	variant	Commit	pub byok_bot_collaboration::rules::Decision::Commit	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Decision::Commit::effects	field	effects	pub byok_bot_collaboration::rules::Decision::Commit::effects: alloc::vec::Vec<byok_bot_collaboration::rules::Effect>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Decision::Commit::reply	field	reply	pub byok_bot_collaboration::rules::Decision::Commit::reply: byok_bot_collaboration::rules::Reply	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Decision::Commit::rows	field	rows	pub byok_bot_collaboration::rules::Decision::Commit::rows: alloc::vec::Vec<byok_bot_collaboration::rules::Row>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Decision::Unchanged	variant	Unchanged	pub byok_bot_collaboration::rules::Decision::Unchanged(byok_bot_collaboration::rules::Reply)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::DedupDecision	enum	DedupDecision	pub enum byok_bot_collaboration::rules::DedupDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::DedupDecision::AutoMergeExact	variant	AutoMergeExact	pub byok_bot_collaboration::rules::DedupDecision::AutoMergeExact	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::DedupDecision::FlagConflict	variant	FlagConflict	pub byok_bot_collaboration::rules::DedupDecision::FlagConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::DedupDecision::KeepSeparateDifferentPartition	variant	KeepSeparateDifferentPartition	pub byok_bot_collaboration::rules::DedupDecision::KeepSeparateDifferentPartition	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::DedupDecision::KeepSeparateDifferentText	variant	KeepSeparateDifferentText	pub byok_bot_collaboration::rules::DedupDecision::KeepSeparateDifferentText	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed	enum	Deed	pub enum byok_bot_collaboration::rules::Deed	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Continue	variant	Continue	pub byok_bot_collaboration::rules::Deed::Continue	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Continue::request	field	request	pub byok_bot_collaboration::rules::Deed::Continue::request: alloc::string::String	all	-
@@ -698,10 +816,12 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Forward::message	fie
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Forward::note	field	note	pub byok_bot_collaboration::rules::Deed::Forward::note: core::option::Option<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Forward::thread	field	thread	pub byok_bot_collaboration::rules::Deed::Forward::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Forward::turn	field	turn	pub byok_bot_collaboration::rules::Deed::Forward::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Forward::work_class	field	work_class	pub byok_bot_collaboration::rules::Deed::Forward::work_class: core::option::Option<byok_bot_collaboration::rules::work::WorkClass>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Message	variant	Message	pub byok_bot_collaboration::rules::Deed::Message	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Message::text	field	text	pub byok_bot_collaboration::rules::Deed::Message::text: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Message::thread	field	thread	pub byok_bot_collaboration::rules::Deed::Message::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Message::turn	field	turn	pub byok_bot_collaboration::rules::Deed::Message::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Message::work_class	field	work_class	pub byok_bot_collaboration::rules::Deed::Message::work_class: core::option::Option<byok_bot_collaboration::rules::work::WorkClass>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Open	variant	Open	pub byok_bot_collaboration::rules::Deed::Open	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Open::provider	field	provider	pub byok_bot_collaboration::rules::Deed::Open::provider: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Open::reason	field	reason	pub byok_bot_collaboration::rules::Deed::Open::reason: alloc::string::String	all	-
@@ -709,6 +829,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Open::request	field	
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Open::thread	field	thread	pub byok_bot_collaboration::rules::Deed::Open::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Open::title	field	title	pub byok_bot_collaboration::rules::Deed::Open::title: byok_bot_collaboration::rules::Title	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Open::turn	field	turn	pub byok_bot_collaboration::rules::Deed::Open::turn: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Open::work_class	field	work_class	pub byok_bot_collaboration::rules::Deed::Open::work_class: core::option::Option<byok_bot_collaboration::rules::work::WorkClass>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Plan	variant	Plan	pub byok_bot_collaboration::rules::Deed::Plan	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Plan::prompt	field	prompt	pub byok_bot_collaboration::rules::Deed::Plan::prompt: byok_bot_collaboration::rules::Prompt	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Deed::Plan::schedule	field	schedule	pub byok_bot_collaboration::rules::Deed::Plan::schedule: byok_host::schedule::Schedule	all	-
@@ -838,6 +959,42 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Lost::HostRestarted	varian
 byok-bot-collaboration	byok_bot_collaboration::rules::Lost::StartTimeout	variant	StartTimeout	pub byok_bot_collaboration::rules::Lost::StartTimeout	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::MAX_WORKING_STATE_BYTES	constant	MAX_WORKING_STATE_BYTES	pub const byok_bot_collaboration::rules::MAX_WORKING_STATE_BYTES: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::MESSAGES_PER_ROOT	constant	MESSAGES_PER_ROOT	pub const byok_bot_collaboration::rules::MESSAGES_PER_ROOT: usize	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MOST_RESIDENT_BYTES	constant	MOST_RESIDENT_BYTES	pub const byok_bot_collaboration::rules::MOST_RESIDENT_BYTES: usize	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryEntryRef	struct	MemoryEntryRef	pub struct byok_bot_collaboration::rules::MemoryEntryRef	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryEntryRef::anchor	field	anchor	pub byok_bot_collaboration::rules::MemoryEntryRef::anchor: core::option::Option<byok_bot_collaboration::rules::memory::MemoryOriginAnchor>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryEntryRef::partition	field	partition	pub byok_bot_collaboration::rules::MemoryEntryRef::partition: byok_bot_collaboration::rules::memory::MemoryPartition	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryEntryRef::path	field	path	pub byok_bot_collaboration::rules::MemoryEntryRef::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryEntryRef::revision	field	revision	pub byok_bot_collaboration::rules::MemoryEntryRef::revision: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryEntryRef::text	field	text	pub byok_bot_collaboration::rules::MemoryEntryRef::text: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryEntryRef::valid_from	field	valid_from	pub byok_bot_collaboration::rules::MemoryEntryRef::valid_from: core::option::Option<u64>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryEntryRef::valid_until	field	valid_until	pub byok_bot_collaboration::rules::MemoryEntryRef::valid_until: core::option::Option<u64>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor	struct	MemoryOriginAnchor	pub struct byok_bot_collaboration::rules::MemoryOriginAnchor	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::bot_id	field	bot_id	pub byok_bot_collaboration::rules::MemoryOriginAnchor::bot_id: byok_bot_collaboration::BotId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::message_id	field	message_id	pub byok_bot_collaboration::rules::MemoryOriginAnchor::message_id: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::message_sha256	field	message_sha256	pub byok_bot_collaboration::rules::MemoryOriginAnchor::message_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::origin	field	origin	pub byok_bot_collaboration::rules::MemoryOriginAnchor::origin: byok_bot_collaboration::rules::memory::VerifiedOrigin	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::quote_end	field	quote_end	pub byok_bot_collaboration::rules::MemoryOriginAnchor::quote_end: usize	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::quote_start	field	quote_start	pub byok_bot_collaboration::rules::MemoryOriginAnchor::quote_start: usize	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::recorded_at	field	recorded_at	pub byok_bot_collaboration::rules::MemoryOriginAnchor::recorded_at: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::sender	field	sender	pub byok_bot_collaboration::rules::MemoryOriginAnchor::sender: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::tenant	field	tenant	pub byok_bot_collaboration::rules::MemoryOriginAnchor::tenant: byok_kernel::ids::TenantId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::thread_id	field	thread_id	pub byok_bot_collaboration::rules::MemoryOriginAnchor::thread_id: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::turn_id	field	turn_id	pub byok_bot_collaboration::rules::MemoryOriginAnchor::turn_id: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryOriginAnchor::verbatim_quote	field	verbatim_quote	pub byok_bot_collaboration::rules::MemoryOriginAnchor::verbatim_quote: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryPartition	struct	MemoryPartition	pub struct byok_bot_collaboration::rules::MemoryPartition	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryPartition::bot_id	field	bot_id	pub byok_bot_collaboration::rules::MemoryPartition::bot_id: byok_bot_collaboration::BotId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryPartition::scope	field	scope	pub byok_bot_collaboration::rules::MemoryPartition::scope: byok_bot_collaboration::rules::memory::MemoryScope	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryPartition::tenant	field	tenant	pub byok_bot_collaboration::rules::MemoryPartition::tenant: byok_kernel::ids::TenantId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryPartition::visible_in	method	visible_in	pub fn byok_bot_collaboration::rules::memory::MemoryPartition::visible_in(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::BotId, core::option::Option<&str>) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryScope	enum	MemoryScope	pub enum byok_bot_collaboration::rules::MemoryScope	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryScope::Global	variant	Global	pub byok_bot_collaboration::rules::MemoryScope::Global	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryScope::Project	variant	Project	pub byok_bot_collaboration::rules::MemoryScope::Project	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryScope::Project::repo_key	field	repo_key	pub byok_bot_collaboration::rules::MemoryScope::Project::repo_key: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryScope::ThreadLocal	variant	ThreadLocal	pub byok_bot_collaboration::rules::MemoryScope::ThreadLocal	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryScope::ThreadLocal::thread_id	field	thread_id	pub byok_bot_collaboration::rules::MemoryScope::ThreadLocal::thread_id: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryScope::label	method	label	pub fn byok_bot_collaboration::rules::memory::MemoryScope::label(&self) -> alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryScope::notes_prefix	method	notes_prefix	pub fn byok_bot_collaboration::rules::memory::MemoryScope::notes_prefix(&self) -> core::option::Option<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::MemoryScope::project	method	project	pub fn byok_bot_collaboration::rules::memory::MemoryScope::project(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_bot_collaboration::rules::memory::ScopeError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Message	struct	Message	pub struct byok_bot_collaboration::rules::Message	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Message::authority	method	authority	pub fn byok_bot_collaboration::rules::Message::authority(&self) -> byok_bot_collaboration::rules::Authority	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Message::id	field	id	pub byok_bot_collaboration::rules::Message::id: alloc::string::String	all	-
@@ -848,6 +1005,10 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Message::text	field	text	p
 byok-bot-collaboration	byok_bot_collaboration::rules::Mode	enum	Mode	pub enum byok_bot_collaboration::rules::Mode	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Mode::Auto	variant	Auto	pub byok_bot_collaboration::rules::Mode::Auto	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Mode::Observe	variant	Observe	pub byok_bot_collaboration::rules::Mode::Observe	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::NecessityDenial	enum	NecessityDenial	pub enum byok_bot_collaboration::rules::NecessityDenial	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::NecessityDenial::BelowMinClass	variant	BelowMinClass	pub byok_bot_collaboration::rules::NecessityDenial::BelowMinClass	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::NecessityDenial::ThreadClosed	variant	ThreadClosed	pub byok_bot_collaboration::rules::NecessityDenial::ThreadClosed	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::NecessityDenial::TurnNotActive	variant	TurnNotActive	pub byok_bot_collaboration::rules::NecessityDenial::TurnNotActive	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Need	enum	Need	pub enum byok_bot_collaboration::rules::Need	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Need::Approval	variant	Approval	pub byok_bot_collaboration::rules::Need::Approval	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Need::Approval::approval	field	approval	pub byok_bot_collaboration::rules::Need::Approval::approval: alloc::string::String	all	-
@@ -992,6 +1153,14 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Plan::Fresh	variant	Fresh	
 byok-bot-collaboration	byok_bot_collaboration::rules::Plan::Fresh::reset	field	reset	pub byok_bot_collaboration::rules::Plan::Fresh::reset: core::option::Option<byok_bot_collaboration::rules::Reset>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Plan::Resume	variant	Resume	pub byok_bot_collaboration::rules::Plan::Resume	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Plan::Resume::session	field	session	pub byok_bot_collaboration::rules::Plan::Resume::session: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::PlanConflict	struct	PlanConflict	pub struct byok_bot_collaboration::rules::PlanConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::PlanConflict::actual_revision	field	actual_revision	pub byok_bot_collaboration::rules::PlanConflict::actual_revision: core::option::Option<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::PlanConflict::expected_revision	field	expected_revision	pub byok_bot_collaboration::rules::PlanConflict::expected_revision: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::PlanConflict::path	field	path	pub byok_bot_collaboration::rules::PlanConflict::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::PlanConflict::reason	field	reason	pub byok_bot_collaboration::rules::PlanConflict::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::PromotionDecision	enum	PromotionDecision	pub enum byok_bot_collaboration::rules::PromotionDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::PromotionDecision::UnverifiedCandidate	variant	UnverifiedCandidate	pub byok_bot_collaboration::rules::PromotionDecision::UnverifiedCandidate(alloc::string::String)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::PromotionDecision::VerifiedOwner	variant	VerifiedOwner	pub byok_bot_collaboration::rules::PromotionDecision::VerifiedOwner	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Prompt	struct	Prompt	pub struct byok_bot_collaboration::rules::Prompt(_)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Prompt::MAX_CHARS	assoc_const	MAX_CHARS	pub const byok_bot_collaboration::rules::Prompt::MAX_CHARS: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Prompt::as_str	method	as_str	pub fn byok_bot_collaboration::rules::Prompt::as_str(&self) -> &str	all	-
@@ -1134,6 +1303,26 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Reset::RuntimeChanged	vari
 byok-bot-collaboration	byok_bot_collaboration::rules::Review	struct	Review	pub struct byok_bot_collaboration::rules::Review	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Review::due	field	due	pub byok_bot_collaboration::rules::Review::due: core::option::Option<u64>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Review::result	field	result	pub byok_bot_collaboration::rules::Review::result: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ReviewCandidate	struct	ReviewCandidate	pub struct byok_bot_collaboration::rules::ReviewCandidate	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ReviewCandidate::entry_revisions	field	entry_revisions	pub byok_bot_collaboration::rules::ReviewCandidate::entry_revisions: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ReviewCandidate::kind	field	kind	pub byok_bot_collaboration::rules::ReviewCandidate::kind: byok_bot_collaboration::rules::memory::ReviewCandidateKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ReviewCandidate::reason	field	reason	pub byok_bot_collaboration::rules::ReviewCandidate::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ReviewCandidateKind	enum	ReviewCandidateKind	pub enum byok_bot_collaboration::rules::ReviewCandidateKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ReviewCandidateKind::NearDuplicate	variant	NearDuplicate	pub byok_bot_collaboration::rules::ReviewCandidateKind::NearDuplicate	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ReviewCandidateKind::PossibleConflict	variant	PossibleConflict	pub byok_bot_collaboration::rules::ReviewCandidateKind::PossibleConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ReviewCandidateKind::PotentiallyStale	variant	PotentiallyStale	pub byok_bot_collaboration::rules::ReviewCandidateKind::PotentiallyStale	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackConflict	struct	RollbackConflict	pub struct byok_bot_collaboration::rules::RollbackConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackConflict::actual_sha256	field	actual_sha256	pub byok_bot_collaboration::rules::RollbackConflict::actual_sha256: core::option::Option<[u8; 32]>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackConflict::expected_sha256	field	expected_sha256	pub byok_bot_collaboration::rules::RollbackConflict::expected_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackConflict::path	field	path	pub byok_bot_collaboration::rules::RollbackConflict::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackConflict::reason	field	reason	pub byok_bot_collaboration::rules::RollbackConflict::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackEntry	struct	RollbackEntry	pub struct byok_bot_collaboration::rules::RollbackEntry	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackEntry::applied_after_sha256	field	applied_after_sha256	pub byok_bot_collaboration::rules::RollbackEntry::applied_after_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackEntry::current_revision	field	current_revision	pub byok_bot_collaboration::rules::RollbackEntry::current_revision: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackEntry::path	field	path	pub byok_bot_collaboration::rules::RollbackEntry::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackOutcome	struct	RollbackOutcome	pub struct byok_bot_collaboration::rules::RollbackOutcome	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackOutcome::conflicts	field	conflicts	pub byok_bot_collaboration::rules::RollbackOutcome::conflicts: alloc::vec::Vec<byok_bot_collaboration::rules::dream::RollbackConflict>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::RollbackOutcome::restore	field	restore	pub byok_bot_collaboration::rules::RollbackOutcome::restore: alloc::vec::Vec<byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Room	struct	Room	pub struct byok_bot_collaboration::rules::Room<'a>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Room::device	field	device	pub byok_bot_collaboration::rules::Room::device: &'a byok_bot_collaboration::rules::Slots	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Room::device_limit	field	device_limit	pub byok_bot_collaboration::rules::Room::device_limit: usize	all	-
@@ -1148,6 +1337,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Root::reports	method	repor
 byok-bot-collaboration	byok_bot_collaboration::rules::Root::spent	method	spent	pub fn byok_bot_collaboration::rules::Root::spent(&self, u64) -> byok_bot_collaboration::rules::Spent	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Root::takes_news	method	takes_news	pub fn byok_bot_collaboration::rules::Root::takes_news(&self, &byok_bot_collaboration::rules::Bot, &byok_bot_collaboration::rules::Thread) -> core::option::Option<&byok_bot_collaboration::TurnId>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Root::told_in	method	told_in	pub fn byok_bot_collaboration::rules::Root::told_in(&self) -> core::option::Option<&byok_bot_collaboration::TurnId>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Root::work_class	method	work_class	pub fn byok_bot_collaboration::rules::Root::work_class(&self) -> byok_bot_collaboration::rules::work::WorkClass	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine	struct	Routine	pub struct byok_bot_collaboration::rules::Routine	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::authority	field	authority	pub byok_bot_collaboration::rules::Routine::authority: byok_bot_collaboration::rules::Authority	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::bot	field	bot	pub byok_bot_collaboration::rules::Routine::bot: byok_bot_collaboration::BotId	all	-
@@ -1157,12 +1347,13 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Routine::edited	method	edi
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::id	field	id	pub byok_bot_collaboration::rules::Routine::id: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::last	field	last	pub byok_bot_collaboration::rules::Routine::last: core::option::Option<byok_bot_collaboration::rules::Passed>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::lifecycle	field	lifecycle	pub byok_bot_collaboration::rules::Routine::lifecycle: byok_bot_collaboration::rules::Lifecycle	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::Routine::new	method	new	pub fn byok_bot_collaboration::rules::Routine::new(byok_bot_collaboration::ThreadId, byok_bot_collaboration::BotId, byok_host::schedule::Schedule, byok_bot_collaboration::rules::Prompt, byok_bot_collaboration::rules::Authority, u64) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Routine::new	method	new	pub fn byok_bot_collaboration::rules::Routine::new(byok_bot_collaboration::ThreadId, byok_bot_collaboration::BotId, byok_host::schedule::Schedule, byok_bot_collaboration::rules::Prompt, byok_bot_collaboration::rules::Authority, byok_bot_collaboration::rules::work::WorkClass, u64) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::next	field	next	pub byok_bot_collaboration::rules::Routine::next: core::option::Option<u64>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::passed	method	passed	pub fn byok_bot_collaboration::rules::Routine::passed(&self, core::option::Option<(byok_bot_collaboration::rules::Start, byok_bot_collaboration::rules::Became)>, u64) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::prompt	field	prompt	pub byok_bot_collaboration::rules::Routine::prompt: byok_bot_collaboration::rules::Prompt	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::refused	method	refused	pub fn byok_bot_collaboration::rules::Routine::refused(&self, byok_bot_collaboration::rules::Start, byok_bot_collaboration::rules::Refusal, u64) -> Self	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Routine::schedule	field	schedule	pub byok_bot_collaboration::rules::Routine::schedule: byok_host::schedule::Schedule	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Routine::work_class	field	work_class	pub byok_bot_collaboration::rules::Routine::work_class: byok_bot_collaboration::rules::work::WorkClass	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Row	enum	Row	pub enum byok_bot_collaboration::rules::Row	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Row::Bot	variant	Bot	pub byok_bot_collaboration::rules::Row::Bot(byok_bot_collaboration::rules::Bot)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Row::Card	variant	Card	pub byok_bot_collaboration::rules::Row::Card(byok_bot_collaboration::rules::Card)	all	-
@@ -1210,6 +1401,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Said::Reply::text	field	te
 byok-bot-collaboration	byok_bot_collaboration::rules::Scope	enum	Scope	pub enum byok_bot_collaboration::rules::Scope	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Scope::All	variant	All	pub byok_bot_collaboration::rules::Scope::All	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Scope::Bot	variant	Bot	pub byok_bot_collaboration::rules::Scope::Bot(byok_bot_collaboration::BotId)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::ScopeError	struct	ScopeError	pub struct byok_bot_collaboration::rules::ScopeError	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Setup	struct	Setup	pub struct byok_bot_collaboration::rules::Setup	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Setup::account	field	account	pub byok_bot_collaboration::rules::Setup::account: byok_bot_collaboration::rules::Account	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Setup::can_resume	field	can_resume	pub byok_bot_collaboration::rules::Setup::can_resume: bool	all	-
@@ -1361,6 +1553,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Turn::ordinal	field	ordina
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::root	field	root	pub byok_bot_collaboration::rules::Turn::root: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::source	field	source	pub byok_bot_collaboration::rules::Turn::source: byok_bot_collaboration::rules::Source	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::thread	field	thread	pub byok_bot_collaboration::rules::Turn::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Turn::work_class	field	work_class	pub byok_bot_collaboration::rules::Turn::work_class: byok_bot_collaboration::rules::work::WorkClass	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd	struct	TurnEnd	pub struct byok_bot_collaboration::rules::TurnEnd	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::at	field	at	pub byok_bot_collaboration::rules::TurnEnd::at: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::ending	field	ending	pub byok_bot_collaboration::rules::TurnEnd::ending: byok_bot_collaboration::rules::Ending	all	-
@@ -1378,6 +1571,9 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Verdict	enum	Verdict	pub e
 byok-bot-collaboration	byok_bot_collaboration::rules::Verdict::Approve	variant	Approve	pub byok_bot_collaboration::rules::Verdict::Approve	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Verdict::ApproveAlways	variant	ApproveAlways	pub byok_bot_collaboration::rules::Verdict::ApproveAlways	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Verdict::Reject	variant	Reject	pub byok_bot_collaboration::rules::Verdict::Reject	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::VerifiedOrigin	enum	VerifiedOrigin	pub enum byok_bot_collaboration::rules::VerifiedOrigin	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::VerifiedOrigin::NonOwnerOrQuoted	variant	NonOwnerOrQuoted	pub byok_bot_collaboration::rules::VerifiedOrigin::NonOwnerOrQuoted	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::VerifiedOrigin::RealOwnerMessage	variant	RealOwnerMessage	pub byok_bot_collaboration::rules::VerifiedOrigin::RealOwnerMessage	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WORKERS_PER_BOT	constant	WORKERS_PER_BOT	pub const byok_bot_collaboration::rules::WORKERS_PER_BOT: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Wanted	enum	Wanted	pub enum byok_bot_collaboration::rules::Wanted	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Wanted::Action	variant	Action	pub byok_bot_collaboration::rules::Wanted::Action	all	-
@@ -1417,6 +1613,11 @@ byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced	enum	WhyReplac
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced::ProviderExhausted	variant	ProviderExhausted	pub byok_bot_collaboration::rules::WhyReplaced::ProviderExhausted	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced::ReauthRequired	variant	ReauthRequired	pub byok_bot_collaboration::rules::WhyReplaced::ReauthRequired	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WhyReplaced::Unavailable	variant	Unavailable	pub byok_bot_collaboration::rules::WhyReplaced::Unavailable	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkClass	enum	WorkClass	pub enum byok_bot_collaboration::rules::WorkClass	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkClass::Backlog	variant	Backlog	pub byok_bot_collaboration::rules::WorkClass::Backlog	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkClass::Maintenance	variant	Maintenance	pub byok_bot_collaboration::rules::WorkClass::Maintenance	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkClass::Required	variant	Required	pub byok_bot_collaboration::rules::WorkClass::Required	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::WorkClass::Verification	variant	Verification	pub byok_bot_collaboration::rules::WorkClass::Verification	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState	struct	WorkingState	pub struct byok_bot_collaboration::rules::WorkingState	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::artifacts	field	artifacts	pub byok_bot_collaboration::rules::WorkingState::artifacts: alloc::vec::Vec<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WorkingState::completed	field	completed	pub byok_bot_collaboration::rules::WorkingState::completed: alloc::vec::Vec<alloc::string::String>	all	-
@@ -1440,6 +1641,10 @@ byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateRow	struct	Wor
 byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateRow::state	field	state	pub byok_bot_collaboration::rules::WorkingStateRow::state: core::option::Option<byok_bot_collaboration::rules::working_state::WorkingState>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::WorkingStateRow::thread	field	thread	pub byok_bot_collaboration::rules::WorkingStateRow::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::attention	function	attention	pub fn byok_bot_collaboration::rules::attention(byok_bot_collaboration::rules::channel::Audience, byok_bot_collaboration::rules::channel::OutputKind) -> byok_bot_collaboration::rules::channel::Attention	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::build_consolidation_plan	function	build_consolidation_plan	pub fn byok_bot_collaboration::rules::build_consolidation_plan(byok_bot_collaboration::rules::dream::Night, &byok_bot_collaboration::rules::memory::MemoryPartition, &[byok_bot_collaboration::rules::memory::MemoryEntryRef], core::option::Option<(&str, &str)>) -> byok_bot_collaboration::rules::dream::ConsolidationPlan	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::build_owner_anchor	function	build_owner_anchor	pub fn byok_bot_collaboration::rules::build_owner_anchor(byok_kernel::ids::TenantId, byok_bot_collaboration::BotId, &byok_bot_collaboration::rules::Turn, &str, usize, usize) -> core::result::Result<byok_bot_collaboration::rules::memory::MemoryOriginAnchor, byok_bot_collaboration::rules::memory::AnchorError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::can_auto_merge	function	can_auto_merge	pub fn byok_bot_collaboration::rules::can_auto_merge(&byok_bot_collaboration::rules::memory::MemoryEntryRef, &byok_bot_collaboration::rules::memory::MemoryEntryRef) -> byok_bot_collaboration::rules::memory::DedupDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::can_auto_promote_global	function	can_auto_promote_global	pub fn byok_bot_collaboration::rules::can_auto_promote_global(core::option::Option<&byok_bot_collaboration::rules::memory::MemoryOriginAnchor>, &byok_kernel::ids::TenantId, &byok_bot_collaboration::BotId, &byok_bot_collaboration::rules::Turn) -> byok_bot_collaboration::rules::memory::PromotionDecision	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel	module	channel	pub mod byok_bot_collaboration::rules::channel	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Attention	enum	Attention	pub enum byok_bot_collaboration::rules::channel::Attention	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::Attention::L0	variant	L0	pub byok_bot_collaboration::rules::channel::Attention::L0	all	-
@@ -1575,6 +1780,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::channel::contents	function
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::decide_output	function	decide_output	pub fn byok_bot_collaboration::rules::channel::decide_output(byok_bot_collaboration::rules::channel::Audience, byok_bot_collaboration::rules::channel::OutputKind, bool, bool, bool) -> byok_bot_collaboration::rules::channel::OutputDecision	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::hear	function	hear	pub fn byok_bot_collaboration::rules::channel::hear(&byok_bot_collaboration::rules::channel::Sender, bool, &byok_bot_collaboration::PersonId) -> core::result::Result<(), byok_bot_collaboration::rules::channel::Unheard>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::channel::way_out	function	way_out	pub fn byok_bot_collaboration::rules::channel::way_out(core::option::Option<((byok_bot_collaboration::rules::channel::Route, alloc::string::String), bool)>, core::option::Option<(byok_bot_collaboration::rules::channel::Route, alloc::string::String)>) -> core::option::Option<((byok_bot_collaboration::rules::channel::Route, alloc::string::String), core::option::Option<byok_bot_collaboration::rules::channel::NoRoute>)>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::check_admission	function	check_admission	pub fn byok_bot_collaboration::rules::check_admission(byok_bot_collaboration::rules::work::AdmissionInput<'_>) -> byok_bot_collaboration::rules::work::CollaborationAdmission	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::decide	function	decide	pub fn byok_bot_collaboration::rules::decide(byok_bot_collaboration::rules::Command<'_>, u64) -> core::result::Result<byok_bot_collaboration::rules::Decision, byok_bot_collaboration::rules::Refusal>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::decide_once	function	decide_once	pub fn byok_bot_collaboration::rules::decide_once(byok_bot_collaboration::rules::Request<'_>, byok_bot_collaboration::rules::Command<'_>, u64) -> core::result::Result<byok_bot_collaboration::rules::Decision, byok_bot_collaboration::rules::Refusal>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::decide_output	function	decide_output	pub fn byok_bot_collaboration::rules::decide_output(byok_bot_collaboration::rules::channel::Audience, byok_bot_collaboration::rules::channel::OutputKind, bool, bool, bool) -> byok_bot_collaboration::rules::channel::OutputDecision	all	-
@@ -1588,6 +1794,33 @@ byok-bot-collaboration	byok_bot_collaboration::rules::dream::Became::Turn::turn	
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Come	enum	Come	pub enum byok_bot_collaboration::rules::dream::Come	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Come::Skip	variant	Skip	pub byok_bot_collaboration::rules::dream::Come::Skip	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Come::Start	variant	Start	pub byok_bot_collaboration::rules::dream::Come::Start(byok_bot_collaboration::rules::dream::Start)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationAction	enum	ConsolidationAction	pub enum byok_bot_collaboration::rules::dream::ConsolidationAction	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationAction::CompactResident	variant	CompactResident	pub byok_bot_collaboration::rules::dream::ConsolidationAction::CompactResident	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationAction::FlagReview	variant	FlagReview	pub byok_bot_collaboration::rules::dream::ConsolidationAction::FlagReview	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationAction::MergeExact	variant	MergeExact	pub byok_bot_collaboration::rules::dream::ConsolidationAction::MergeExact	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationOp	struct	ConsolidationOp	pub struct byok_bot_collaboration::rules::dream::ConsolidationOp	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationOp::action	field	action	pub byok_bot_collaboration::rules::dream::ConsolidationOp::action: byok_bot_collaboration::rules::dream::ConsolidationAction	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationOp::after_sha256	field	after_sha256	pub byok_bot_collaboration::rules::dream::ConsolidationOp::after_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationOp::anchors	field	anchors	pub byok_bot_collaboration::rules::dream::ConsolidationOp::anchors: alloc::vec::Vec<byok_bot_collaboration::rules::memory::MemoryOriginAnchor>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationOp::before_sha256	field	before_sha256	pub byok_bot_collaboration::rules::dream::ConsolidationOp::before_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationOp::diff_summary	field	diff_summary	pub byok_bot_collaboration::rules::dream::ConsolidationOp::diff_summary: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationOp::expected_revision	field	expected_revision	pub byok_bot_collaboration::rules::dream::ConsolidationOp::expected_revision: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationOp::path	field	path	pub byok_bot_collaboration::rules::dream::ConsolidationOp::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationPlan	struct	ConsolidationPlan	pub struct byok_bot_collaboration::rules::dream::ConsolidationPlan	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationPlan::blocked_candidates	field	blocked_candidates	pub byok_bot_collaboration::rules::dream::ConsolidationPlan::blocked_candidates: alloc::vec::Vec<byok_bot_collaboration::rules::memory::ReviewCandidate>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationPlan::night	field	night	pub byok_bot_collaboration::rules::dream::ConsolidationPlan::night: byok_bot_collaboration::rules::dream::Night	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationPlan::ops	field	ops	pub byok_bot_collaboration::rules::dream::ConsolidationPlan::ops: alloc::vec::Vec<byok_bot_collaboration::rules::dream::ConsolidationOp>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationPlan::scope	field	scope	pub byok_bot_collaboration::rules::dream::ConsolidationPlan::scope: byok_bot_collaboration::rules::memory::MemoryScope	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationPlan::validate	method	validate	pub fn byok_bot_collaboration::rules::dream::ConsolidationPlan::validate(&self, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> core::result::Result<(), alloc::vec::Vec<byok_bot_collaboration::rules::dream::PlanConflict>>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationSnapshot	struct	ConsolidationSnapshot	pub struct byok_bot_collaboration::rules::dream::ConsolidationSnapshot	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationSnapshot::capture	method	capture	pub fn byok_bot_collaboration::rules::dream::ConsolidationSnapshot::capture(byok_bot_collaboration::rules::dream::Night, alloc::vec::Vec<(alloc::string::String, alloc::string::String)>) -> Self	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationSnapshot::files	field	files	pub byok_bot_collaboration::rules::dream::ConsolidationSnapshot::files: alloc::vec::Vec<byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationSnapshot::manifest_sha256	field	manifest_sha256	pub byok_bot_collaboration::rules::dream::ConsolidationSnapshot::manifest_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationSnapshot::night	field	night	pub byok_bot_collaboration::rules::dream::ConsolidationSnapshot::night: byok_bot_collaboration::rules::dream::Night	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile	struct	ConsolidationSnapshotFile	pub struct byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile::content	field	content	pub byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile::content: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile::path	field	path	pub byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile::sha256	field	sha256	pub byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile::sha256: [u8; 32]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DEFAULT_HOUR	constant	DEFAULT_HOUR	pub const byok_bot_collaboration::rules::dream::DEFAULT_HOUR: i8	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DEFAULT_MINUTE	constant	DEFAULT_MINUTE	pub const byok_bot_collaboration::rules::dream::DEFAULT_MINUTE: i8	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Dream	struct	Dream	pub struct byok_bot_collaboration::rules::dream::Dream	all	-
@@ -1621,10 +1854,105 @@ byok-bot-collaboration	byok_bot_collaboration::rules::dream::Passed	struct	Passe
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Passed::became	field	became	pub byok_bot_collaboration::rules::dream::Passed::became: byok_bot_collaboration::rules::dream::Became	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Passed::night	field	night	pub byok_bot_collaboration::rules::dream::Passed::night: byok_bot_collaboration::rules::dream::Night	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Passed::planned	field	planned	pub byok_bot_collaboration::rules::dream::Passed::planned: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::PlanConflict	struct	PlanConflict	pub struct byok_bot_collaboration::rules::dream::PlanConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::PlanConflict::actual_revision	field	actual_revision	pub byok_bot_collaboration::rules::dream::PlanConflict::actual_revision: core::option::Option<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::PlanConflict::expected_revision	field	expected_revision	pub byok_bot_collaboration::rules::dream::PlanConflict::expected_revision: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::PlanConflict::path	field	path	pub byok_bot_collaboration::rules::dream::PlanConflict::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::PlanConflict::reason	field	reason	pub byok_bot_collaboration::rules::dream::PlanConflict::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackConflict	struct	RollbackConflict	pub struct byok_bot_collaboration::rules::dream::RollbackConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackConflict::actual_sha256	field	actual_sha256	pub byok_bot_collaboration::rules::dream::RollbackConflict::actual_sha256: core::option::Option<[u8; 32]>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackConflict::expected_sha256	field	expected_sha256	pub byok_bot_collaboration::rules::dream::RollbackConflict::expected_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackConflict::path	field	path	pub byok_bot_collaboration::rules::dream::RollbackConflict::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackConflict::reason	field	reason	pub byok_bot_collaboration::rules::dream::RollbackConflict::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackEntry	struct	RollbackEntry	pub struct byok_bot_collaboration::rules::dream::RollbackEntry	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackEntry::applied_after_sha256	field	applied_after_sha256	pub byok_bot_collaboration::rules::dream::RollbackEntry::applied_after_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackEntry::current_revision	field	current_revision	pub byok_bot_collaboration::rules::dream::RollbackEntry::current_revision: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackEntry::path	field	path	pub byok_bot_collaboration::rules::dream::RollbackEntry::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackOutcome	struct	RollbackOutcome	pub struct byok_bot_collaboration::rules::dream::RollbackOutcome	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackOutcome::conflicts	field	conflicts	pub byok_bot_collaboration::rules::dream::RollbackOutcome::conflicts: alloc::vec::Vec<byok_bot_collaboration::rules::dream::RollbackConflict>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::RollbackOutcome::restore	field	restore	pub byok_bot_collaboration::rules::dream::RollbackOutcome::restore: alloc::vec::Vec<byok_bot_collaboration::rules::dream::ConsolidationSnapshotFile>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start	struct	Start	pub struct byok_bot_collaboration::rules::dream::Start	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start::is_late	field	is_late	pub byok_bot_collaboration::rules::dream::Start::is_late: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start::night	field	night	pub byok_bot_collaboration::rules::dream::Start::night: byok_bot_collaboration::rules::dream::Night	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Start::planned	field	planned	pub byok_bot_collaboration::rules::dream::Start::planned: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::build_consolidation_plan	function	build_consolidation_plan	pub fn byok_bot_collaboration::rules::dream::build_consolidation_plan(byok_bot_collaboration::rules::dream::Night, &byok_bot_collaboration::rules::memory::MemoryPartition, &[byok_bot_collaboration::rules::memory::MemoryEntryRef], core::option::Option<(&str, &str)>) -> byok_bot_collaboration::rules::dream::ConsolidationPlan	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::plan_rollback	function	plan_rollback	pub fn byok_bot_collaboration::rules::dream::plan_rollback(&byok_bot_collaboration::rules::dream::ConsolidationSnapshot, &[byok_bot_collaboration::rules::dream::RollbackEntry]) -> byok_bot_collaboration::rules::dream::RollbackOutcome	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::event_work_class	function	event_work_class	pub fn byok_bot_collaboration::rules::event_work_class(core::option::Option<byok_bot_collaboration::rules::work::WorkClass>) -> byok_bot_collaboration::rules::work::WorkClass	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::exact_dedup_key	function	exact_dedup_key	pub fn byok_bot_collaboration::rules::exact_dedup_key(&str) -> alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::inherit_work_class	function	inherit_work_class	pub fn byok_bot_collaboration::rules::inherit_work_class(byok_bot_collaboration::rules::work::WorkClass, core::option::Option<byok_bot_collaboration::rules::work::WorkClass>) -> byok_bot_collaboration::rules::work::WorkClass	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory	module	memory	pub mod byok_bot_collaboration::rules::memory	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::AnchorError	enum	AnchorError	pub enum byok_bot_collaboration::rules::memory::AnchorError	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::AnchorError::IdentityMismatch	variant	IdentityMismatch	pub byok_bot_collaboration::rules::memory::AnchorError::IdentityMismatch	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::AnchorError::InvalidQuoteRange	variant	InvalidQuoteRange	pub byok_bot_collaboration::rules::memory::AnchorError::InvalidQuoteRange	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::AnchorError::MessageDigestMismatch	variant	MessageDigestMismatch	pub byok_bot_collaboration::rules::memory::AnchorError::MessageDigestMismatch	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::AnchorError::MessageNotFound	variant	MessageNotFound	pub byok_bot_collaboration::rules::memory::AnchorError::MessageNotFound	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::AnchorError::NotOwnerSource	variant	NotOwnerSource	pub byok_bot_collaboration::rules::memory::AnchorError::NotOwnerSource	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::AnchorError::NotRealOwnerOrigin	variant	NotRealOwnerOrigin	pub byok_bot_collaboration::rules::memory::AnchorError::NotRealOwnerOrigin	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::AnchorError::QuoteMismatch	variant	QuoteMismatch	pub byok_bot_collaboration::rules::memory::AnchorError::QuoteMismatch	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::AnchorError::TimestampMismatch	variant	TimestampMismatch	pub byok_bot_collaboration::rules::memory::AnchorError::TimestampMismatch	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::DedupDecision	enum	DedupDecision	pub enum byok_bot_collaboration::rules::memory::DedupDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::DedupDecision::AutoMergeExact	variant	AutoMergeExact	pub byok_bot_collaboration::rules::memory::DedupDecision::AutoMergeExact	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::DedupDecision::FlagConflict	variant	FlagConflict	pub byok_bot_collaboration::rules::memory::DedupDecision::FlagConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::DedupDecision::KeepSeparateDifferentPartition	variant	KeepSeparateDifferentPartition	pub byok_bot_collaboration::rules::memory::DedupDecision::KeepSeparateDifferentPartition	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::DedupDecision::KeepSeparateDifferentText	variant	KeepSeparateDifferentText	pub byok_bot_collaboration::rules::memory::DedupDecision::KeepSeparateDifferentText	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MOST_RESIDENT_BYTES	constant	MOST_RESIDENT_BYTES	pub const byok_bot_collaboration::rules::memory::MOST_RESIDENT_BYTES: usize	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryEntryRef	struct	MemoryEntryRef	pub struct byok_bot_collaboration::rules::memory::MemoryEntryRef	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryEntryRef::anchor	field	anchor	pub byok_bot_collaboration::rules::memory::MemoryEntryRef::anchor: core::option::Option<byok_bot_collaboration::rules::memory::MemoryOriginAnchor>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryEntryRef::partition	field	partition	pub byok_bot_collaboration::rules::memory::MemoryEntryRef::partition: byok_bot_collaboration::rules::memory::MemoryPartition	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryEntryRef::path	field	path	pub byok_bot_collaboration::rules::memory::MemoryEntryRef::path: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryEntryRef::revision	field	revision	pub byok_bot_collaboration::rules::memory::MemoryEntryRef::revision: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryEntryRef::text	field	text	pub byok_bot_collaboration::rules::memory::MemoryEntryRef::text: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryEntryRef::valid_from	field	valid_from	pub byok_bot_collaboration::rules::memory::MemoryEntryRef::valid_from: core::option::Option<u64>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryEntryRef::valid_until	field	valid_until	pub byok_bot_collaboration::rules::memory::MemoryEntryRef::valid_until: core::option::Option<u64>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor	struct	MemoryOriginAnchor	pub struct byok_bot_collaboration::rules::memory::MemoryOriginAnchor	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::bot_id	field	bot_id	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::bot_id: byok_bot_collaboration::BotId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::message_id	field	message_id	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::message_id: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::message_sha256	field	message_sha256	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::message_sha256: [u8; 32]	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::origin	field	origin	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::origin: byok_bot_collaboration::rules::memory::VerifiedOrigin	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::quote_end	field	quote_end	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::quote_end: usize	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::quote_start	field	quote_start	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::quote_start: usize	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::recorded_at	field	recorded_at	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::recorded_at: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::sender	field	sender	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::sender: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::tenant	field	tenant	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::tenant: byok_kernel::ids::TenantId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::thread_id	field	thread_id	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::thread_id: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::turn_id	field	turn_id	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::turn_id: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryOriginAnchor::verbatim_quote	field	verbatim_quote	pub byok_bot_collaboration::rules::memory::MemoryOriginAnchor::verbatim_quote: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryPartition	struct	MemoryPartition	pub struct byok_bot_collaboration::rules::memory::MemoryPartition	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryPartition::bot_id	field	bot_id	pub byok_bot_collaboration::rules::memory::MemoryPartition::bot_id: byok_bot_collaboration::BotId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryPartition::scope	field	scope	pub byok_bot_collaboration::rules::memory::MemoryPartition::scope: byok_bot_collaboration::rules::memory::MemoryScope	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryPartition::tenant	field	tenant	pub byok_bot_collaboration::rules::memory::MemoryPartition::tenant: byok_kernel::ids::TenantId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryPartition::visible_in	method	visible_in	pub fn byok_bot_collaboration::rules::memory::MemoryPartition::visible_in(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::BotId, core::option::Option<&str>) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope	enum	MemoryScope	pub enum byok_bot_collaboration::rules::memory::MemoryScope	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::Global	variant	Global	pub byok_bot_collaboration::rules::memory::MemoryScope::Global	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::Project	variant	Project	pub byok_bot_collaboration::rules::memory::MemoryScope::Project	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::Project::repo_key	field	repo_key	pub byok_bot_collaboration::rules::memory::MemoryScope::Project::repo_key: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::ThreadLocal	variant	ThreadLocal	pub byok_bot_collaboration::rules::memory::MemoryScope::ThreadLocal	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::ThreadLocal::thread_id	field	thread_id	pub byok_bot_collaboration::rules::memory::MemoryScope::ThreadLocal::thread_id: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::label	method	label	pub fn byok_bot_collaboration::rules::memory::MemoryScope::label(&self) -> alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::notes_prefix	method	notes_prefix	pub fn byok_bot_collaboration::rules::memory::MemoryScope::notes_prefix(&self) -> core::option::Option<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::project	method	project	pub fn byok_bot_collaboration::rules::memory::MemoryScope::project(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_bot_collaboration::rules::memory::ScopeError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionDecision	enum	PromotionDecision	pub enum byok_bot_collaboration::rules::memory::PromotionDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionDecision::UnverifiedCandidate	variant	UnverifiedCandidate	pub byok_bot_collaboration::rules::memory::PromotionDecision::UnverifiedCandidate(alloc::string::String)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionDecision::VerifiedOwner	variant	VerifiedOwner	pub byok_bot_collaboration::rules::memory::PromotionDecision::VerifiedOwner	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::ReviewCandidate	struct	ReviewCandidate	pub struct byok_bot_collaboration::rules::memory::ReviewCandidate	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::ReviewCandidate::entry_revisions	field	entry_revisions	pub byok_bot_collaboration::rules::memory::ReviewCandidate::entry_revisions: alloc::vec::Vec<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::ReviewCandidate::kind	field	kind	pub byok_bot_collaboration::rules::memory::ReviewCandidate::kind: byok_bot_collaboration::rules::memory::ReviewCandidateKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::ReviewCandidate::reason	field	reason	pub byok_bot_collaboration::rules::memory::ReviewCandidate::reason: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::ReviewCandidateKind	enum	ReviewCandidateKind	pub enum byok_bot_collaboration::rules::memory::ReviewCandidateKind	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::ReviewCandidateKind::NearDuplicate	variant	NearDuplicate	pub byok_bot_collaboration::rules::memory::ReviewCandidateKind::NearDuplicate	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::ReviewCandidateKind::PossibleConflict	variant	PossibleConflict	pub byok_bot_collaboration::rules::memory::ReviewCandidateKind::PossibleConflict	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::ReviewCandidateKind::PotentiallyStale	variant	PotentiallyStale	pub byok_bot_collaboration::rules::memory::ReviewCandidateKind::PotentiallyStale	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::ScopeError	struct	ScopeError	pub struct byok_bot_collaboration::rules::memory::ScopeError	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::VerifiedOrigin	enum	VerifiedOrigin	pub enum byok_bot_collaboration::rules::memory::VerifiedOrigin	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::VerifiedOrigin::NonOwnerOrQuoted	variant	NonOwnerOrQuoted	pub byok_bot_collaboration::rules::memory::VerifiedOrigin::NonOwnerOrQuoted	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::VerifiedOrigin::RealOwnerMessage	variant	RealOwnerMessage	pub byok_bot_collaboration::rules::memory::VerifiedOrigin::RealOwnerMessage	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::build_owner_anchor	function	build_owner_anchor	pub fn byok_bot_collaboration::rules::memory::build_owner_anchor(byok_kernel::ids::TenantId, byok_bot_collaboration::BotId, &byok_bot_collaboration::rules::Turn, &str, usize, usize) -> core::result::Result<byok_bot_collaboration::rules::memory::MemoryOriginAnchor, byok_bot_collaboration::rules::memory::AnchorError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::can_auto_merge	function	can_auto_merge	pub fn byok_bot_collaboration::rules::memory::can_auto_merge(&byok_bot_collaboration::rules::memory::MemoryEntryRef, &byok_bot_collaboration::rules::memory::MemoryEntryRef) -> byok_bot_collaboration::rules::memory::DedupDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::can_auto_promote_global	function	can_auto_promote_global	pub fn byok_bot_collaboration::rules::memory::can_auto_promote_global(core::option::Option<&byok_bot_collaboration::rules::memory::MemoryOriginAnchor>, &byok_kernel::ids::TenantId, &byok_bot_collaboration::BotId, &byok_bot_collaboration::rules::Turn) -> byok_bot_collaboration::rules::memory::PromotionDecision	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::exact_dedup_key	function	exact_dedup_key	pub fn byok_bot_collaboration::rules::memory::exact_dedup_key(&str) -> alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::origin_of	function	origin_of	pub fn byok_bot_collaboration::rules::memory::origin_of(core::option::Option<&byok_bot_collaboration::rules::memory::MemoryOriginAnchor>, &byok_kernel::ids::TenantId, &byok_bot_collaboration::BotId, &byok_bot_collaboration::rules::Turn) -> byok_bot_collaboration::rules::memory::VerifiedOrigin	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::verify_owner_anchor	function	verify_owner_anchor	pub fn byok_bot_collaboration::rules::memory::verify_owner_anchor(&byok_bot_collaboration::rules::memory::MemoryOriginAnchor, &byok_kernel::ids::TenantId, &byok_bot_collaboration::BotId, &byok_bot_collaboration::rules::Turn) -> core::result::Result<(), byok_bot_collaboration::rules::memory::AnchorError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::origin_of	function	origin_of	pub fn byok_bot_collaboration::rules::origin_of(core::option::Option<&byok_bot_collaboration::rules::memory::MemoryOriginAnchor>, &byok_kernel::ids::TenantId, &byok_bot_collaboration::BotId, &byok_bot_collaboration::rules::Turn) -> byok_bot_collaboration::rules::memory::VerifiedOrigin	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::outbox	module	outbox	pub mod byok_bot_collaboration::rules::outbox	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OpenItem	struct	OpenItem	pub struct byok_bot_collaboration::rules::outbox::OpenItem	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::outbox::OpenItem::attention	field	attention	pub byok_bot_collaboration::rules::outbox::OpenItem::attention: byok_bot_collaboration::rules::channel::Attention	all	-
@@ -1695,6 +2023,48 @@ byok-bot-collaboration	byok_bot_collaboration::rules::outbox::Subject::key	metho
 byok-bot-collaboration	byok_bot_collaboration::rules::outbox::next_state	function	next_state	pub fn byok_bot_collaboration::rules::outbox::next_state(byok_bot_collaboration::rules::outbox::OutboxState, byok_bot_collaboration::rules::outbox::OutboxEvent, u64) -> core::option::Option<byok_bot_collaboration::rules::outbox::OutboxState>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::outbox::open_item	function	open_item	pub fn byok_bot_collaboration::rules::outbox::open_item(byok_bot_collaboration::rules::outbox::OpenItem, u64, u64) -> core::option::Option<byok_bot_collaboration::rules::outbox::OutboxItem>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::outbox::transition	function	transition	pub fn byok_bot_collaboration::rules::outbox::transition(&byok_bot_collaboration::rules::outbox::OutboxItem, byok_bot_collaboration::rules::outbox::OutboxEvent, u64, u64) -> core::option::Option<byok_bot_collaboration::rules::outbox::OutboxItem>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::plan_rollback	function	plan_rollback	pub fn byok_bot_collaboration::rules::plan_rollback(&byok_bot_collaboration::rules::dream::ConsolidationSnapshot, &[byok_bot_collaboration::rules::dream::RollbackEntry]) -> byok_bot_collaboration::rules::dream::RollbackOutcome	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::verify_owner_anchor	function	verify_owner_anchor	pub fn byok_bot_collaboration::rules::verify_owner_anchor(&byok_bot_collaboration::rules::memory::MemoryOriginAnchor, &byok_kernel::ids::TenantId, &byok_bot_collaboration::BotId, &byok_bot_collaboration::rules::Turn) -> core::result::Result<(), byok_bot_collaboration::rules::memory::AnchorError>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work	module	work	pub mod byok_bot_collaboration::rules::work	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionDenial	enum	AdmissionDenial	pub enum byok_bot_collaboration::rules::work::AdmissionDenial	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionDenial::Authorization	variant	Authorization	pub byok_bot_collaboration::rules::work::AdmissionDenial::Authorization(byok_bot_collaboration::rules::work::AuthDenial)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionDenial::Necessity	variant	Necessity	pub byok_bot_collaboration::rules::work::AdmissionDenial::Necessity(byok_bot_collaboration::rules::work::NecessityDenial)	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionDenial::RootBudgetExhausted	variant	RootBudgetExhausted	pub byok_bot_collaboration::rules::work::AdmissionDenial::RootBudgetExhausted	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput	struct	AdmissionInput	pub struct byok_bot_collaboration::rules::work::AdmissionInput<'a>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::bot	field	bot	pub byok_bot_collaboration::rules::work::AdmissionInput::bot: &'a byok_bot_collaboration::rules::Bot	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::dream_enabled	field	dream_enabled	pub byok_bot_collaboration::rules::work::AdmissionInput::dream_enabled: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::limits	field	limits	pub byok_bot_collaboration::rules::work::AdmissionInput::limits: &'a byok_bot_collaboration::rules::Limits	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::min_class	field	min_class	pub byok_bot_collaboration::rules::work::AdmissionInput::min_class: core::option::Option<byok_bot_collaboration::rules::work::WorkClass>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::now	field	now	pub byok_bot_collaboration::rules::work::AdmissionInput::now: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::product_authorized	field	product_authorized	pub byok_bot_collaboration::rules::work::AdmissionInput::product_authorized: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::root	field	root	pub byok_bot_collaboration::rules::work::AdmissionInput::root: &'a byok_bot_collaboration::rules::Root	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::thread	field	thread	pub byok_bot_collaboration::rules::work::AdmissionInput::thread: &'a byok_bot_collaboration::rules::Thread	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::turn	field	turn	pub byok_bot_collaboration::rules::work::AdmissionInput::turn: &'a byok_bot_collaboration::rules::Turn	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AdmissionInput::turn_active	field	turn_active	pub byok_bot_collaboration::rules::work::AdmissionInput::turn_active: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AuthDenial	enum	AuthDenial	pub enum byok_bot_collaboration::rules::work::AuthDenial	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AuthDenial::BotArchived	variant	BotArchived	pub byok_bot_collaboration::rules::work::AuthDenial::BotArchived	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AuthDenial::BotSuspended	variant	BotSuspended	pub byok_bot_collaboration::rules::work::AuthDenial::BotSuspended	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AuthDenial::DreamDisabled	variant	DreamDisabled	pub byok_bot_collaboration::rules::work::AuthDenial::DreamDisabled	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::AuthDenial::ProductDenied	variant	ProductDenied	pub byok_bot_collaboration::rules::work::AuthDenial::ProductDenied	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::CollaborationAdmission	struct	CollaborationAdmission	pub struct byok_bot_collaboration::rules::work::CollaborationAdmission	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::CollaborationAdmission::authorized	field	authorized	pub byok_bot_collaboration::rules::work::CollaborationAdmission::authorized: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::CollaborationAdmission::denial	field	denial	pub byok_bot_collaboration::rules::work::CollaborationAdmission::denial: core::option::Option<byok_bot_collaboration::rules::work::AdmissionDenial>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::CollaborationAdmission::is_admitted	method	is_admitted	pub fn byok_bot_collaboration::rules::work::CollaborationAdmission::is_admitted(&self) -> bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::CollaborationAdmission::necessary	field	necessary	pub byok_bot_collaboration::rules::work::CollaborationAdmission::necessary: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::CollaborationAdmission::within_budget	field	within_budget	pub byok_bot_collaboration::rules::work::CollaborationAdmission::within_budget: bool	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::CollaborationAdmission::work_class	field	work_class	pub byok_bot_collaboration::rules::work::CollaborationAdmission::work_class: byok_bot_collaboration::rules::work::WorkClass	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::NecessityDenial	enum	NecessityDenial	pub enum byok_bot_collaboration::rules::work::NecessityDenial	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::NecessityDenial::BelowMinClass	variant	BelowMinClass	pub byok_bot_collaboration::rules::work::NecessityDenial::BelowMinClass	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::NecessityDenial::ThreadClosed	variant	ThreadClosed	pub byok_bot_collaboration::rules::work::NecessityDenial::ThreadClosed	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::NecessityDenial::TurnNotActive	variant	TurnNotActive	pub byok_bot_collaboration::rules::work::NecessityDenial::TurnNotActive	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::WorkClass	enum	WorkClass	pub enum byok_bot_collaboration::rules::work::WorkClass	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::WorkClass::Backlog	variant	Backlog	pub byok_bot_collaboration::rules::work::WorkClass::Backlog	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::WorkClass::Maintenance	variant	Maintenance	pub byok_bot_collaboration::rules::work::WorkClass::Maintenance	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::WorkClass::Required	variant	Required	pub byok_bot_collaboration::rules::work::WorkClass::Required	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::WorkClass::Verification	variant	Verification	pub byok_bot_collaboration::rules::work::WorkClass::Verification	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::check_admission	function	check_admission	pub fn byok_bot_collaboration::rules::work::check_admission(byok_bot_collaboration::rules::work::AdmissionInput<'_>) -> byok_bot_collaboration::rules::work::CollaborationAdmission	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::event_work_class	function	event_work_class	pub fn byok_bot_collaboration::rules::work::event_work_class(core::option::Option<byok_bot_collaboration::rules::work::WorkClass>) -> byok_bot_collaboration::rules::work::WorkClass	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::work::inherit_work_class	function	inherit_work_class	pub fn byok_bot_collaboration::rules::work::inherit_work_class(byok_bot_collaboration::rules::work::WorkClass, core::option::Option<byok_bot_collaboration::rules::work::WorkClass>) -> byok_bot_collaboration::rules::work::WorkClass	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::working_state	module	working_state	pub mod byok_bot_collaboration::rules::working_state	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::working_state::MAX_WORKING_STATE_BYTES	constant	MAX_WORKING_STATE_BYTES	pub const byok_bot_collaboration::rules::working_state::MAX_WORKING_STATE_BYTES: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::working_state::WorkingState	struct	WorkingState	pub struct byok_bot_collaboration::rules::working_state::WorkingState	all	-
@@ -1907,6 +2277,7 @@ byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger::authority
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger::new	field	new	pub byok_bot_collaboration::store::Intent::Trigger::new: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger::request	field	request	pub byok_bot_collaboration::store::Intent::Trigger::request: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger::thread	field	thread	pub byok_bot_collaboration::store::Intent::Trigger::thread: byok_bot_collaboration::ThreadId	all	-
+byok-bot-collaboration	byok_bot_collaboration::store::Intent::Trigger::work_class	field	work_class	pub byok_bot_collaboration::store::Intent::Trigger::work_class: byok_bot_collaboration::rules::work::WorkClass	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::ViewThread	variant	ViewThread	pub byok_bot_collaboration::store::Intent::ViewThread	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::ViewThread::result	field	result	pub byok_bot_collaboration::store::Intent::ViewThread::result: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::store::Intent::ViewThread::thread	field	thread	pub byok_bot_collaboration::store::Intent::ViewThread::thread: byok_bot_collaboration::ThreadId	all	-
