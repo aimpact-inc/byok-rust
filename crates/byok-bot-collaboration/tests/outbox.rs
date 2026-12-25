@@ -2021,3 +2021,80 @@ async fn a_turn_finishing_after_clear_cannot_restore_its_working_state() {
     let fresh = next_work(&mut stage).await;
     assert!(!fresh.text.contains("oldgoal_beforeclear"));
 }
+
+#[tokio::test]
+async fn a_reassigned_lead_keeps_its_answer_but_loses_publication_on_commit_retry() {
+    use byok_bot_collaboration::store::LeadAnswer;
+    use byok_bot_collaboration::views::Which;
+    use byok_store::runs::RowChange;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fake = FakeChannel::new(true, []);
+    let mut stage = Stage::with(Arc::new(fake.clone()), NOW).await;
+    stage
+        .channels()
+        .allow(&tenant(), &owner(), &bot(), "fake".into(), "direct".into())
+        .await
+        .unwrap();
+    let store = stage.store();
+    let marker = RowChange {
+        area: "product.assignment".into(),
+        key: "topic".into(),
+        body: "1".into(),
+        ..Default::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let first = marker.clone();
+    stage.lead_policy = Arc::new(move |_| match count.fetch_add(1, Ordering::SeqCst) {
+        0 => LeadAnswer::Publish(vec![first.clone()]),
+        1 => LeadAnswer::Publish(vec![RowChange {
+            body: "2".into(),
+            ..first.clone()
+        }]),
+        _ => LeadAnswer::EvidenceOnly,
+    });
+
+    for id in ["first", "late"] {
+        let host = stage.host();
+        let call = Call::of_host(Intent::Send {
+            thread: main_thread(),
+            new: turn_id(id),
+            sender: owner().to_string(),
+            audience: Audience::Coordinated { is_lead: true },
+            message: message(id, "check"),
+            coalesce: None,
+        });
+        host.command(&tenant(), &owner(), &call, NOW).await.unwrap();
+        let work = next_work(&mut stage).await;
+        stage.complete(&work, id).await;
+        run_channels(&stage).await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        store
+            .load_row(&tenant(), &marker.area, &marker.key)
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "1"
+    );
+    let page = Outbox::new(store.clone())
+        .sync(&tenant(), &owner(), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].subject,
+        Subject::Answer {
+            turn: turn_id("first")
+        }
+    );
+    assert_eq!(fake.sent().len(), 1);
+    let turns = Views::new(store)
+        .turns(&tenant(), &owner(), &main_thread(), Which::Newest, 1)
+        .await
+        .unwrap();
+    assert_eq!(turns.items[0].answer.as_ref().unwrap().text, "late");
+}

@@ -63,6 +63,17 @@ const LATER_MS: u64 = 60 * 60 * 1000;
 /// What a product decides about its Bots.
 #[async_trait]
 pub trait Product: Send + Sync {
+    /// Called before publishing a successful coordinated main-thread answer. Products with
+    /// mutable assignments return their conditional writes or withhold the answer. No external
+    /// effects here: a write conflict repeats this decision against the latest assignment.
+    async fn lead_answer(
+        &self,
+        _ended: crate::store::Ended<'_>,
+        _made: &[crate::rules::Row],
+    ) -> Result<crate::store::LeadAnswer, StoreError> {
+        Ok(crate::store::LeadAnswer::Publish(Vec::new()))
+    }
+
     /// Where the next turn of a thread runs. [`Thread::provider`] is the model that the thread
     /// keeps, and [`Thread::account`] the sign-in that can go on with its session.
     async fn place(&self, tenant: &TenantId, thread: &Thread) -> Result<Placed, StoreError>;

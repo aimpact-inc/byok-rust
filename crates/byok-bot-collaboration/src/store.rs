@@ -419,9 +419,27 @@ pub struct Ended<'a> {
     pub conclusion: &'a Conclusion,
 }
 
+/// Whether a coordinated answer may still reach its owner when it commits.
+#[derive(Clone, Debug)]
+pub enum LeadAnswer {
+    /// Include the product's revision-checked rows in the same commit as the answer.
+    Publish(Vec<RowChange>),
+    /// Keep the answer in the thread without publishing it to the Outbox or a channel.
+    EvidenceOnly,
+}
+
 /// Understands what the device said at the end of a run.
 #[async_trait]
 pub trait Listener: Send + Sync {
+    /// Re-evaluate delegated publication rights on each commit attempt.
+    async fn lead_answer(
+        &self,
+        _ended: Ended<'_>,
+        _made: &[Row],
+    ) -> Result<LeadAnswer, StoreError> {
+        Ok(LeadAnswer::Publish(Vec::new()))
+    }
+
     /// Reads and changes nothing. `None` when the device said nothing.
     async fn heard(&self, ended: Ended<'_>) -> Result<Option<Heard>, StoreError>;
 
@@ -1909,16 +1927,39 @@ impl Follow<'_> {
         if let Decision::Commit { rows: made, .. } = &decision
             && made.iter().any(|row| matches!(row, Row::TurnEnd(_)))
         {
-            rows.add(self.listener.beside(ended, heard, made).await?);
             let text = match heard {
                 Some(Heard::Ended { text, .. }) => text.as_deref(),
                 Some(Heard::NotStarted { .. }) | None => None,
             };
+            // Only the output projection can lose lead status. The recorded request, answer,
+            // and the authority of any actions remain those of the original turn.
+            let mut output = std::borrow::Cow::Borrowed(&turn);
+            if thread.is_main()
+                && matches!(turn.audience, Audience::Coordinated { is_lead: true })
+                && text.is_some_and(|t| !t.trim().is_empty())
+                && made.iter().any(|row| {
+                    matches!(row, Row::TurnEnd(end)
+                    if end.turn == turn.id && matches!(end.ending, rules::Ending::Succeeded { .. }))
+                })
+            {
+                match self.listener.lead_answer(ended, made).await? {
+                    LeadAnswer::Publish(changes) => rows.add(changes),
+                    LeadAnswer::EvidenceOnly => {
+                        output.to_mut().audience = Audience::Coordinated { is_lead: false };
+                    }
+                }
+            }
+            let turn = output.as_ref();
+            rows.add(
+                self.listener
+                    .beside(Ended { turn, ..ended }, heard, made)
+                    .await?,
+            );
             let outbox_rows = outbox::sync_turn_end(outbox::TurnEndSync {
                 store,
                 tenant,
                 before_thread: &thread,
-                turn: &turn,
+                turn,
                 owner: &work.owner,
                 text,
                 made,
