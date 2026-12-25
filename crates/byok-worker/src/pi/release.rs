@@ -15,7 +15,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::LazyLock;
 
-const CONTRACT_VERSION: u64 = 1;
+pub(super) const CONTRACT_VERSION: u64 = 1;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

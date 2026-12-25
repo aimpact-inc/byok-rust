@@ -6,8 +6,9 @@ use super::tools::PiTools;
 use crate::redact::Redactor;
 use crate::tools::{Image, attached};
 use byok_runtime::{
-    ControlError, Event, Evidence, FailureClass, Launch, Protocol, ProviderKey, StillRunning,
-    ToolCall, ToolGate, ToolText, TurnEnd, UserInput, Verdict,
+    ControlError, Event, Evidence, FailureClass, Launch, PreparedHistoryMessage, Protocol,
+    ProviderKey, RateLimits, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
+    Verdict,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -62,6 +63,8 @@ struct State {
     /// stays here until nothing runs for it any more.
     calls: BTreeMap<String, watch::Sender<bool>>,
     closing: bool,
+    /// Optional `ADR-0015` digest attached to the first prompt frame only.
+    expected_request_body_sha256: Option<String>,
     /// Why the session has ended.
     reason: String,
 }
@@ -115,6 +118,7 @@ pub(super) struct LinkConfig {
     pub(super) secrets: Vec<ProviderKey>,
     pub(super) redactor: Redactor,
     pub(super) gate: Option<Arc<dyn ToolGate>>,
+    pub(super) expected_request_body_sha256: Option<String>,
 }
 
 impl From<Launch> for LinkConfig {
@@ -139,8 +143,26 @@ impl From<Launch> for LinkConfig {
             secrets,
             redactor,
             gate: launch.tool_gate,
+            expected_request_body_sha256: launch
+                .prepared
+                .map(|prepared| prepared.expected_request_body_sha256),
         }
     }
+}
+
+/// Applies `timeoutMs` and `parallel` identically for `--mode prepare` and `--mode rpc`.
+pub(super) fn finalize_definitions(
+    tools: &PiTools,
+    mut definitions: Value,
+    max_timeout_ms: u64,
+) -> Value {
+    for tool in definitions.as_array_mut().into_iter().flatten() {
+        // A person may have to answer the gate, so pi waits as long as it can.
+        tool["timeoutMs"] = max_timeout_ms.into();
+        let name = tool["name"].as_str().unwrap_or_default();
+        tool["parallel"] = tools.can_run_in_parallel(name).into();
+    }
+    definitions
 }
 
 impl Link {
@@ -151,15 +173,11 @@ impl Link {
         ready: &Value,
         config: impl Into<LinkConfig>,
         tools: PiTools,
-        mut definitions: Value,
+        definitions: Value,
     ) -> (Arc<Self>, mpsc::Receiver<Event>) {
         // Neither of the two reaches the model.
-        for tool in definitions.as_array_mut().into_iter().flatten() {
-            // A person may have to answer the gate, so pi waits as long as it can.
-            tool["timeoutMs"] = ready["externalTools"]["maxTimeoutMs"].clone();
-            let name = tool["name"].as_str().unwrap_or_default();
-            tool["parallel"] = tools.can_run_in_parallel(name).into();
-        }
+        let max_timeout_ms = ready["externalTools"]["maxTimeoutMs"].as_u64().unwrap_or(0);
+        let definitions = finalize_definitions(&tools, definitions, max_timeout_ms);
         let frame_bytes = ready["limits"]["frameBytes"].as_u64().unwrap_or(0);
         let supports_discard_turn = ready["supportedCommands"]
             .as_array()
@@ -199,6 +217,7 @@ impl Link {
             asked: BTreeMap::new(),
             calls: BTreeMap::new(),
             closing: false,
+            expected_request_body_sha256: config.expected_request_body_sha256,
             reason: String::new(),
         };
         let link = Self {
@@ -258,6 +277,19 @@ impl Link {
     pub(super) async fn prepare(&self) -> Result<(), Refused> {
         self.recover().await?;
         self.register().await
+    }
+
+    /// Seeds ordered `user`/`assistant` text history into a brand-new session (`ADR-0015`).
+    pub(super) async fn seed_history(
+        &self,
+        history: &[PreparedHistoryMessage],
+    ) -> Result<(), Refused> {
+        if history.is_empty() {
+            return Ok(());
+        }
+        self.ask(json!({ "type": "seed_history", "messages": history }))
+            .await
+            .map(drop)
     }
 
     async fn register(&self) -> Result<(), Refused> {
@@ -341,7 +373,12 @@ impl Link {
         }
         let sent = content.and_then(|mut prompt| {
             prompt["type"] = "prompt".into();
-            self.send(&mut state, prompt)
+            if let Some(digest) = state.expected_request_body_sha256.as_ref() {
+                prompt["expectedRequestBodySha256"] = digest.as_str().into();
+            }
+            let frame = self.send(&mut state, prompt)?;
+            state.expected_request_body_sha256 = None;
+            Ok(frame)
         });
         match sent {
             Ok(frame) => {
@@ -447,9 +484,10 @@ impl Link {
         }
     }
 
-    /// Forwards one live `Event::Usage` emitted by a subagent onto the parent's event stream.
+    /// Forwards one live `Event::Usage` or `Event::RateLimits` emitted by a subagent onto the
+    /// parent's event stream.
     pub(super) fn forward_usage(&self, usage: Event) {
-        debug_assert!(matches!(usage, Event::Usage { .. }));
+        debug_assert!(matches!(usage, Event::Usage { .. } | Event::RateLimits(_)));
         let mut state = self.state();
         self.event(&mut state, usage);
     }
@@ -592,6 +630,13 @@ impl Link {
             }
             "request_usage" => {
                 self.event(state, usage(self.protocol, &frame["usage"]));
+                if let Some(limits) = frame
+                    .get("rateLimits")
+                    .and_then(|value| serde_json::from_value::<RateLimits>(value.clone()).ok())
+                    .filter(|limits| !limits.is_empty())
+                {
+                    self.event(state, Event::RateLimits(Box::new(limits)));
+                }
             }
             // pi names no steer here, but it has put it into the conversation.
             "message_end" if frame["message"]["role"] == "user" => {
@@ -629,7 +674,15 @@ impl Link {
                     _ if turn.interrupted => TurnEnd::Interrupted,
                     _ => {
                         let reason = frame["error"].as_str().unwrap_or("no reason");
-                        failed(reason.into(), class(&frame["failure"]))
+                        let message = if frame["failure"]["kind"].as_str()
+                            == Some("request_digest_mismatch")
+                            && !reason.contains("request_digest_mismatch")
+                        {
+                            format!("request_digest_mismatch: {reason}")
+                        } else {
+                            reason.into()
+                        };
+                        failed(message, class(&frame["failure"]))
                     }
                 };
                 stop(&state.calls);
@@ -852,6 +905,7 @@ fn class(failure: &Value) -> FailureClass {
         "rate_limit" => FailureClass::RateLimited,
         "model_not_found" => FailureClass::ModelUnavailable,
         "context_overflow" => FailureClass::InputTooLarge,
+        "request_digest_mismatch" => FailureClass::InvalidRequest,
         _ => match failure["httpStatus"].as_u64() {
             Some(400) => FailureClass::InvalidRequest,
             Some(402) => FailureClass::Billing,

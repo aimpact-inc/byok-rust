@@ -643,11 +643,10 @@ impl SubagentRunner {
 
     fn forward_if_usage(&self, event: Event) {
         match event {
-            usage @ Event::Usage { .. } => self.forward_usage(usage),
+            usage @ (Event::Usage { .. } | Event::RateLimits(_)) => self.forward_usage(usage),
             Event::Text { .. }
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
-            | Event::RateLimits(_)
             | Event::TurnEnded(_) => {}
         }
     }
@@ -1076,6 +1075,7 @@ impl SubagentRunner {
                 &self.mcp_servers,
             ),
             gate: self.gate.clone(),
+            expected_request_body_sha256: None,
         };
         let (link, mut events) = Link::start(
             stdin,
@@ -1155,7 +1155,7 @@ impl SubagentRunner {
                     return RunOutcome::TimedOut { link: Some(link), events: Some(events) };
                 }
                 received = events.recv() => match received {
-                    Some(usage_event @ Event::Usage { .. }) => {
+                    Some(usage_event @ (Event::Usage { .. } | Event::RateLimits(_))) => {
                         self.forward_usage(usage_event);
                     }
                     Some(Event::Text { delta }) => {
@@ -1165,7 +1165,6 @@ impl SubagentRunner {
                     Some(Event::ToolStarted { .. } | Event::ToolEnded { .. }) => {
                         final_text.clear();
                     }
-                    Some(Event::RateLimits(_)) => {}
                     Some(Event::TurnEnded(end)) => break end,
                     None => {
                         break TurnEnd::Failed {
