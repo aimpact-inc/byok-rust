@@ -11,7 +11,7 @@ mod message;
 mod servers;
 
 use crate::blobs::BlobError;
-use crate::gateway::{Gateway, Limits, Serving};
+use crate::gateway::{Gateway, Index, Limits, McpObservations, Serving};
 use crate::home::Homes;
 use crate::images::Images;
 use crate::mailbox::pause;
@@ -372,6 +372,13 @@ impl fmt::Debug for Executions {
 }
 
 impl Executions {
+    /// Reads this installation's toolset results for a live attempt. The index starts
+    /// when the worker is requested and is removed on revocation. Nothing is journaled.
+    pub fn mcp_observations(&self, attempt: &AttemptId) -> Option<McpObservations> {
+        let index = lock(&self.0.parts).observations.get(attempt).cloned()?;
+        Some(index.snapshot())
+    }
+
     /// Recovers every execution of the journal, before anything else can reach it. Nothing is
     /// recovered when one of them cannot be read.
     ///
@@ -611,6 +618,7 @@ async fn until(is_true: &mut watch::Receiver<bool>) {
 /// What of the executions runs, or can still start something.
 #[derive(Default)]
 struct Parts {
+    observations: BTreeMap<AttemptId, Index>,
     /// At most one for an execution. It removes itself under the lock, when nothing waits.
     tasks: BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>,
     /// How many admissions go on. The task of an execution does not wait for its own.
@@ -1052,6 +1060,9 @@ impl Task {
                         unreachable!("a claim from before a restart is never started")
                     };
                     let servers = Servers::new(at, &work);
+                    lock(&shared.parts)
+                        .observations
+                        .insert(at.attempt.clone(), servers.index.clone());
                     let right = work.tools.take().map(|tools| tools.right);
                     let tools = Arc::new(Tools {
                         at: at.clone(),
@@ -1085,6 +1096,7 @@ impl Task {
                     });
                 }
                 Effect::RevokeTools => {
+                    lock(&shared.parts).observations.remove(&at.attempt);
                     shared.workspaces.expect_release(&at.attempt, true);
                     if let Some(worker) = &mut self.worker {
                         worker.right = None;

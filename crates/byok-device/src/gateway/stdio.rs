@@ -525,6 +525,16 @@ impl Tools for StdioServer {
     }
 
     async fn call(&self, tool: &str, arguments: &str) -> Result<String, String> {
+        self.call_result(tool, arguments)
+            .await
+            .map(|answer| answer.text)
+    }
+
+    async fn call_result(
+        &self,
+        tool: &str,
+        arguments: &str,
+    ) -> Result<crate::gateway::ToolAnswer, String> {
         let args: Box<RawValue> = serde_json::from_str(arguments)
             .map_err(|error| format!("invalid tool arguments: {error}"))?;
         if !args.get().trim_start().starts_with('{') {

@@ -414,6 +414,18 @@ async fn every_answer_of_the_service_tells_the_model_whether_the_tool_ran() {
         assert_eq!(assertions.len(), count, "{what}");
     }
 
+    // Identical model text is not evidence of a structured result.
+    for (body, structured) in [
+        (json!({"result":{"rows":[42]}}), true),
+        (json!({"result":r#"{"rows":[42]}"#}), false),
+    ] {
+        stage.host.state().forced = vec![(200, body.to_string())];
+        let reply = tools[0].call_result("find", "{}").await.unwrap();
+        assert_eq!(reply.text, r#"{"rows":[42]}"#);
+        assert_eq!(reply.structured_content.is_some(), structured);
+        assert_eq!(std::mem::take(&mut stage.host.state().calls).len(), 1);
+    }
+
     drop(right);
     let over = tools[0].call("find", "{}").await.unwrap_err();
     assert_eq!(

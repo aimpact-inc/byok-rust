@@ -1,7 +1,9 @@
 //! The MCP servers that the device itself gives the agent of a task.
 
 use super::{At, SendMessage, Work, of_session};
-use crate::gateway::{Gateway, Listed, Permission, Serving, SubmitResult, Tools, listed};
+use crate::gateway::{
+    Gateway, Index, Listed, Permission, Recorder, Serving, SubmitResult, ToolAnswer, Tools, listed,
+};
 use crate::memory::{AgentMemory, MemoryAccess};
 use async_trait::async_trait;
 use byok_kernel::Digest;
@@ -17,12 +19,13 @@ pub(super) struct Servers {
     pub submit: Option<Arc<SubmitResult>>,
     memory: Option<MemoryAccess>,
     all: Vec<Server>,
+    pub index: Index,
     /// The agent only reads, see [`byok_runtime::Launch::read_only`].
     read_only: bool,
     secrets: Arc<Secrets>,
 }
 
-type Server = (Arc<dyn Tools>, Arc<dyn Permission>);
+type Server = (Arc<dyn Tools>, Arc<dyn Permission>, Option<Recorder>);
 type Secrets = OnceLock<Vec<Zeroizing<String>>>;
 
 impl Servers {
@@ -32,44 +35,48 @@ impl Servers {
             submit: None,
             memory: work.memory.as_ref().map(|memory| memory.access()),
             all: Vec::new(),
+            index: Index::default(),
             read_only: work.launch.read_only,
             secrets: Arc::default(),
         };
         for tools in work.tools.iter().flat_map(|tools| &tools.tools) {
-            servers.push(tools.clone());
+            servers.push(
+                tools.clone(),
+                Some(servers.index.bind(tools.toolset.id.clone())),
+            );
         }
         for tools in work.tools.iter().flat_map(|tools| &tools.stdio) {
-            servers.push(tools.clone());
+            servers.push(tools.clone(), Some(servers.index.bind(tools.id.clone())));
         }
         for tools in work.tools.iter().flat_map(|tools| &tools.remote) {
-            servers.push(tools.clone());
+            servers.push(tools.clone(), Some(servers.index.bind(tools.id.clone())));
         }
         if let Some(most_bytes) = work.message {
             let message = Arc::new(SendMessage::new(at.clone(), most_bytes));
             // ADR-0015 Decision 8: prepared executions do not add extra tools beyond Host toolsets;
             // the agent's final reply fulfills message_egress via `message.or(&answer)`.
             if work.launch.prepared.is_none() {
-                servers.push(message.clone());
+                servers.push(message.clone(), None);
             }
             servers.message = Some(message);
         }
         if let Some(contract) = work.result.clone() {
             let submit = Arc::new(SubmitResult::new(contract));
-            servers.push(submit.clone());
+            servers.push(submit.clone(), None);
             servers.submit = Some(submit);
         }
         if let Some(memory) = &work.memory {
-            servers.push(memory.clone());
+            servers.push(memory.clone(), None);
         }
         servers
     }
 
-    fn push(&mut self, server: Arc<impl Tools + Permission + 'static>) {
+    fn push(&mut self, server: Arc<impl Tools + Permission + 'static>, recorder: Option<Recorder>) {
         let discreet = Discreet {
             tools: server.clone(),
             secrets: self.secrets.clone(),
         };
-        self.all.push((Arc::new(discreet), server));
+        self.all.push((Arc::new(discreet), server, recorder));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -90,21 +97,26 @@ impl Servers {
     }
 
     pub fn open(&self, gateway: &Gateway) -> Result<Vec<Serving>, OpenError> {
-        let open = |(tools, permission): &Server| {
-            gateway.serve(tools.clone(), permission.clone(), self.read_only)
+        let open = |(tools, permission, recorder): &Server| {
+            gateway.serve_tracked(
+                tools.clone(),
+                permission.clone(),
+                self.read_only,
+                recorder.clone(),
+            )
         };
         self.all.iter().map(open).collect()
     }
 
     pub async fn close(&self) {
-        for (tools, _) in &self.all {
+        for (tools, _, _) in &self.all {
             tools.close().await;
         }
     }
 
     /// The [`of_session`] of what [`Self::open`] would serve.
     pub fn digest(&self) -> Result<Option<Digest>, OpenError> {
-        let listed = |(tools, _): &Server| listed(&**tools, self.read_only);
+        let listed = |(tools, _, _): &Server| listed(&**tools, self.read_only);
         let listed: Vec<_> = self.all.iter().map(listed).collect::<Result<_, _>>()?;
         Ok(of_session(listed.iter().map(|listed| &listed.digest)))
     }
@@ -187,6 +199,12 @@ impl Tools for Discreet {
     }
 
     async fn call(&self, tool: &str, arguments: &str) -> Result<String, String> {
+        self.call_result(tool, arguments)
+            .await
+            .map(|answer| answer.text)
+    }
+
+    async fn call_result(&self, tool: &str, arguments: &str) -> Result<ToolAnswer, String> {
         let has_secret = self.has_secret(arguments);
         if has_secret.map_err(|error| format!("the arguments cannot be read: {error}"))? {
             return Err(
@@ -195,7 +213,26 @@ impl Tools for Discreet {
                     .into(),
             );
         }
-        self.tools.call(tool, arguments).await
+        let answer = self.tools.call_result(tool, arguments).await?;
+        if self
+            .secrets
+            .get()
+            .into_iter()
+            .flatten()
+            .any(|secret| answer.text.contains(secret.as_str()))
+        {
+            return Err("the tool returned a session secret".into());
+        }
+        if let Some(data) = &answer.structured_content {
+            let body = serde_json::to_string(data).map_err(|_| "invalid structured tool output")?;
+            if self
+                .has_secret(&body)
+                .map_err(|_| "invalid structured tool output")?
+            {
+                return Err("the tool returned a session secret".into());
+            }
+        }
+        Ok(answer)
     }
 
     async fn close(&self) {

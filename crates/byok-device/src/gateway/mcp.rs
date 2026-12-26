@@ -16,16 +16,33 @@ pub(crate) fn validate_server_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn format_call_result(kind: &str, result: Value) -> Result<String, String> {
+pub(super) fn format_call_result(
+    kind: &str,
+    mut result: Value,
+) -> Result<super::ToolAnswer, String> {
     let Some(object) = result.as_object() else {
         return Err(format!(
             "the {kind} MCP server returned an invalid tools/call result"
         ));
     };
-    let is_error = object
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let is_error = match object.get("isError") {
+        Some(Value::Bool(flag)) => *flag,
+        None => false,
+        Some(_) => {
+            return Err(format!(
+                "the {kind} MCP server returned an invalid isError flag"
+            ));
+        }
+    };
+    if object
+        .get("content")
+        .is_some_and(|content| !content.is_array())
+        || (!object.contains_key("content") && !object.contains_key("structuredContent"))
+    {
+        return Err(format!(
+            "the {kind} MCP server returned an invalid tools/call result"
+        ));
+    }
     let mut parts = Vec::new();
     if let Some(content) = object.get("content").and_then(Value::as_array) {
         for item in content {
@@ -69,6 +86,18 @@ pub(super) fn format_call_result(kind: &str, result: Value) -> Result<String, St
             text
         })
     } else {
-        Ok(text)
+        let structured_content = match result.get_mut("structuredContent").map(Value::take) {
+            Some(Value::Object(data)) => Some(data),
+            Some(_) => {
+                return Err(format!(
+                    "the {kind} MCP server returned invalid structuredContent"
+                ));
+            }
+            None => None,
+        };
+        Ok(super::ToolAnswer {
+            text,
+            structured_content,
+        })
     }
 }

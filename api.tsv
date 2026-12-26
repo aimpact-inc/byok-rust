@@ -2686,6 +2686,7 @@ byok-device	byok_device::executions::Executions::cancel	method	cancel	pub async 
 byok-device	byok_device::executions::Executions::claim_accepted	method	claim_accepted	pub fn byok_device::executions::Executions::claim_accepted(&self, &byok_kernel::ids::AttemptId)	all	-
 byok-device	byok_device::executions::Executions::claim_refused	method	claim_refused	pub fn byok_device::executions::Executions::claim_refused(&self, &byok_kernel::ids::AttemptId, alloc::string::String)	all	-
 byok-device	byok_device::executions::Executions::host_decided	method	host_decided	pub async fn byok_device::executions::Executions::host_decided(&self, &byok_kernel::ids::AttemptId, byok_kernel::ids::ApprovalId, byok_kernel::device::Verdict) -> core::result::Result<(), byok_device::executions::Unacknowledged>	all	-
+byok-device	byok_device::executions::Executions::mcp_observations	method	mcp_observations	pub fn byok_device::executions::Executions::mcp_observations(&self, &byok_kernel::ids::AttemptId) -> core::option::Option<byok_device::gateway::McpObservations>	all	-
 byok-device	byok_device::executions::Executions::message_decided	method	message_decided	pub async fn byok_device::executions::Executions::message_decided(&self, &byok_kernel::ids::AttemptId, core::option::Option<byok_kernel::ids::MessageId>, bool) -> core::result::Result<(), byok_device::executions::Unacknowledged>	all	-
 byok-device	byok_device::executions::Executions::offer	method	offer	pub async fn byok_device::executions::Executions::offer(&self, byok_kernel::device::Offer, alloc::string::String) -> core::result::Result<(), byok_device::executions::Unacknowledged>	all	-
 byok-device	byok_device::executions::Executions::open	method	open	pub async fn byok_device::executions::Executions::open(byok_device::home::Homes, alloc::sync::Arc<dyn byok_store::journal::Journal>, alloc::sync::Arc<dyn byok_device::executions::Workspaces>, alloc::sync::Arc<dyn byok_device::executions::Outbox>) -> core::result::Result<Self, byok_store::StoreError>	all	-
@@ -2815,6 +2816,15 @@ byok-device	byok_device::gateway::Listed::digest	field	digest	pub byok_device::g
 byok-device	byok_device::gateway::Listed::new	method	new	pub fn byok_device::gateway::Listed::new(&str, alloc::vec::Vec<byok_device::gateway::Definition>) -> Self	all	-
 byok-device	byok_device::gateway::Listed::server	field	server	pub byok_device::gateway::Listed::server: alloc::string::String	all	-
 byok-device	byok_device::gateway::Listed::tools	field	tools	pub byok_device::gateway::Listed::tools: alloc::string::String	all	-
+byok-device	byok_device::gateway::McpObservation	struct	McpObservation	pub struct byok_device::gateway::McpObservation	all	-
+byok-device	byok_device::gateway::McpObservation::answer	field	answer	pub byok_device::gateway::McpObservation::answer: byok_device::gateway::ToolAnswer	all	-
+byok-device	byok_device::gateway::McpObservation::arguments	field	arguments	pub byok_device::gateway::McpObservation::arguments: alloc::string::String	all	-
+byok-device	byok_device::gateway::McpObservation::server	field	server	pub byok_device::gateway::McpObservation::server: alloc::string::String	all	-
+byok-device	byok_device::gateway::McpObservation::tool	field	tool	pub byok_device::gateway::McpObservation::tool: alloc::string::String	all	-
+byok-device	byok_device::gateway::McpObservation::toolset_id	field	toolset_id	pub byok_device::gateway::McpObservation::toolset_id: byok_wire::v9::common::ToolsetId	all	-
+byok-device	byok_device::gateway::McpObservations	enum	McpObservations	pub enum byok_device::gateway::McpObservations	all	-
+byok-device	byok_device::gateway::McpObservations::Active	variant	Active	pub byok_device::gateway::McpObservations::Active(alloc::vec::Vec<alloc::sync::Arc<byok_device::gateway::McpObservation>>)	all	-
+byok-device	byok_device::gateway::McpObservations::Incomplete	variant	Incomplete	pub byok_device::gateway::McpObservations::Incomplete	all	-
 byok-device	byok_device::gateway::OAuthAuthorizationRequest	struct	OAuthAuthorizationRequest	pub struct byok_device::gateway::OAuthAuthorizationRequest	all	-
 byok-device	byok_device::gateway::OAuthAuthorizationRequest::authorization_url	field	authorization_url	pub byok_device::gateway::OAuthAuthorizationRequest::authorization_url: alloc::string::String	all	-
 byok-device	byok_device::gateway::OAuthAuthorizationRequest::redirect_uri	field	redirect_uri	pub byok_device::gateway::OAuthAuthorizationRequest::redirect_uri: alloc::string::String	all	-
@@ -2923,9 +2933,13 @@ byok-device	byok_device::gateway::SubmitResult	struct	SubmitResult	pub struct by
 byok-device	byok_device::gateway::SubmitResult::NAME	assoc_const	NAME	pub const byok_device::gateway::SubmitResult::NAME: &str	all	-
 byok-device	byok_device::gateway::SubmitResult::new	method	new	pub fn byok_device::gateway::SubmitResult::new(byok_wire::v9::result_schema::contract::ResultContract) -> Self	all	-
 byok-device	byok_device::gateway::SubmitResult::result	method	result	pub fn byok_device::gateway::SubmitResult::result(&self) -> core::option::Option<byok_wire::v9::terminal::ResultDocument>	all	-
+byok-device	byok_device::gateway::ToolAnswer	struct	ToolAnswer	pub struct byok_device::gateway::ToolAnswer	all	-
+byok-device	byok_device::gateway::ToolAnswer::structured_content	field	structured_content	pub byok_device::gateway::ToolAnswer::structured_content: core::option::Option<serde_json::map::Map<alloc::string::String, serde_json::value::Value>>	all	-
+byok-device	byok_device::gateway::ToolAnswer::text	field	text	pub byok_device::gateway::ToolAnswer::text: alloc::string::String	all	-
 byok-device	byok_device::gateway::Tools	trait	Tools	pub trait byok_device::gateway::Tools: core::marker::Send + core::marker::Sync	all	-
 byok-device	byok_device::gateway::Tools::attempted	method	attempted	pub fn byok_device::gateway::Tools::attempted(&self)	all	-
 byok-device	byok_device::gateway::Tools::call	method	call	pub fn byok_device::gateway::Tools::call<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all	-
+byok-device	byok_device::gateway::Tools::call_result	method	call_result	pub fn byok_device::gateway::Tools::call_result<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_device::gateway::ToolAnswer, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all	-
 byok-device	byok_device::gateway::Tools::close	method	close	pub fn byok_device::gateway::Tools::close<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-device	byok_device::gateway::Tools::is_for_read_only	method	is_for_read_only	pub fn byok_device::gateway::Tools::is_for_read_only(&self, &str) -> bool	all	-
 byok-device	byok_device::gateway::Tools::listed	method	listed	pub fn byok_device::gateway::Tools::listed(&self) -> byok_device::gateway::Listed	all	-

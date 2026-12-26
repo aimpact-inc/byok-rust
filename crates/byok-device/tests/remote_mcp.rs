@@ -490,7 +490,13 @@ async fn handle_mock_http(
                 .unwrap()
                 .tool_calls
                 .push((tool.clone(), args.clone()));
-            if tool == "huge_answer" {
+            if let Some(data) = args.get("structured") {
+                json!({
+                    "content": [{"type":"text", "text":"independent text"}],
+                    "structuredContent": data,
+                    "isError": args["failed"].as_bool().unwrap_or(false)
+                })
+            } else if tool == "huge_answer" {
                 let bytes = args["bytes"].as_u64().unwrap_or(2048) as usize;
                 json!({
                     "content": [{ "type": "text", "text": "x".repeat(bytes) }],
@@ -914,6 +920,29 @@ async fn streamable_http_auth_modes_keystore_custody_sse_and_limits() {
         .await;
     assert!(!is_err, "{text}");
     assert_eq!(text, r#"read_info:{"q":"hello"}"#);
+    for (id, data, failed, expected) in [
+        (3, json!({"values":[1,2]}), false, true),
+        (4, json!({"values":[1,2]}), true, false),
+        (5, json!("not an object"), false, false),
+    ] {
+        let (_, body) = agent_noauth
+            .ask(
+                id,
+                "tools/call",
+                json!({
+                    "name": "read_info", "arguments": { "structured": data, "failed": failed }
+                }),
+            )
+            .await;
+        let result = &body["result"];
+        assert_eq!(result["isError"], !expected);
+        if expected {
+            assert_eq!(result["content"][0]["text"], "independent text");
+            assert_eq!(result["structuredContent"], data);
+        } else {
+            assert!(result.get("structuredContent").is_none());
+        }
+    }
     serving_noauth.close().await;
     // Verify Mcp-Session-Id and MCP-Protocol-Version propagated on post-init calls + DELETE.
     let noauth_headers = no_auth_srv.received_headers();
