@@ -1123,6 +1123,103 @@ async fn a_turn_ends_whoever_ends_its_run() {
 }
 
 #[tokio::test]
+async fn a_stop_follows_only_a_live_continuation_and_replays_the_original_conclusion() {
+    let (tenant, owner) = (tenant(), owner());
+    for running in [false, true] {
+        let mut stage = Stage::new().await;
+        let thread = ThreadId::new("work").unwrap();
+        stage
+            .command(
+                &owner,
+                Intent::OpenThread {
+                    bot: BotId::new("bot").unwrap(),
+                    id: thread.clone(),
+                    routine: false,
+                    title: Title::new("Work").unwrap(),
+                    provider: None,
+                    availability: ProviderAvailability::Available,
+                },
+            )
+            .await
+            .unwrap();
+        let first = said(thread.clone(), "t1", "do it");
+        let id = first.new.clone();
+        stage
+            .host()
+            .say(&tenant, &owner, first, stage.now)
+            .await
+            .unwrap();
+        let offer = stage.offer().await;
+        let next = json!({"continue_thread":{"request":"finish"}, "status_note":"half"});
+        stage.complete(&offer, "started", "s1", Some(next)).await;
+        let current = stage
+            .host()
+            .bots()
+            .thread(&tenant, &thread)
+            .await
+            .unwrap()
+            .unwrap();
+        let continuation = current.queue()[0].turn.clone();
+        let active = if running {
+            let offer = stage.offer().await;
+            stage.claim(&offer).await;
+            Some(offer)
+        } else {
+            None
+        };
+        let cancel = async |stage: &Stage| {
+            stage
+                .host()
+                .cancel_turn(&tenant, &owner, &id, stage.now)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            json!(cancel(&stage).await),
+            json!({"turnId":"t1", "result":"cancelled"})
+        );
+        let path = stage.dir.path().join("byok.sqlite");
+        if let Some(offer) = active {
+            let before = testing::dump(&path);
+            assert_eq!(
+                json!(cancel(&stage).await),
+                json!({"turnId":"t1", "result":"cancel_pending"})
+            );
+            assert_eq!(testing::dump(&path), before);
+            stage.advance().await;
+            stage
+                .settle(
+                    &offer,
+                    Report::Cancelled,
+                    MessageType::TaskCancelled,
+                    json!({"executor":{"id":"codex"}}),
+                )
+                .await;
+        }
+        assert_eq!(stage.ending(&continuation).await, Some(Ending::Cancelled));
+        assert!(is_success(stage.ending(&id).await));
+        let replay = async |stage: &Stage| {
+            let before = testing::dump(&path);
+            assert_eq!(
+                json!(cancel(stage).await),
+                json!({"turnId":"t1","result":"already_settled","conclusion":"succeeded"})
+            );
+            assert_eq!(testing::dump(&path), before);
+        };
+        replay(&stage).await;
+        let third = said(thread.clone(), "t3", "unrelated");
+        stage
+            .host()
+            .say(&tenant, &owner, third, stage.now)
+            .await
+            .unwrap();
+        let offer = stage.offer().await;
+        stage.complete(&offer, "third", "s3", None).await;
+        replay(&stage).await;
+    }
+}
+
+#[tokio::test]
 async fn a_cancel_uses_the_shared_turn_and_its_own_history() {
     let mut stage = Stage::new().await;
     let first = stage.say("one").await;

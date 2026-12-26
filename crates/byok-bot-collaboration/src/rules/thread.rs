@@ -934,11 +934,16 @@ impl Thread {
         }
     }
 
-    // The turn can end while the owner stops it. Then the stop follows its continuation.
-    pub(crate) fn cancel_target<'a>(&'a self, turn: &'a TurnId) -> &'a TurnId {
+    // A stop races the handoff to a continuation. Cancelling it in the queue leaves
+    // last.next intact, so the link alone does not say that work is still active.
+    pub(super) fn cancel_target<'a>(&'a self, turn: &'a TurnId) -> &'a TurnId {
         self.last()
             .filter(|last| last.turn == *turn)
             .and_then(|last| last.next.as_ref())
+            .filter(|id| {
+                self.running().is_some_and(|running| &running.turn == *id)
+                    || self.queue().iter().any(|queued| &queued.turn == *id)
+            })
             .unwrap_or(turn)
     }
 

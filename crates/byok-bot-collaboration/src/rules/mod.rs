@@ -277,7 +277,7 @@ pub enum Command<'a> {
         thread: &'a Thread,
         roots: &'a [Root],
         turn: TurnId,
-        /// The immutable end of the target, when it has already settled.
+        /// The immutable end of `turn` itself, never that of its continuation.
         end: Option<&'a TurnEnd>,
     },
     CloseThread {
@@ -992,7 +992,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 {
                     CancelOutcome::CancelPending
                 } else {
-                    let known = end.filter(|e| e.turn == *target).ok_or(Refusal::WrongRow)?;
+                    let known = end.filter(|e| e.turn == turn).ok_or(Refusal::WrongRow)?;
                     CancelOutcome::settled(&known.ending)
                 };
                 return Ok(Decision::Unchanged(reply(result)));

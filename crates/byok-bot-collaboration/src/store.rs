@@ -1289,12 +1289,11 @@ impl Loaded {
             | Intent::CloseThread { thread, .. } => {
                 let thread: Thread = rows.need(thread.as_str()).await?;
                 if let Intent::CancelTurn { turn, .. } = intent {
-                    let target = thread.cancel_target(turn);
-                    let known: Turn = rows.need(target.as_str()).await?;
+                    let known: Turn = rows.need(turn.as_str()).await?;
                     if known.thread != *thread.id() {
                         return Err(Error::NotFound);
                     }
-                    loaded.cancel_end = rows.read(target.as_str()).await?;
+                    loaded.cancel_end = rows.read(turn.as_str()).await?;
                 }
                 for root in thread.untold_roots() {
                     loaded.roots.push(rows.need(root.as_str()).await?);
