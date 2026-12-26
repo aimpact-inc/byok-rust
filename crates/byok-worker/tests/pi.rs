@@ -1092,6 +1092,53 @@ async fn asks_each_service_in_its_own_way_to_keep_the_conversation() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn effort_reaches_the_provider_in_its_own_format() {
+    for (vendor, effort, field, expected) in [
+        (
+            "openai",
+            Some("medium"),
+            "reasoning_effort",
+            json!("medium"),
+        ),
+        ("qwen", Some("high"), "enable_thinking", json!(true)),
+        ("qwen", Some("off"), "enable_thinking", json!(false)),
+        ("qwen", None, "enable_thinking", Value::Null),
+    ] {
+        let rig = Rig::new();
+        let mut launch = rig.launch();
+        launch.provider = Some(Provider {
+            protocol: Protocol::OpenAiChat,
+            vendor: Some(vendor.into()),
+            ..provider(rig.model.url("v1"))
+        });
+        launch.effort = effort.map(str::to_owned);
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let (events, end) = ask(&mut session, "[[say hi]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        session.control.close().await.unwrap();
+        assert_eq!(rig.bodies()[0][field], expected, "{vendor} {effort:?}");
+        if effort == Some("medium") {
+            launch.resume = Some(session.control.session_ref());
+            launch.effort = Some("low".into());
+            assert!(matches!(
+                rig.open(launch).await,
+                Err(OpenError::NotResumable(_))
+            ));
+            assert_eq!(rig.bodies().len(), 1);
+        }
+    }
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    launch.effort = Some("invented".into());
+    assert!(matches!(
+        rig.open(launch).await,
+        Err(OpenError::Unsupported(_))
+    ));
+    assert!(rig.model.received().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn forwards_plans_local_presets_and_custom_headers() {
     // Direct API subscription plan with custom headers.
     let rig = Rig::new();
@@ -1849,7 +1896,14 @@ mod with_a_fake {
 
         launch.provider = Some(provider.clone());
         launch.resume = Some(began.control.session_ref());
-        let mut launches = [(); 6].map(|()| launch.clone());
+        let mut invalid = launch.clone();
+        invalid.effort = Some("unknown-level".into());
+        assert!(matches!(
+            rig.open(invalid).await,
+            Err(OpenError::Unsupported(_))
+        ));
+        let mut launches = [(); 7].map(|()| launch.clone());
+        launches[6].effort = Some("high".into());
         launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
         // Known before anybody claims the task.
         let runtime = rig.runtime(&launch).await;
@@ -1873,6 +1927,7 @@ mod with_a_fake {
             "another `model`",
             "another `base_url`",
             "another `vendor`",
+            "another reasoning effort",
         ]) {
             let refused = rig.open(launch).await.unwrap_err();
             assert!(
@@ -4811,6 +4866,8 @@ mod track_2a {
             env.insert(name.into(), rig.stage.path("home").into());
         }
         PrepareInput {
+            reasoning: None,
+            effort: None,
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
             records: rig.stage.path("records"),
@@ -4862,6 +4919,7 @@ mod track_2a {
         launch.env.insert(stage::FAKE_PI.into(), "1".into());
         launch.instructions = Some("prepared-system".into());
         launch.prepared = Some(PreparedLaunch {
+            reasoning: None,
             session_id: session_id.into(),
             history: input.history.clone(),
             expected_request_body_sha256: prepared.body_sha256.clone(),
@@ -4891,6 +4949,7 @@ mod track_2a {
             .insert(stage::FAKE_PI.into(), "1".into());
         mismatch_launch.instructions = Some("prepared-system".into());
         mismatch_launch.prepared = Some(PreparedLaunch {
+            reasoning: None,
             session_id: mismatch_id.into(),
             history: input.history,
             expected_request_body_sha256: "f".repeat(64),
@@ -5161,6 +5220,12 @@ mod track_2a {
         let session_id = "33333333-3333-4333-8333-333333333333";
 
         let prep_input = PrepareInput {
+            reasoning: Some(byok_runtime::PreparedReasoning {
+                mapped_effort: Some("vendor-medium".into()),
+                thinking_format: Some("openai".into()),
+                supports_reasoning_effort: Some(true),
+            }),
+            effort: Some("medium".into()),
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
             records: rig.stage.path("records"),
@@ -5175,7 +5240,7 @@ mod track_2a {
                 model: "fixture".into(),
                 context_tokens: 32000,
                 output_tokens: 2048,
-                cache_retention: Some(CacheRetention::Off),
+                cache_retention: None,
                 allow_lan_http: false,
                 ca_cert_path: None,
                 headers: std::collections::BTreeMap::new(),
@@ -5224,9 +5289,11 @@ mod track_2a {
         });
 
         let mut tamper_launch = launch.clone();
+        launch.effort = prep_input.effort.clone();
         launch.provider = Some(prep_input.provider.clone());
         launch.instructions = prep_input.instructions.clone();
         launch.prepared = Some(PreparedLaunch {
+            reasoning: prep_input.reasoning.clone(),
             session_id: session_id.into(),
             history: prep_input.history.clone(),
             expected_request_body_sha256: prepared.body_sha256.clone(),
@@ -5236,6 +5303,10 @@ mod track_2a {
         let (events, end) = ask(&mut session, "final question").await;
         assert_eq!(end, TurnEnd::Completed);
         let posted = server.await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&posted).unwrap()["reasoning_effort"],
+            "vendor-medium"
+        );
         assert_eq!(sha256_hex(&posted), prepared.body_sha256);
         assert_eq!(posted.len() as u64, prepared.body_bytes);
         let rl = events.iter().find_map(|event| match event {
@@ -5251,9 +5322,11 @@ mod track_2a {
         session.control.close().await.unwrap();
 
         // Tampered digest produces request_digest_mismatch with zero HTTP requests.
+        tamper_launch.effort = prep_input.effort;
         tamper_launch.provider = Some(prep_input.provider);
         tamper_launch.instructions = prep_input.instructions;
         tamper_launch.prepared = Some(PreparedLaunch {
+            reasoning: prep_input.reasoning,
             session_id: "44444444-4444-4444-8444-444444444444".into(),
             history: prep_input.history,
             expected_request_body_sha256: "0".repeat(64),

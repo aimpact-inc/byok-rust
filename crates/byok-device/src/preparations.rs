@@ -22,7 +22,7 @@ use byok_kernel::preparation::{
 use byok_kernel::{AgentId, AttemptId, Digest};
 use byok_runtime::{
     CacheRetention as RuntimeCacheRetention, PrepareInput, PreparedHistoryMessage, PreparedLaunch,
-    PreparedOutput, PreparedRole, Protocol, Provider,
+    PreparedOutput, PreparedReasoning, PreparedRole, Protocol, Provider,
 };
 use byok_store::{Journal, PreparationEntry, StoreError};
 use byok_wire::v9::common::{AgentRef, OpaqueId, Timestamp, Uuid};
@@ -103,6 +103,10 @@ pub enum PreparationError {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoredContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<PreparedReasoning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub system_prompt: String,
     pub history: Vec<PreparedHistoryMessage>,
     pub prompt: String,
@@ -114,6 +118,7 @@ pub(crate) struct StoredContext {
 /// Everything admission needs after pinning a preparation record.
 #[derive(Clone, Debug)]
 pub(crate) struct PinnedPreparation {
+    pub effort: Option<String>,
     pub entry: PreparationEntry,
     pub launch: PreparedLaunch,
     pub system_prompt: String,
@@ -273,6 +278,19 @@ impl Preparations {
                 .await;
         };
 
+        if push.selection.options.reasoning_effort.is_some()
+            && !candidate.runtime.descriptor().effort
+        {
+            return self
+                .record_and_upload_rejection(
+                    &push,
+                    incoming_digest,
+                    deadline_at,
+                    now,
+                    PreparationRejectionReason::UnsupportedInput,
+                )
+                .await;
+        }
         let provider = match provider_from_selection(&push) {
             Ok(provider) => provider,
             Err(reason) => {
@@ -340,7 +358,14 @@ impl Preparations {
             .iter()
             .map(|serving| serving.address().clone())
             .collect();
+        let effort = push
+            .selection
+            .options
+            .reasoning_effort
+            .map(|level| level.as_str().to_owned());
         let input = PrepareInput {
+            reasoning: context.reasoning.clone(),
+            effort: effort.clone(),
             cwd: scratch.clone(),
             scratch: scratch.clone(),
             records: self.records_root.clone(),
@@ -394,6 +419,8 @@ impl Preparations {
         }
 
         let stored_context = StoredContext {
+            reasoning: context.reasoning,
+            effort,
             system_prompt: context.system_prompt,
             history: context.history,
             prompt: context.prompt,
@@ -489,6 +516,7 @@ impl Preparations {
         executable: Option<&Path>,
         chosen_provider: Option<&Provider>,
         requested_model_id: Option<&str>,
+        requested_effort: Option<&str>,
         current_tool_names: &[String],
         current_tool_manifest_digest: &Digest,
         now: u64,
@@ -590,7 +618,24 @@ impl Preparations {
             }
         };
 
+        if requested_effort.is_some() && requested_effort != stored_context.effort.as_deref() {
+            return Err(decline_code(
+                DeclineCode::PreparationRequestDigestMismatch,
+                "the requested effort differs from the prepared input",
+                false,
+            ));
+        }
         let provider = match chosen_provider {
+            Some(provider)
+                if stored_context.effort.is_some()
+                    && provider.vendor != stored_context.provider.vendor =>
+            {
+                return Err(decline_code(
+                    DeclineCode::PreparationRequestDigestMismatch,
+                    "the profile would change the prepared provider dialect",
+                    false,
+                ));
+            }
             Some(provider) => provider.clone(),
             None => {
                 if let Some(model_id) = requested_model_id
@@ -639,12 +684,14 @@ impl Preparations {
             context: entry.context,
         };
         let launch = PreparedLaunch {
+            reasoning: stored_context.reasoning,
             session_id: artifact.session_id.clone(),
             history: stored_context.history,
             expected_request_body_sha256: artifact.body_sha256.clone(),
             hide_built_in_tools: artifact.hide_built_in_tools,
         };
         Ok(PinnedPreparation {
+            effort: stored_context.effort,
             entry: pinned_entry,
             launch,
             system_prompt: stored_context.system_prompt,
@@ -850,9 +897,53 @@ struct ContextMessage {
 }
 
 struct ParsedContext {
+    reasoning: Option<PreparedReasoning>,
     system_prompt: String,
     history: Vec<PreparedHistoryMessage>,
     prompt: String,
+}
+
+fn prepared_reasoning(
+    push: &InputPreparation,
+) -> Result<Option<PreparedReasoning>, PreparationRejectionReason> {
+    use byok_wire::v9::input_preparation::ThinkingLevel;
+    let model = &push.selection.model;
+    let Some(level) = push.selection.options.reasoning_effort else {
+        return Ok(None);
+    };
+    if !model.reasoning {
+        return Err(PreparationRejectionReason::UnsupportedInput);
+    }
+    let mapped_effort = model
+        .thinking_level_map
+        .as_ref()
+        .map(|map| {
+            let token = match level {
+                ThinkingLevel::Minimal => &map.minimal,
+                ThinkingLevel::Low => &map.low,
+                ThinkingLevel::Medium => &map.medium,
+                ThinkingLevel::High => &map.high,
+                ThinkingLevel::Xhigh => &map.xhigh,
+                ThinkingLevel::Max => &map.max,
+            };
+            token
+                .0
+                .as_ref()
+                .map(|t| t.as_str().to_owned())
+                .ok_or(PreparationRejectionReason::UnsupportedInput)
+        })
+        .transpose()?;
+    let compat = model.compat.as_ref();
+    let format = compat.and_then(|c| c.thinking_format);
+    let supports = compat.and_then(|c| c.supports_reasoning_effort);
+    if supports == Some(false) && format.is_none() {
+        return Err(PreparationRejectionReason::UnsupportedInput);
+    }
+    Ok(Some(PreparedReasoning {
+        mapped_effort,
+        thinking_format: format.map(|f| f.as_str().to_owned()),
+        supports_reasoning_effort: supports,
+    }))
 }
 
 fn validate_and_parse(
@@ -865,6 +956,7 @@ fn validate_and_parse(
     if selection.model.input.to_vec().contains(&ModelInput::Image) {
         return Err(PreparationRejectionReason::UnsupportedInput);
     }
+    let reasoning = prepared_reasoning(push)?;
     if selection.options.temperature.is_some() || selection.options.tool_choice.is_some() {
         return Err(PreparationRejectionReason::UnsupportedInput);
     }
@@ -900,6 +992,7 @@ fn validate_and_parse(
         })
         .collect();
     Ok(ParsedContext {
+        reasoning,
         system_prompt: doc.prompt.system_prompt,
         history,
         prompt: last.text,
@@ -918,11 +1011,14 @@ fn provider_from_selection(
     let allow_lan_http = is_loopback_url(&base_url);
     let cache_retention = match options.cache_retention {
         CacheRetention::None => Some(RuntimeCacheRetention::Off),
-        CacheRetention::Short => Some(RuntimeCacheRetention::Short),
+        // The prepared wire always includes the default. Pi emits "short" for None;
+        // an explicit Short in a runtime profile instead requires a vendor cache hint.
+        CacheRetention::Short => None,
         CacheRetention::Long => Some(RuntimeCacheRetention::Long),
     };
     Ok(Provider {
         protocol,
+        // The model's provider is a logical binding ID, not a runtime preset.
         vendor: None,
         plan: None,
         base_url,

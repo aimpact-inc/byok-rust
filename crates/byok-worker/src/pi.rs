@@ -112,8 +112,7 @@ fn descriptor() -> Descriptor {
         mcp_servers: true,
         tool_gate: true,
         provider_key: true,
-        // pi passes on any word, also to a service that ignores it, so nobody could tell.
-        effort: false,
+        effort: true,
         instructions: true,
         file_scope: true,
         usage_per_request: true,
@@ -203,6 +202,7 @@ fn pinned(
     let file = directory.join("began.json");
     let now = json!({
         "service": service::identity(provider, launch.images),
+        "effort": launch.effort,
         "search": search,
         "tools": tools,
         "instructions": launch.instructions,
@@ -220,6 +220,11 @@ fn pinned(
             let reason = format!("it began with another `{name}` of the provider");
             return Err(OpenError::NotResumable(reason));
         }
+    }
+    if first["effort"] != now["effort"] {
+        return Err(OpenError::NotResumable(
+            "it began with another reasoning effort".into(),
+        ));
     }
     let first_search = first.get("search").unwrap_or(&Value::Null);
     if first_search != &now["search"] {
@@ -585,12 +590,54 @@ fn root(
     })
 }
 
+// Pi accepts arbitrary provider labels and may silently clamp unknown ones. This lane
+// exposes the seven standard levels. The pinned runtime owns vendor request formats.
+fn model_config(
+    provider: &Provider,
+    key: Option<&ProviderKey>,
+    effort: Option<&str>,
+    reasoning: Option<&byok_runtime::PreparedReasoning>,
+) -> Result<Value, OpenError> {
+    let mut config = service::config(provider, key)?;
+    if reasoning.is_some() && effort.is_none() {
+        return Err(OpenError::Unsupported(
+            "prepared reasoning needs an effort".into(),
+        ));
+    }
+    if let Some(level) = effort {
+        if !matches!(
+            level,
+            "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        ) {
+            return Err(OpenError::Unsupported("effort".into()));
+        }
+        config["thinking"] = level.into();
+        if let Some(options) = reasoning {
+            if let Some(token) = &options.mapped_effort {
+                config["thinkingLevelMap"] = json!({(level): token});
+            }
+            if let Some(format) = &options.thinking_format {
+                config["thinkingFormat"] = json!(format);
+            }
+            if let Some(supports) = options.supports_reasoning_effort {
+                config["supportsReasoningEffort"] = supports.into();
+            }
+        }
+    }
+    Ok(config)
+}
+
 /// The model service of `launch`, and the start of what pi reads about it.
 /// Returns `(provider, base_config_without_search, parent_config)`.
 fn configured(launch: &Launch) -> Result<(Provider, Value, Value), OpenError> {
     let provider = launch.provider.clone();
     let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
-    let mut base = service::config(&provider, launch.provider_key.as_ref())?;
+    let mut base = model_config(
+        &provider,
+        launch.provider_key.as_ref(),
+        launch.effort.as_deref(),
+        launch.prepared.as_ref().and_then(|p| p.reasoning.as_ref()),
+    )?;
     if launch.images {
         base["inputModalities"] = json!(["text", "image"]);
     }
@@ -643,7 +690,12 @@ impl Runtime for Pi {
             return Err(failed("the scratch directory must be absolute"));
         }
         check_canonical_uuid(&input.session_id)?;
-        let mut config = service::config(&input.provider, None)?;
+        let mut config = model_config(
+            &input.provider,
+            None,
+            input.effort.as_deref(),
+            input.reasoning.as_ref(),
+        )?;
         if input.images {
             config["inputModalities"] = json!(["text", "image"]);
         }

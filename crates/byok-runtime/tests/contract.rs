@@ -443,6 +443,7 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
     let runtime = ScriptedRuntime::plain();
     let mut prepared_launch = launch();
     prepared_launch.prepared = Some(PreparedLaunch {
+        reasoning: None,
         session_id: "sess-1".into(),
         history: vec![PreparedHistoryMessage {
             role: PreparedRole::User,
@@ -457,6 +458,11 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
     );
 
     let input = PrepareInput {
+        reasoning: Some(byok_runtime::PreparedReasoning {
+            mapped_effort: Some("vendor-high".into()),
+            ..Default::default()
+        }),
+        effort: Some("high".into()),
         cwd: "/work".into(),
         scratch: "/scratch".into(),
         records: "/records".into(),
@@ -495,6 +501,11 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
     let ToWorker::Prepare(decoded) = decoded_req else {
         panic!("expected a preparation frame");
     };
+    assert_eq!(decoded.effort.as_deref(), Some("high"));
+    assert_eq!(
+        decoded.reasoning.unwrap().mapped_effort.as_deref(),
+        Some("vendor-high")
+    );
     assert!(decoded.env.is_empty());
     assert!(!String::from_utf8_lossy(&encoded_req[4..]).contains("local-value"));
 

@@ -311,9 +311,20 @@ pub struct PreparedHistoryMessage {
     pub text: String,
 }
 
+/// Model-specific reasoning settings for the selected level of a prepared request.
+/// A custom token is a provider value, never a new SDK effort level.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedReasoning {
+    pub mapped_effort: Option<String>,
+    pub thinking_format: Option<String>,
+    pub supports_reasoning_effort: Option<bool>,
+}
+
 /// Launch-time binding for an `ADR-0015` prepared execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedLaunch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<PreparedReasoning>,
     pub session_id: String,
     pub history: Vec<PreparedHistoryMessage>,
     pub expected_request_body_sha256: String,
@@ -325,6 +336,11 @@ pub struct PreparedLaunch {
 /// Intentionally carries no `ProviderKey`, no `SearchKeys`, and no `resume`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrepareInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<PreparedReasoning>,
+    /// Same model effort as the launch whose first request is being prepared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(with = "pipe::path")]
     pub cwd: PathBuf,
     #[serde(with = "pipe::path")]

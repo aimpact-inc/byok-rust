@@ -4963,6 +4963,7 @@ byok-runtime	byok_runtime::OpenError::Unavailable	variant	Unavailable	pub byok_r
 byok-runtime	byok_runtime::OpenError::Unsupported	variant	Unsupported	pub byok_runtime::OpenError::Unsupported(alloc::string::String)	all	-
 byok-runtime	byok_runtime::PrepareInput	struct	PrepareInput	pub struct byok_runtime::PrepareInput	all	-
 byok-runtime	byok_runtime::PrepareInput::cwd	field	cwd	pub byok_runtime::PrepareInput::cwd: std::path::PathBuf	all	-
+byok-runtime	byok_runtime::PrepareInput::effort	field	effort	pub byok_runtime::PrepareInput::effort: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::PrepareInput::env	field	env	pub byok_runtime::PrepareInput::env: alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>	all	-
 byok-runtime	byok_runtime::PrepareInput::executable	field	executable	pub byok_runtime::PrepareInput::executable: core::option::Option<std::path::PathBuf>	all	-
 byok-runtime	byok_runtime::PrepareInput::hide_built_in_tools	field	hide_built_in_tools	pub byok_runtime::PrepareInput::hide_built_in_tools: bool	all	-
@@ -4972,6 +4973,7 @@ byok-runtime	byok_runtime::PrepareInput::instructions	field	instructions	pub byo
 byok-runtime	byok_runtime::PrepareInput::mcp_servers	field	mcp_servers	pub byok_runtime::PrepareInput::mcp_servers: alloc::vec::Vec<byok_runtime::McpServer>	all	-
 byok-runtime	byok_runtime::PrepareInput::prompt	field	prompt	pub byok_runtime::PrepareInput::prompt: alloc::string::String	all	-
 byok-runtime	byok_runtime::PrepareInput::provider	field	provider	pub byok_runtime::PrepareInput::provider: byok_runtime::Provider	all	-
+byok-runtime	byok_runtime::PrepareInput::reasoning	field	reasoning	pub byok_runtime::PrepareInput::reasoning: core::option::Option<byok_runtime::PreparedReasoning>	all	-
 byok-runtime	byok_runtime::PrepareInput::records	field	records	pub byok_runtime::PrepareInput::records: std::path::PathBuf	all	-
 byok-runtime	byok_runtime::PrepareInput::scratch	field	scratch	pub byok_runtime::PrepareInput::scratch: std::path::PathBuf	all	-
 byok-runtime	byok_runtime::PrepareInput::session_id	field	session_id	pub byok_runtime::PrepareInput::session_id: alloc::string::String	all	-
@@ -4982,6 +4984,7 @@ byok-runtime	byok_runtime::PreparedLaunch	struct	PreparedLaunch	pub struct byok_
 byok-runtime	byok_runtime::PreparedLaunch::expected_request_body_sha256	field	expected_request_body_sha256	pub byok_runtime::PreparedLaunch::expected_request_body_sha256: alloc::string::String	all	-
 byok-runtime	byok_runtime::PreparedLaunch::hide_built_in_tools	field	hide_built_in_tools	pub byok_runtime::PreparedLaunch::hide_built_in_tools: bool	all	-
 byok-runtime	byok_runtime::PreparedLaunch::history	field	history	pub byok_runtime::PreparedLaunch::history: alloc::vec::Vec<byok_runtime::PreparedHistoryMessage>	all	-
+byok-runtime	byok_runtime::PreparedLaunch::reasoning	field	reasoning	pub byok_runtime::PreparedLaunch::reasoning: core::option::Option<byok_runtime::PreparedReasoning>	all	-
 byok-runtime	byok_runtime::PreparedLaunch::session_id	field	session_id	pub byok_runtime::PreparedLaunch::session_id: alloc::string::String	all	-
 byok-runtime	byok_runtime::PreparedOutput	struct	PreparedOutput	pub struct byok_runtime::PreparedOutput	all	-
 byok-runtime	byok_runtime::PreparedOutput::body_bytes	field	body_bytes	pub byok_runtime::PreparedOutput::body_bytes: u64	all	-
@@ -4991,6 +4994,10 @@ byok-runtime	byok_runtime::PreparedOutput::runtime_name	field	runtime_name	pub b
 byok-runtime	byok_runtime::PreparedOutput::runtime_version	field	runtime_version	pub byok_runtime::PreparedOutput::runtime_version: alloc::string::String	all	-
 byok-runtime	byok_runtime::PreparedOutput::tool_definitions_json	field	tool_definitions_json	pub byok_runtime::PreparedOutput::tool_definitions_json: alloc::string::String	all	-
 byok-runtime	byok_runtime::PreparedOutput::tool_names	field	tool_names	pub byok_runtime::PreparedOutput::tool_names: alloc::vec::Vec<alloc::string::String>	all	-
+byok-runtime	byok_runtime::PreparedReasoning	struct	PreparedReasoning	pub struct byok_runtime::PreparedReasoning	all	-
+byok-runtime	byok_runtime::PreparedReasoning::mapped_effort	field	mapped_effort	pub byok_runtime::PreparedReasoning::mapped_effort: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::PreparedReasoning::supports_reasoning_effort	field	supports_reasoning_effort	pub byok_runtime::PreparedReasoning::supports_reasoning_effort: core::option::Option<bool>	all	-
+byok-runtime	byok_runtime::PreparedReasoning::thinking_format	field	thinking_format	pub byok_runtime::PreparedReasoning::thinking_format: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::PreparedRole	enum	PreparedRole	pub enum byok_runtime::PreparedRole	all	-
 byok-runtime	byok_runtime::PreparedRole::Assistant	variant	Assistant	pub byok_runtime::PreparedRole::Assistant	all	-
 byok-runtime	byok_runtime::PreparedRole::User	variant	User	pub byok_runtime::PreparedRole::User	all	-
