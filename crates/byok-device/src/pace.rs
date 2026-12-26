@@ -2,9 +2,9 @@
 //!
 //! No vendor names, model names, or plan conversion formulas live in this module. Every cycle
 //! duration, cycle limit, pace threshold, safety margin, cooldown duration, and hysteresis band
-//! comes from [`PaceConfig`]. Local config cannot self-assert `OverageBilling::ConfirmedDisabled`;
+//! comes from [`PaceConfig`] for paced accounts. Local config cannot self-assert `OverageBilling::ConfirmedDisabled`;
 //! overage billing status must come from authoritative provider evidence on
-//! [`AccountCapacitySnapshot`]. Missing configuration or unknown/stale quota always fails closed.
+//! [`AccountCapacitySnapshot`]. Missing usage telemetry never grants permission for extra fees.
 
 use byok_platform::directory::{Directory, FileVersion, ReplaceError};
 use byok_runtime::{AccountUsage, AccountUsageWindow, RateLimitWindow, RateLimits};
@@ -285,7 +285,7 @@ impl AccountCapacitySnapshot {
     /// Projects a runtime [`AccountUsage`] probe using only declarative [`AccountPaceConfig`].
     ///
     /// Missing config, missing window duration match, or unparseable timestamps fall back to
-    /// `Unknown` (fail-closed). `AccountUsage` carries no authoritative overage-billing proof, so
+    /// `Unknown`. `AccountUsage` carries no authoritative overage-billing proof, so
     /// `overage_billing` stays [`OverageBilling::Unknown`].
     pub fn from_usage(
         account: AccountKey,
@@ -293,23 +293,21 @@ impl AccountCapacitySnapshot {
         config: Option<&AccountPaceConfig>,
         observed_at: u64,
     ) -> Self {
-        let Some(cfg) = config else {
-            return Self::unknown(account);
-        };
         match usage {
             AccountUsage::Available {
                 rate_limited,
                 windows,
                 ..
             } => {
-                let quota = windows
-                    .iter()
-                    .find(|window| window.duration_ms == Some(cfg.cycle_duration_ms))
-                    .and_then(|window| {
+                let quota = config
+                    .and_then(|cfg| {
+                        let window = windows
+                            .iter()
+                            .find(|window| window.duration_ms == Some(cfg.cycle_duration_ms))?;
                         window_to_quota(window, cfg.cycle_limit, cfg.quota_max_age_ms, observed_at)
                     })
                     .unwrap_or(QuotaKnowledge::Unknown);
-                let short_window = short_window_state(*rate_limited, windows, cfg, observed_at);
+                let short_window = short_window_state(*rate_limited, windows, config, observed_at);
                 Self {
                     account,
                     overage_billing: OverageBilling::Unknown,
@@ -349,10 +347,7 @@ impl AccountCapacitySnapshot {
         config: Option<&AccountPaceConfig>,
         observed_at: u64,
     ) -> Self {
-        let Some(cfg) = config else {
-            return Self::unknown(account);
-        };
-        let short_window = rate_limits_short_window(limits, cfg, observed_at);
+        let short_window = rate_limits_short_window(limits, config, observed_at);
         Self {
             account,
             overage_billing: OverageBilling::Unknown,
@@ -381,9 +376,13 @@ fn rate_window_reset_ms(window: &RateLimitWindow, observed_at: u64) -> Option<u6
     Some(observed_at.saturating_add(delta_ms as u64))
 }
 
+fn cooldown_until(config: Option<&AccountPaceConfig>, observed_at: u64) -> u64 {
+    observed_at.saturating_add(config.map_or(30_000, |cfg| cfg.cooldown_ms))
+}
+
 fn rate_limits_short_window(
     limits: &RateLimits,
-    cfg: &AccountPaceConfig,
+    config: Option<&AccountPaceConfig>,
     observed_at: u64,
 ) -> ShortWindowState {
     if let Some(seconds) = limits.retry_after_seconds
@@ -394,7 +393,7 @@ fn rate_limits_short_window(
         let until = if delta_ms.is_finite() && delta_ms <= u64::MAX as f64 {
             observed_at.saturating_add(delta_ms as u64)
         } else {
-            observed_at.saturating_add(cfg.cooldown_ms)
+            cooldown_until(config, observed_at)
         };
         return ShortWindowState::Throttled { until };
     }
@@ -410,7 +409,7 @@ fn rate_limits_short_window(
     .filter(|window| window.remaining == Some(0))
     .map(|window| {
         rate_window_reset_ms(window, observed_at)
-            .unwrap_or_else(|| observed_at.saturating_add(cfg.cooldown_ms))
+            .unwrap_or_else(|| cooldown_until(config, observed_at))
     })
     .max();
     match depleted_until {
@@ -451,25 +450,25 @@ fn window_to_quota(
 fn short_window_state(
     rate_limited: bool,
     windows: &[AccountUsageWindow],
-    cfg: &AccountPaceConfig,
+    config: Option<&AccountPaceConfig>,
     observed_at: u64,
 ) -> ShortWindowState {
-    if rate_limited {
-        return ShortWindowState::Throttled {
-            until: observed_at.saturating_add(cfg.cooldown_ms),
-        };
-    }
     let throttled_until = windows
         .iter()
-        .filter(|window| {
-            window
-                .duration_ms
-                .is_some_and(|duration| duration < cfg.cycle_duration_ms)
-                && window.used_ratio.is_finite()
-                && window.used_ratio >= 1.0
+        .filter(|window| window.used_ratio.is_finite() && window.used_ratio >= 1.0)
+        .filter_map(|window| {
+            let reset = window.resets_at.as_deref().and_then(parse_rfc3339_ms);
+            if config.is_some_and(|cfg| window.duration_ms == Some(cfg.cycle_duration_ms))
+                && reset.is_some()
+            {
+                // This window is already enforced by the cycle snapshot.
+                return None;
+            }
+            Some(reset.unwrap_or_else(|| cooldown_until(config, observed_at)))
         })
-        .filter_map(|window| window.resets_at.as_deref().and_then(parse_rfc3339_ms))
-        .max();
+        .filter(|until| *until > observed_at)
+        .max()
+        .or_else(|| rate_limited.then(|| cooldown_until(config, observed_at)));
     match throttled_until {
         Some(until) => ShortWindowState::Throttled { until },
         None => ShortWindowState::Clear,
@@ -528,13 +527,12 @@ pub struct SelectionRefusal {
 #[derive(Debug)]
 pub struct Reservation {
     state: Arc<Mutex<RouterState>>,
-    id: u64,
+    hold_id: Option<u64>,
     account: AccountKey,
     bucket: PaceBucket,
     reserved_cost: u64,
     reserved_at: u64,
     stuck_to_previous: bool,
-    finalized: bool,
 }
 
 impl Reservation {
@@ -559,10 +557,12 @@ impl Reservation {
     /// If persisting the release fails on a durable router, keeps the hold as `RetainedUnknown` so
     /// memory never under-counts disk.
     pub fn abort_unsent(mut self) {
-        self.finalized = true;
+        let Some(id) = self.hold_id.take() else {
+            return;
+        };
         let mut state = lock(&self.state);
         let (removed, empty) = match state.holds.get_mut(&self.account) {
-            Some(entries) => (entries.remove(&self.id), entries.is_empty()),
+            Some(entries) => (entries.remove(&id), entries.is_empty()),
             None => (None, false),
         };
         if empty {
@@ -592,7 +592,7 @@ impl Reservation {
                 .holds
                 .entry(self.account.clone())
                 .or_default()
-                .insert(self.id, entry);
+                .insert(id, entry);
         }
         let at = current_obs.map_or(self.reserved_at, |obs| obs.max(self.reserved_at));
         recompute_bucket(&mut state, &self.account, at);
@@ -604,7 +604,9 @@ impl Reservation {
     /// `observed_at` strictly greater than the settlement anchor, preventing double deduction and
     /// blocking late pre-settlement samples.
     pub fn settle(mut self, actual_charge: u64, settled_at: u64) {
-        self.finalized = true;
+        let Some(id) = self.hold_id.take() else {
+            return;
+        };
         let mut state = lock(&self.state);
         let current_obs = snapshot_observed_at(state.snapshots.get(&self.account));
         let anchor = settled_at
@@ -620,7 +622,7 @@ impl Reservation {
             .or_default()
             .last_event_at = prev_last.max(anchor);
         if let Some(entries) = state.holds.get_mut(&self.account)
-            && let Some(entry) = entries.get_mut(&self.id)
+            && let Some(entry) = entries.get_mut(&id)
         {
             entry.amount = actual_charge;
             entry.state = HoldState::Settled { settled_at: anchor };
@@ -628,7 +630,7 @@ impl Reservation {
         if state.persist().is_err()
             && actual_charge < self.reserved_cost
             && let Some(entries) = state.holds.get_mut(&self.account)
-            && let Some(entry) = entries.get_mut(&self.id)
+            && let Some(entry) = entries.get_mut(&id)
         {
             entry.amount = self.reserved_cost;
             entry.state = HoldState::RetainedUnknown {
@@ -640,7 +642,9 @@ impl Reservation {
 
     /// Retains the full reserved amount when the provider outcome could not be confirmed.
     pub fn retain_unknown(mut self, unknown_at: u64) {
-        self.finalized = true;
+        let Some(id) = self.hold_id.take() else {
+            return;
+        };
         let mut state = lock(&self.state);
         let current_obs = snapshot_observed_at(state.snapshots.get(&self.account));
         let anchor = unknown_at
@@ -656,7 +660,7 @@ impl Reservation {
             .or_default()
             .last_event_at = prev_last.max(anchor);
         if let Some(entries) = state.holds.get_mut(&self.account)
-            && let Some(entry) = entries.get_mut(&self.id)
+            && let Some(entry) = entries.get_mut(&id)
         {
             entry.state = HoldState::RetainedUnknown {
                 unknown_since: anchor,
@@ -669,14 +673,14 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if self.finalized {
+        let Some(id) = self.hold_id.take() else {
             return;
-        }
+        };
         let mut state = lock(&self.state);
         if let Some(entry) = state
             .holds
             .get_mut(&self.account)
-            .and_then(|entries| entries.get_mut(&self.id))
+            .and_then(|entries| entries.get_mut(&id))
             && let HoldState::Active { dropped, .. } = &mut entry.state
         {
             *dropped = true;
@@ -1026,9 +1030,17 @@ impl PaceRouter {
 
         match snapshot.quota {
             QuotaKnowledge::Unknown => {
+                let exhausted_cycle = prev_snapshot.as_ref().and_then(|prior| match prior.quota {
+                    QuotaKnowledge::Known {
+                        cycle_remaining: 0,
+                        cycle_reset_at,
+                        ..
+                    } if cycle_reset_at > now => Some(cycle_reset_at),
+                    QuotaKnowledge::Known { .. } | QuotaKnowledge::Unknown => None,
+                });
                 let merged_exhausted = max_opt(
                     prev_snapshot.as_ref().and_then(|s| s.exhausted_until),
-                    snapshot.exhausted_until,
+                    max_opt(snapshot.exhausted_until, exhausted_cycle),
                 );
                 let prev_short = prev_snapshot
                     .as_ref()
@@ -1239,18 +1251,14 @@ impl PaceRouter {
                 .unwrap_or_else(|| AccountCapacitySnapshot::unknown(account.clone()));
             let account_cfg = state.config.account(account);
             let reserved = reserved_sum(&state.holds, account);
-            let Some(estimated_cost) = request
+            let estimate = request
                 .estimated_cost
-                .or_else(|| account_cfg.map(|cfg| cfg.estimated_request_cost))
-            else {
-                rejected.insert(account.clone(), CostGateReason::QuotaUnknown);
-                continue;
-            };
-            let charge = match gate_account(
+                .or_else(|| account_cfg.map(|cfg| cfg.estimated_request_cost));
+            let charge = match admission(
                 &snapshot,
                 GateInput {
                     reserved,
-                    estimated_cost,
+                    estimated_cost: estimate.unwrap_or_default(),
                     safety_margin: policy.safety_margin,
                     allow_overage,
                     overage_covers_unknown_billing: policy.overage_covers_unknown_billing,
@@ -1263,6 +1271,21 @@ impl PaceRouter {
                     rejected.insert(account.clone(), reason);
                     continue;
                 }
+            };
+            let Some(charge) = charge else {
+                // A real overage signal still needs a later observation, even after its reset.
+                if (request.class != PaceClass::Required && policy.min_pace_ratio > 0.0)
+                    || state.meta.get(account).is_some_and(|meta| {
+                        meta.stop_loss_at.is_some_and(|stop| {
+                            meta.last_quota_observed_at.is_none_or(|last| last <= stop)
+                        })
+                    })
+                {
+                    rejected.insert(account.clone(), CostGateReason::QuotaUnknown);
+                    continue;
+                }
+                eligible.push((account.clone(), PaceBucket::Tight, None, None, 0));
+                continue;
             };
             let previous_bucket = state.buckets.get(account).copied();
             let cycle_duration = account_cfg.map(|cfg| cfg.cycle_duration_ms);
@@ -1319,8 +1342,8 @@ impl PaceRouter {
         } else {
             eligible.sort_by(|a, b| {
                 a.1.cmp(&b.1)
-                    .then_with(|| match (b.2, a.2) {
-                        (Some(br), Some(ar)) => br.total_cmp(&ar),
+                    .then_with(|| match (a.2, b.2) {
+                        (Some(ar), Some(br)) => br.total_cmp(&ar),
                         (Some(_), None) => std::cmp::Ordering::Less,
                         (None, Some(_)) => std::cmp::Ordering::Greater,
                         (None, None) => std::cmp::Ordering::Equal,
@@ -1336,7 +1359,21 @@ impl PaceRouter {
             (0, false)
         };
 
-        let (account, bucket, _, _, reserved_cost) = eligible[chosen_index.0].clone();
+        let (account, bucket, ratio, _, reserved_cost) = eligible[chosen_index.0].clone();
+        let mut reservation = Reservation {
+            state: Arc::clone(&self.state),
+            hold_id: None,
+            account: account.clone(),
+            bucket,
+            reserved_cost,
+            reserved_at: now,
+            stuck_to_previous: chosen_index.1,
+        };
+        // A route without a measurable cycle has no amount to reserve or reconcile later.
+        if ratio.is_none() {
+            state.buckets.insert(account, bucket);
+            return Ok(reservation);
+        }
         let prev_bucket = state.buckets.insert(account.clone(), bucket);
         let prev_next_id = state.next_id;
         let prev_meta = state.meta.get(&account).copied();
@@ -1389,26 +1426,25 @@ impl PaceRouter {
             });
         }
 
-        Ok(Reservation {
-            state: Arc::clone(&self.state),
-            id,
-            account,
-            bucket,
-            reserved_cost,
-            reserved_at: now,
-            stuck_to_previous: chosen_index.1,
-            finalized: false,
-        })
+        reservation.hold_id = Some(id);
+        Ok(reservation)
     }
 }
 
 /// Pure 4-row pre-call gate implementing `ADR-0023` §4.3.
 ///
-/// Returns the exact integer billing units that must be reserved on admission.
+/// Returns the amount to reserve, or zero for an authorized route without a measurable cycle.
 pub fn gate_account(
     snapshot: &AccountCapacitySnapshot,
     input: GateInput,
 ) -> Result<u64, CostGateReason> {
+    admission(snapshot, input).map(Option::unwrap_or_default)
+}
+
+fn admission(
+    snapshot: &AccountCapacitySnapshot,
+    input: GateInput,
+) -> Result<Option<u64>, CostGateReason> {
     // Row 1: capacity preconditions apply to every billing mode and authorization setting.
     if snapshot.unavailable {
         return Err(CostGateReason::Unavailable);
@@ -1425,6 +1461,14 @@ pub fn gate_account(
     ) {
         return Err(CostGateReason::Throttled);
     }
+    let missing = |reason| match snapshot.overage_billing {
+        OverageBilling::ConfirmedDisabled => Ok(None),
+        OverageBilling::Enabled if input.allow_overage => Ok(None),
+        OverageBilling::Unknown if input.allow_overage && input.overage_covers_unknown_billing => {
+            Ok(None)
+        }
+        OverageBilling::Enabled | OverageBilling::Unknown => Err(reason),
+    };
     let QuotaKnowledge::Known {
         cycle_remaining,
         cycle_reset_at,
@@ -1432,13 +1476,16 @@ pub fn gate_account(
         max_age_ms,
     } = snapshot.quota
     else {
-        return Err(CostGateReason::QuotaUnknown);
+        return missing(CostGateReason::QuotaUnknown);
     };
-    if input.now < observed_at
-        || cycle_reset_at <= input.now
-        || input.now - observed_at > max_age_ms
-    {
+    if input.now < observed_at {
         return Err(CostGateReason::QuotaStale);
+    }
+    if cycle_remaining == 0 && input.now < cycle_reset_at {
+        return Err(CostGateReason::Exhausted);
+    }
+    if cycle_reset_at <= input.now || input.now - observed_at > max_age_ms {
+        return missing(CostGateReason::QuotaStale);
     }
     let effective = cycle_remaining
         .checked_sub(input.reserved)
@@ -1448,7 +1495,7 @@ pub fn gate_account(
         // Row 2: authoritative confirmation that overage billing is disabled.
         (OverageBilling::ConfirmedDisabled, _) => {
             check_margin(effective, input.estimated_cost, input.safety_margin)?;
-            Ok(input.estimated_cost)
+            Ok(Some(input.estimated_cost))
         }
         // Row 3 (no extra fee): requires an atomic provider-enforced hard cap proof.
         (OverageBilling::Enabled, false) => {
@@ -1459,7 +1506,7 @@ pub fn gate_account(
                 return Err(CostGateReason::OverageEnabledWithoutHardCap);
             }
             check_margin(effective, cap.maximum_charge, input.safety_margin)?;
-            Ok(cap.maximum_charge)
+            Ok(Some(cap.maximum_charge))
         }
         // Row 3 (overage authorized): only the quota limits it. What the provider may charge
         // beyond the plan is for the user to cap there.
@@ -1468,7 +1515,7 @@ pub fn gate_account(
                 .hard_cap
                 .map_or(input.estimated_cost, |cap| cap.maximum_charge);
             check_margin(effective, charge, input.safety_margin)?;
-            Ok(charge)
+            Ok(Some(charge))
         }
         // Row 4 (no extra fee): unknown billing fails closed.
         (OverageBilling::Unknown, false) => Err(CostGateReason::OverageUnknown),
@@ -1481,7 +1528,7 @@ pub fn gate_account(
                 .hard_cap
                 .map_or(input.estimated_cost, |cap| cap.maximum_charge);
             check_margin(effective, charge, input.safety_margin)?;
-            Ok(charge)
+            Ok(Some(charge))
         }
     }
 }
