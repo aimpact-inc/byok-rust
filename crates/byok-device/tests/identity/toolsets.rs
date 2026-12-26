@@ -426,6 +426,13 @@ async fn every_answer_of_the_service_tells_the_model_whether_the_tool_ran() {
         assert_eq!(std::mem::take(&mut stage.host.state().calls).len(), 1);
     }
 
+    let deep = format!(r#"{{"data":{}0{}}}"#, "[".repeat(150), "]".repeat(150));
+    stage.host.state().forced = vec![(200, format!(r#"{{"result":{deep}}}"#))];
+    let reply = tools[0].call_result("find", "{}").await.unwrap();
+    assert_eq!(reply.text, deep);
+    assert!(reply.structured_content.is_none());
+    assert_eq!(std::mem::take(&mut stage.host.state().calls).len(), 1);
+
     drop(right);
     let over = tools[0].call("find", "{}").await.unwrap_err();
     assert_eq!(

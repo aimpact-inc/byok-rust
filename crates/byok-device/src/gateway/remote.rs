@@ -223,6 +223,24 @@ struct ConnectionState {
     protocol_version: String,
 }
 
+// A concurrent refresh can change the store before a response arrives. Retain only
+// the sensitive headers actually sent on this request, including its one retry.
+struct AuthenticatedResponse {
+    response: reqwest::Response,
+    credentials: [Option<HeaderValue>; 2],
+}
+
+fn reflects(value: &Value, secret: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(secret),
+        Value::Array(items) => items.iter().any(|item| reflects(item, secret)),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(name, item)| name.contains(secret) || reflects(item, secret)),
+        Value::Null | Value::Number(_) | Value::Bool(_) => false,
+    }
+}
+
 enum AuthProvider {
     Static(Option<(HeaderName, HeaderValue)>),
     OAuth(Arc<OAuthRuntime>),
@@ -585,7 +603,8 @@ impl RemoteServer {
 
         let response = self
             .send_post_with_auth_retry(&body, Some(protocol_version), session_id)
-            .await?;
+            .await?
+            .response;
         let status = response.status();
         if status.is_success() {
             return Ok(());
@@ -611,7 +630,10 @@ impl RemoteServer {
         })
         .to_string();
 
-        let mut response = self
+        let AuthenticatedResponse {
+            mut response,
+            credentials,
+        } = self
             .send_post_with_auth_retry(&body, protocol_version, session_id)
             .await?;
         let status = response.status();
@@ -694,9 +716,22 @@ impl RemoteServer {
                 "remote MCP server `{}` returned no content-type header",
                 self.name
             ))),
-        }?;
-
-        Ok((parsed, captured_session))
+        };
+        for header in credentials.iter().flatten() {
+            let value = std::str::from_utf8(header.as_bytes())
+                .map_err(|_| RemoteError::Protocol("invalid credential encoding".into()))?;
+            let secret = value.strip_prefix("Bearer ").unwrap_or(value);
+            let echoed = match &parsed {
+                Ok(result) => reflects(result, secret),
+                Err(error) => error.to_string().contains(secret),
+            };
+            if echoed {
+                return Err(RemoteError::Protocol(
+                    "remote MCP response contains a credential".into(),
+                ));
+            }
+        }
+        Ok((parsed?, captured_session))
     }
 
     async fn send_post_with_auth_retry(
@@ -704,7 +739,7 @@ impl RemoteServer {
         body: &str,
         protocol_version: Option<&str>,
         session_id: Option<&str>,
-    ) -> Result<reqwest::Response, RemoteError> {
+    ) -> Result<AuthenticatedResponse, RemoteError> {
         let (auth_header, used_oauth_token) = match self.auth.header_for_request().await {
             Ok(pair) => pair,
             Err(error) => {
@@ -725,6 +760,7 @@ impl RemoteServer {
             .await
             .map_err(|error| RemoteError::Transport(format_reqwest_error(error)))?;
 
+        let first = auth_header.map(|(_, value)| value);
         if response.status().as_u16() == 401
             && let Some(used_token) = used_oauth_token
         {
@@ -754,11 +790,17 @@ impl RemoteServer {
                     self.mark_disconnected(&reason);
                     return Err(RemoteError::OAuth(reason));
                 }
-                return Ok(retry);
+                return Ok(AuthenticatedResponse {
+                    response: retry,
+                    credentials: [first, Some(fresh_header.1)],
+                });
             }
         }
 
-        Ok(response)
+        Ok(AuthenticatedResponse {
+            response,
+            credentials: [first, None],
+        })
     }
 
     fn build_post(

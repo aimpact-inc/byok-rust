@@ -1069,7 +1069,9 @@ fn read(body: &str) -> Option<Result<crate::gateway::ToolAnswer, String>> {
         // A model reads a text better without its quotes.
         "result" => {
             let structured_content = if value.get().starts_with('{') {
-                Some(serde_json::from_str(value.get()).ok()?)
+                // RawValue already validated the JSON. A deeply nested object can exceed
+                // Value's recursion limit while its original text is still usable.
+                serde_json::from_str(value.get()).ok()
             } else {
                 None
             };

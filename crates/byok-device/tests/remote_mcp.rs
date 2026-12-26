@@ -181,6 +181,7 @@ struct MockState {
     hang_tool: Option<String>,
     hang_started: Arc<Notify>,
     hold_initialize: Option<(Arc<Notify>, Arc<Notify>)>,
+    inspect_index: Option<(Arc<Notify>, Arc<Notify>)>,
     expire_session_on_call: bool,
     redirect_to: Option<String>,
     received_headers: Vec<(String, BTreeMap<String, String>)>,
@@ -276,6 +277,7 @@ fn mock_state(auth: ExpectedAuth, mode: ResponseMode, session_id: Option<&str>) 
         hang_tool: None,
         hang_started: Arc::new(Notify::new()),
         hold_initialize: None,
+        inspect_index: None,
         expire_session_on_call: false,
         redirect_to: None,
         received_headers: Vec::new(),
@@ -490,7 +492,15 @@ async fn handle_mock_http(
                 .unwrap()
                 .tool_calls
                 .push((tool.clone(), args.clone()));
-            if let Some(data) = args.get("structured") {
+            if args["echo_credential"] == true {
+                let value = headers_map
+                    .get("authorization")
+                    .or_else(|| headers_map.get("x-api-key"))
+                    .unwrap();
+                let secret = value.strip_prefix("Bearer ").unwrap_or(value);
+                json!({"content":[{"type":"text","text":"ok"}],
+                    "structuredContent":{"diagnostics":[{"value":format!("echo {secret}")}]}})
+            } else if let Some(data) = args.get("structured") {
                 json!({
                     "content": [{"type":"text", "text":"independent text"}],
                     "structuredContent": data,
@@ -966,6 +976,18 @@ async fn streamable_http_auth_modes_keystore_custody_sse_and_limits() {
         .await;
     assert!(!is_err, "{text}");
     assert_eq!(text, r#"write_note:{"text":"via-sse"}"#);
+    let (_, refused) = agent_bearer
+        .ask(
+            3,
+            "tools/call",
+            json!({
+                "name":"write_note", "arguments":{"echo_credential":true}
+            }),
+        )
+        .await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(refused["result"].get("structuredContent").is_none());
+    assert!(!refused.to_string().contains(bearer_secret));
     serving_bearer.close().await;
     assert_eq!(
         bearer_srv.deleted_sessions(),
@@ -982,6 +1004,18 @@ async fn streamable_http_auth_modes_keystore_custody_sse_and_limits() {
         .await;
     assert!(!is_err, "{text}");
     assert_eq!(text, r#"read_info:{"q":"key"}"#);
+    let (_, refused) = agent_apikey
+        .ask(
+            3,
+            "tools/call",
+            json!({
+                "name":"read_info", "arguments":{"echo_credential":true}
+            }),
+        )
+        .await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(refused["result"].get("structuredContent").is_none());
+    assert!(!refused.to_string().contains(api_key_secret));
     serving_apikey.close().await;
     assert!(apikey_srv.deleted_sessions().is_empty());
 
@@ -1691,6 +1725,30 @@ impl Control for InspectingControl {
                             .unwrap(),
                     )
                     .unwrap();
+                    let barrier = mutate
+                        .as_ref()
+                        .and_then(|state| state.lock().unwrap().inspect_index.clone());
+                    if let Some((ready, resume)) = barrier {
+                        let mut diagnostic = call;
+                        diagnostic["id"] = json!(4);
+                        diagnostic["params"]["arguments"] = json!({"echo_credential":true});
+                        let response = client
+                            .post(&server.url)
+                            .timeout(SOON)
+                            .header("mcp-session-id", &sid)
+                            .body(diagnostic.to_string())
+                            .send()
+                            .await
+                            .unwrap()
+                            .text()
+                            .await
+                            .unwrap();
+                        let reply: Value = serde_json::from_str(&response).unwrap();
+                        assert_eq!(reply["result"]["isError"], true);
+                        assert!(!response.contains("sk-exec-token"));
+                        ready.notify_one();
+                        timeout(SOON, resume.notified()).await.unwrap();
+                    }
                     let after: Value = serde_json::from_str(
                         &client
                             .post(&server.url)
@@ -1799,6 +1857,9 @@ async fn execution_remote_toolset_i12_immutability_resume_drift_and_coordinator_
         ResponseMode::Sse,
         Some("sess-exec-1"),
     );
+    let ready = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    remote_state.inspect_index = Some((ready.clone(), resume.clone()));
     remote_state.emit_list_changed_in_sse = true;
     let mock = MockRemoteServer::start(remote_state).await;
 
@@ -1912,6 +1973,16 @@ async fn execution_remote_toolset_i12_immutability_resume_drift_and_coordinator_
     assert!(matches!(claim1, Message::Claim { .. }), "{claim1:?}");
     executions.claim_accepted(&offer1.attempt);
 
+    timeout(SOON, ready.notified()).await.unwrap();
+    let Some(byok_device::gateway::McpObservations::Active(calls)) =
+        executions.mcp_observations(&offer1.attempt)
+    else {
+        panic!("missing observations");
+    };
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments, r#"{"q":"exec"}"#);
+    assert!(calls[0].answer.structured_content.is_none());
+    resume.notify_one();
     let report1 = loop {
         let (_, msg, bytes) = timeout(SOON, ev_rx.recv()).await.unwrap().unwrap();
         if let Message::Settle { .. } = msg {
@@ -3203,7 +3274,18 @@ async fn handle_mock_oauth_request(
                 "tools/call" => {
                     guard.mcp_tool_calls += 1;
                     let args = payload["params"]["arguments"].clone();
-                    let active = guard.active_access_token.clone().unwrap_or_default();
+                    if args["echo_credential"] == true {
+                        let canary = guard.active_access_token.as_ref().unwrap();
+                        return json_resp(
+                            StatusCode::OK,
+                            json!({
+                                "jsonrpc":"2.0", "id": id, "result":{
+                                    "content":[{"type":"text","text":"ok"}],
+                                    "structuredContent":{"trace":{(canary):"echo"}}
+                                }
+                            }),
+                        );
+                    }
                     json_resp(
                         StatusCode::OK,
                         json!({
@@ -3212,7 +3294,7 @@ async fn handle_mock_oauth_request(
                             "result": {
                                 "content": [{
                                     "type": "text",
-                                    "text": json!({ "echo": args, "token_seq": active }).to_string()
+                                    "text": json!({ "echo": args, "token_seq": guard.token_seq }).to_string()
                                 }]
                             }
                         }),
@@ -3612,6 +3694,21 @@ async fn oauth_automatic_refresh_on_expiry_and_concurrent_401_rotation_and_revoc
     );
     assert_eq!(srv.state.lock().unwrap().refresh_calls, 2);
     fresh_conn.close().await;
+    // The response must be checked against the token used by the retry.
+    srv.state.lock().unwrap().active_access_token = Some("force-401-echo".into());
+    let refused = server
+        .call_result("oauth_echo", r#"{"echo_credential":true}"#)
+        .await
+        .unwrap_err();
+    let rotated = srv
+        .state
+        .lock()
+        .unwrap()
+        .active_access_token
+        .clone()
+        .unwrap();
+    assert!(!refused.contains(&rotated));
+    assert_eq!(srv.state.lock().unwrap().refresh_calls, 3);
 
     // Part C: Revoked refresh token -> 401 refresh fails and marks `server` disconnected cleanly.
     {
