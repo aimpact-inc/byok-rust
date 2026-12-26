@@ -40,26 +40,21 @@ impl BlobId {
         if digits.len() != 2 * id.len() {
             return None;
         }
-        let value = |digit: u8| match digit {
-            b'0'..=b'9' => Some(digit - b'0'),
-            b'a'..=b'f' => Some(digit - b'a' + 10),
-            _ => None,
-        };
-        for (byte, [high, low]) in id.iter_mut().zip(digits.as_chunks().0) {
-            *byte = value(*high)? << 4 | value(*low)?;
-        }
+        base16ct::lower::decode(digits, &mut id).ok()?;
         Some(Self(id))
     }
 
     /// The digits without the prefix, which is not a file name everywhere.
     pub fn hex(&self) -> String {
-        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+        base16ct::lower::encode_string(&self.0)
     }
 }
 
 impl fmt::Display for BlobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "sha256:{}", self.hex())
+        let mut digits = [0; 64];
+        let hex = base16ct::lower::encode_str(&self.0, &mut digits).map_err(|_| fmt::Error)?;
+        write!(f, "sha256:{hex}")
     }
 }
 

@@ -26,7 +26,6 @@ use byok_wire::v9::UniqueList;
 use byok_wire::v9::common::{ContentHash, ProviderProfileRevision};
 use byok_wire::v9::offer::ModelId;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt;
 use std::io::{self, Read as _};
@@ -398,8 +397,6 @@ impl Entry {
     fn profile(&self) -> Option<Profile> {
         let record = &self.record;
         let canonical = canonical_json(&serde_json::to_value(record).ok()?).ok()?;
-        let digest = Sha256::digest(canonical);
-        let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         let capabilities = record
             .capabilities
             .iter()
@@ -409,7 +406,7 @@ impl Entry {
             binding: ProviderProfileBinding {
                 profile_ref: ProviderProfileRef::new(&record.profile_ref).ok()?,
                 profile_revision: ProviderProfileRevision::new(record.revision.to_string()).ok()?,
-                profile_hash: ContentHash::new(format!("sha256:{digest}")).ok()?,
+                profile_hash: ContentHash::new(crate::blobs::digest(canonical.as_bytes())).ok()?,
                 required_capabilities: Capabilities::new(capabilities).ok()?,
             },
             provider: record.provider.clone(),

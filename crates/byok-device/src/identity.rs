@@ -34,7 +34,6 @@ use byok_wire::proof::{CanonicalError, ClaimError, Claims, Envelope, Valid};
 use byok_wire::v9::Nullable;
 pub use byok_wire::v9::http::DeviceName;
 use byok_wire::v9::http::{DeviceId, PairRequest, PairResponse, SecretText, TenantId};
-pub(crate) use entry::hex;
 use entry::{Attempt, Enrollment, Entry, Seed};
 use host::{Host, Paired, Renewed};
 use std::fmt;
@@ -784,7 +783,7 @@ fn slot(root: &Path) -> io::Result<String> {
     }
     let mut random = [0; SLOT_CHARS / 2];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
-    let name = entry::hex(&random);
+    let name = base16ct::lower::encode_string(&random);
     file.set_len(0)?;
     file.rewind()?;
     file.write_all(name.as_bytes())?;

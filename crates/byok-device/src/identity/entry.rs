@@ -1,6 +1,7 @@
 //! What the key store holds of an installation, and the digests over its ids.
 
 use super::{Installation, StoredPairing};
+use base16ct::lower::encode_string as hex;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_wire::proof::DeviceSigningKey;
@@ -182,10 +183,6 @@ pub(super) fn device_digest(product_id: &str, device: &Installation) -> DeviceDi
 pub(super) fn machine_digest(product_id: &str, machine_id: &str) -> MachineId {
     let digest = Sha256::digest(format!("{product_id}\n{machine_id}"));
     MachineId::new(hex(&digest)).expect("the text of 32 bytes is a digest")
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Computed by `pairDeviceDigest` of `@byok-sdk/protocol` 0.57.0.

@@ -209,18 +209,29 @@ pub enum PipeError {
 }
 
 /// A buffer that leaves nothing behind when it grows or ends, because a frame can hold the key.
-struct Wiped(Zeroizing<Vec<u8>>);
+struct Wiped {
+    bytes: Zeroizing<Vec<u8>>,
+    length: usize,
+}
 
 impl io::Write for Wiped {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let needed = self.0.len() + bytes.len();
-        if needed > self.0.capacity() {
-            // The vector would free its old memory as it is.
-            let mut larger = Zeroizing::new(Vec::with_capacity(needed.max(2 * self.0.capacity())));
-            larger.extend_from_slice(&self.0);
-            self.0 = larger;
+        // Keep counting after rejection so TooLong reports the complete encoded size.
+        self.length = self.length.saturating_add(bytes.len());
+        if self.length <= MAX_FRAME {
+            let needed = self.length + 4;
+            if needed > self.bytes.capacity() {
+                // Vec growth alone would free the old frame without wiping it. Leave
+                // room for a closing JSON delimiter after a single large string.
+                let capacity = (needed + 1)
+                    .max(2 * self.bytes.capacity())
+                    .min(MAX_FRAME + 4);
+                let mut larger = Zeroizing::new(Vec::with_capacity(capacity));
+                larger.extend_from_slice(&self.bytes);
+                self.bytes = larger;
+            }
+            self.bytes.extend_from_slice(bytes);
         }
-        self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -231,12 +242,14 @@ impl io::Write for Wiped {
 
 /// The frame is wiped when it is dropped.
 pub fn encode(frame: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, PipeError> {
-    let mut wiped = Wiped(Zeroizing::new(Vec::with_capacity(256)));
-    wiped.0.extend_from_slice(&[0; 4]);
+    let mut wiped = Wiped {
+        bytes: Zeroizing::new(Vec::with_capacity(256)),
+        length: 0,
+    };
+    wiped.bytes.extend_from_slice(&[0; 4]);
     serde_json::to_writer(&mut wiped, frame)
         .map_err(|error| PipeError::Malformed(error.column()))?;
-    let mut bytes = wiped.0;
-    let length = bytes.len() - 4;
+    let Wiped { mut bytes, length } = wiped;
     if length > MAX_FRAME {
         return Err(PipeError::TooLong(length));
     }

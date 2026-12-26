@@ -14,6 +14,7 @@ sqlite = ["dep:rusqlite", "dep:serde_json", "dep:tokio"]
 testing = ["sqlite", "rusqlite/trace"]
 
 [dependencies]
+base16ct.workspace = true
 async-trait.workspace = true
 byok-kernel.workspace = true
 bytes = { version = "1", optional = true }

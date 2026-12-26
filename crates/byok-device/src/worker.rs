@@ -162,7 +162,7 @@ impl Workers {
             .map_err(failed)?
             .map_err(failed)?;
         let tree = Tree {
-            owned: Some(Arc::new(Mutex::new(tree))),
+            owned: Arc::new(Mutex::new(Some(tree))),
             restart: self.restart.clone(),
         };
         match streams(pipes) {
@@ -201,20 +201,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The process tree of a worker. Its calls block, so they run on threads that may.
 #[derive(Debug)]
 struct Tree {
-    owned: Option<Arc<Mutex<OwnedTree>>>,
+    owned: Arc<Mutex<Option<OwnedTree>>>,
     restart: Restart,
 }
 
 impl Tree {
     async fn end(&self) -> Result<(), StillRunning> {
-        let Some(tree) = self.owned.clone() else {
-            unreachable!("only drop takes the tree")
-        };
-        match spawn_blocking(move || lock(&tree).end(END_WITHIN)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(StillRunning(error.to_string())),
-            Err(error) => Err(StillRunning(error.to_string())),
+        let tree = self.owned.clone();
+        spawn_blocking(move || Self::finish(&tree))
+            .await
+            .map_err(|error| StillRunning(error.to_string()))?
+    }
+
+    fn finish(tree: &Mutex<Option<OwnedTree>>) -> Result<(), StillRunning> {
+        let mut owned = lock(tree);
+        if let Some(running) = owned.as_mut() {
+            running
+                .end(END_WITHIN)
+                .map_err(|error| StillRunning(error.to_string()))?;
+            *owned = None;
         }
+        Ok(())
     }
 }
 
@@ -222,23 +229,20 @@ impl Tree {
 /// watches the device.
 impl Drop for Tree {
     fn drop(&mut self) {
-        let Some(tree) = self.owned.take() else {
+        // Cancellation can leave a blocking end in flight. Never wait for it here.
+        if self.owned.try_lock().is_ok_and(|owned| owned.is_none()) {
             return;
-        };
+        }
+        let tree = self.owned.clone();
         let restart = self.restart.clone();
-        let lost = move |error: String| {
-            restart.need(RestartNeeded::WorkerLost(StillRunning(error)));
-        };
-        let ending = {
-            let lost = lost.clone();
-            move || {
-                if let Err(error) = lock(&tree).end(END_WITHIN) {
-                    lost(error.to_string());
-                }
+        let ending = move || {
+            if let Err(error) = Self::finish(&tree) {
+                restart.need(RestartNeeded::WorkerLost(error));
             }
         };
         if let Err(error) = std::thread::Builder::new().spawn(ending) {
-            lost(error.to_string());
+            self.restart
+                .need(RestartNeeded::WorkerLost(StillRunning(error.to_string())));
         }
     }
 }

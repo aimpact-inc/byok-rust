@@ -14,7 +14,7 @@
 
 use crate::blobs::Blobs;
 use crate::http::{Answer, Ask, Client, HttpError, Request};
-use crate::identity::{Identity, IdentityError, Installation, StoredPairing, hex};
+use crate::identity::{Identity, IdentityError, Installation, StoredPairing};
 use crate::mailbox::{Halt, Lost, Transport};
 use crate::preparations::{INPUT_PREPARATION_CAPABILITY, PreparationReceipts};
 use crate::profiles::Profiles;
@@ -23,6 +23,7 @@ use crate::skills::SKILL_SELECTION_CAPABILITY;
 use crate::tasks::{CAPABILITIES, SEALED_CAPABILITY};
 use crate::toolsets::{TASK_CONTEXT_CAPABILITY, Toolsets};
 use async_trait::async_trait;
+use base16ct::lower::encode_string as hex;
 use byok_store::ProfileStore;
 use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
 use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};

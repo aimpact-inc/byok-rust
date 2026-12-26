@@ -12,7 +12,6 @@ use byok_wire::v9::common::{BlobRef, ContentHash};
 use byok_wire::v9::http::{
     BlobDownloadUrlResponse, Body as _, CreateBlobRequest, CreateBlobResponse,
 };
-use sha2::{Digest as _, Sha256};
 use std::fmt::{self, Write as _};
 use std::time::Duration;
 use uuid::Uuid;
@@ -156,12 +155,8 @@ impl Upload for Blobs {
     }
 }
 
-fn digest(content: &[u8]) -> String {
-    let mut digest = "sha256:".to_owned();
-    for byte in Sha256::digest(content) {
-        let _ = write!(digest, "{byte:02x}");
-    }
-    digest
+pub(crate) fn digest(content: &[u8]) -> String {
+    byok_store::blobs::BlobId::of(content).to_string()
 }
 
 fn check(status: u16) -> Result<(), BlobError> {

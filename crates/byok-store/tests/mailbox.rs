@@ -116,6 +116,13 @@ async fn only_the_oldest_droppable_letters_make_room() {
     let f = letter("f", "one", true, "1234567890");
     assert_eq!(mailbox.commit(&[f], None, 9).await.unwrap(), 4);
     assert_eq!(waiting(&mailbox, &[], 9, 99).await, "b");
+    mailbox.commit(&letters, None, 12).await.unwrap();
+    assert_eq!(mailbox.commit(&[], Some(1), 4).await.unwrap(), 2);
+    assert_eq!(waiting(&mailbox, &[], 9, 99).await, "bd");
+    let other = open(&directory);
+    other.commit(&letters, None, 12).await.unwrap();
+    assert_eq!(mailbox.commit(&[], Some(2), 4).await.unwrap(), 2);
+    assert_eq!(waiting(&mailbox, &[], 9, 99).await, "bc");
 }
 
 #[test]

@@ -14,6 +14,7 @@ byok-device = { path = "crates/byok-device" }
 byok-kernel = { path = "crates/byok-kernel" }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 async-trait = "0.1"
+base16ct = { version = "1", features = ["alloc"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 byok-platform = { path = "crates/byok-platform" }
 byok-runtime = { path = "crates/byok-runtime" }

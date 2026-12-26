@@ -41,10 +41,7 @@ pub(super) fn hash(secret: &str) -> SecretHash {
 
 /// The text of a content hash in wire v9.
 pub(crate) fn content_hash(content: &str) -> String {
-    let digest: [u8; 32] = Sha256::digest(content).into();
-    digest.iter().fold("sha256:".to_owned(), |text, byte| {
-        format!("{text}{byte:02x}")
-    })
+    byok_store::blobs::BlobId::of(content.as_bytes()).to_string()
 }
 
 fn json_digest(fields: &[&str]) -> [u8; 32] {

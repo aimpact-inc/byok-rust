@@ -86,7 +86,6 @@ use byok_wire::v9::{
 };
 use offer::Stored;
 use progress::Streams;
-use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -530,7 +529,7 @@ impl Outbox for TaskOutbox {
             },
             content_type: asked.content_type,
             body: MessageBody::new(body).ok()?,
-            content_hash: ContentHash::new(digest(body)).ok()?,
+            content_hash: ContentHash::new(crate::blobs::digest(body.as_bytes())).ok()?,
             byte_count: Int::new(body.len().try_into().ok()?).ok()?,
         };
         let said = MessagePublish::Plain(Checked::new(said).ok()?).into();
@@ -746,12 +745,6 @@ fn prepared_observation(turn: Option<&Turn>) -> Option<Checked<PreparedObservati
         max_prompt_tokens,
     })
     .ok()
-}
-
-fn digest(text: &str) -> String {
-    let digest = Sha256::digest(text);
-    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("sha256:{digest}")
 }
 
 fn summary(call: &ToolCall) -> String {

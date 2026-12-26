@@ -29,6 +29,7 @@ name = "cloud"
 harness = false
 
 [dependencies]
+base16ct.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 byok-kernel.workspace = true

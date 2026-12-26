@@ -168,10 +168,29 @@ impl Schedule {
         let today = self.zone.to_datetime(at).date();
         let mut first = None;
         // When the clocks skipped a whole day, the time of the day before can still come.
-        for ahead in -1..=DAYS_AHEAD {
+        let mut ahead: i64 = -1;
+        while ahead <= DAYS_AHEAD {
             let date = today.checked_add(ahead.days()).ok()?;
-            if !self.has(date) {
-                continue;
+            if let Some(day) = self.fields.day_of_month {
+                // A month has at most one candidate. Skip directly to it, or to the
+                // first of the next month when this one cannot contribute.
+                let last = date.days_in_month();
+                let month = self.fields.month.is_none_or(|m| m == date.month());
+                if month && day > date.day() && day <= last {
+                    ahead += i64::from(day - date.day());
+                    continue;
+                }
+                ahead += i64::from(last - date.day() + 1);
+                if !month || day != date.day() {
+                    continue;
+                }
+            } else {
+                ahead += 1;
+                if let Some(days) = &self.fields.days_of_week
+                    && !days.iter().any(|day| Day::from(*day) == date.weekday())
+                {
+                    continue;
+                }
             }
             let wanted = date.at(self.fields.hour, self.fields.minute, 0, 0);
             let found = self.zone.to_timestamp(wanted).ok()?;
@@ -199,21 +218,6 @@ impl Schedule {
         };
         let local = self.zone.to_datetime(at).strftime("%Y-%m-%d %H:%M");
         format!("{local} {}", self.fields.tz)
-    }
-
-    fn has(&self, date: Date) -> bool {
-        let Fields {
-            days_of_week,
-            day_of_month,
-            month,
-            ..
-        } = &self.fields;
-        let is_day = |day: &Weekday| Day::from(*day) == date.weekday();
-        days_of_week
-            .as_ref()
-            .is_none_or(|days| days.iter().any(is_day))
-            && day_of_month.is_none_or(|day| day == date.day())
-            && month.is_none_or(|month| month == date.month())
     }
 }
 

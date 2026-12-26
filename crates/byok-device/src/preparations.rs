@@ -9,11 +9,11 @@ use crate::executions::{Declined, Refusal};
 use crate::gateway::{Gateway, Limits, Listed, Serving, listed};
 use crate::home::Homes;
 use crate::http::{Ask, Request};
-use crate::identity::hex;
 use crate::mailbox::Lost;
 use crate::runtimes::Runtimes;
 use crate::toolsets::Toolsets;
 use async_trait::async_trait;
+use base16ct::lower::encode_string as hex;
 use byok_kernel::preparation::{
     ExpireDecision, HostReply, HostReplyDecision, PinDecision, PinExpectation, PreparationRefusal,
     PreparedArtifact, RecordDecision, StoredPreparationOutcome, can_prune, decide_expire,

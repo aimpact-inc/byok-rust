@@ -516,16 +516,18 @@ impl Server {
         let kind = response.headers().get(CONTENT_TYPE);
         let stream = kind.is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
         let mut bytes = Vec::new();
+        let mut events = Events::default();
         loop {
             let chunk = response.chunk().await;
             let chunk = chunk.map_err(|error| self.error(error.without_url()))?;
-            bytes.extend_from_slice(chunk.as_deref().unwrap_or_default());
-            if bytes.len() > ANSWER_BYTES {
+            let part = chunk.as_deref().unwrap_or_default();
+            if part.len() > ANSWER_BYTES - bytes.len() {
                 let reason = format_args!("an answer has more than {ANSWER_BYTES} bytes");
                 return Err(self.error(reason));
             }
+            bytes.extend_from_slice(part);
             let mut answers = if stream {
-                events(&mut bytes)
+                events.take(&mut bytes)
             } else if chunk.is_none() {
                 vec![std::mem::take(&mut bytes)]
             } else {
@@ -555,25 +557,39 @@ impl Server {
     }
 }
 
-/// Takes the data of every complete server-sent event.
-fn events(bytes: &mut Vec<u8>) -> Vec<Vec<u8>> {
-    let mut events = Vec::new();
-    let (mut data, mut start) = (Vec::new(), 0);
-    let mut taken = 0;
-    while let Some(length) = bytes[start..].iter().position(|byte| *byte == b'\n') {
-        let line = &bytes[start..start + length];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        start += length + 1;
-        if let Some(more) = line.strip_prefix(b"data:") {
-            data.extend_from_slice(more);
-            data.push(b'\n');
-        } else if line.is_empty() {
-            events.push(std::mem::take(&mut data));
-            taken = start;
+/// Takes the data of every complete server-sent event. Keep incomplete events
+/// in the response buffer so its byte limit still includes every raw line.
+#[derive(Default)]
+struct Events {
+    scanned: usize,
+    line: usize,
+    data: Vec<u8>,
+}
+
+impl Events {
+    fn take(&mut self, bytes: &mut Vec<u8>) -> Vec<Vec<u8>> {
+        let mut events = Vec::new();
+        let mut taken = 0;
+        for end in self.scanned..bytes.len() {
+            if bytes[end] != b'\n' {
+                continue;
+            }
+            let line = &bytes[self.line..end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            self.line = end + 1;
+            if let Some(more) = line.strip_prefix(b"data:") {
+                self.data.extend_from_slice(more);
+                self.data.push(b'\n');
+            } else if line.is_empty() {
+                events.push(std::mem::take(&mut self.data));
+                taken = self.line;
+            }
         }
+        bytes.drain(..taken);
+        self.line -= taken;
+        self.scanned = bytes.len();
+        events
     }
-    bytes.drain(..taken);
-    events
 }
 
 /// A request that nobody has answered yet.
@@ -713,11 +729,12 @@ mod tests {
 
     #[test]
     fn an_event_can_arrive_in_pieces() {
+        let mut events = Events::default();
         let mut bytes = b": hello\n\nevent: message\r\ndata: {\"a\":\r\ndata: 1}\r".to_vec();
-        assert_eq!(events(&mut bytes), [b""]);
-        assert!(events(&mut bytes).is_empty());
+        assert_eq!(events.take(&mut bytes), [b""]);
+        assert!(events.take(&mut bytes).is_empty());
         bytes.extend_from_slice(b"\n\r\ndata: 2");
-        assert_eq!(events(&mut bytes), [b" {\"a\":\n 1}\n"]);
+        assert_eq!(events.take(&mut bytes), [b" {\"a\":\n 1}\n"]);
         assert_eq!(bytes, b"data: 2");
     }
 

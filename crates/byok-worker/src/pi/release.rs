@@ -4,12 +4,12 @@
 //! verbatim from a release of `aimpact-inc/pi-runtime` to upgrade.
 
 use super::unavailable;
+use base16ct::lower::encode_string as hex;
 use byok_runtime::{OpenError, SessionRef, UnavailableCause};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
@@ -478,14 +478,6 @@ pub(super) fn verify_ready(
         return Err(format!("the program reported another build: {build}"));
     }
     Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(text, "{byte:02x}");
-    }
-    text
 }
 
 #[cfg(test)]

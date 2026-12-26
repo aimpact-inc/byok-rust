@@ -11,13 +11,13 @@
 //! fails closed with [`DeclineCode::ContextHashMismatch`] if anything changed on disk.
 
 use crate::runtimes::Refusal;
+use base16ct::lower::encode_string as hex;
 use byok_platform::directory::{Directory, FileVersion, Kind, links};
 use byok_runtime::Skill;
 use byok_wire::v9::common::SkillId;
 use byok_wire::v9::lifecycle::DeclineCode;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::ops::ControlFlow;
@@ -1301,14 +1301,6 @@ fn compute_digest(id: &str, name: &str, description: &str, files: &[PinnedFile])
         hasher.update(b"\n");
     }
     format!("sha256:{}", hex(&hasher.finalize()))
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

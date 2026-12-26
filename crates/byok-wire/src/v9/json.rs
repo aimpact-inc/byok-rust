@@ -5,7 +5,7 @@
 
 use indexmap::IndexMap;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use zeroize::Zeroize;
 
 /// Nesting of containers. A result schema may use 128 levels (`RESULT_JSON_MAX_DEPTH`), and it sits
@@ -81,7 +81,12 @@ impl Object {
 
 impl FromIterator<(String, Json)> for Object {
     fn from_iter<I: IntoIterator<Item = (String, Json)>>(entries: I) -> Self {
-        let mut map: IndexMap<String, Json> = entries.into_iter().collect();
+        Self::ordered(entries.into_iter().collect())
+    }
+}
+
+impl Object {
+    fn ordered(mut map: IndexMap<String, Json>) -> Self {
         if map.keys().any(|key| array_index(key).is_some()) {
             // The sort is stable, so the other keys keep their order after the indexes.
             map.sort_by_key(|key, _| array_index(key).unwrap_or(u32::MAX));
@@ -171,20 +176,30 @@ impl Json {
 }
 
 pub(crate) fn write_string(text: &str, out: &mut String) {
+    out.reserve(text.len() + 2);
     out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0'..='\u{1f}' => out.push_str(&format!("\\u{:04x}", u32::from(character))),
-            _ => out.push(character),
+    // All escaped bytes are ASCII and therefore UTF-8 boundaries.
+    let mut start = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        if byte > 0x1f && byte != b'"' && byte != b'\\' {
+            continue;
         }
+        out.push_str(&text[start..at]);
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let _ = write!(out, "\\u{byte:04x}");
+            }
+        }
+        start = at + 1;
     }
+    out.push_str(&text[start..]);
     out.push('"');
 }
 
@@ -192,8 +207,9 @@ pub(crate) fn write_string(text: &str, out: &mut String) {
 /// tie, and differ in where they use an exponent.
 fn write_number(value: f64, out: &mut String) {
     let start = out.len();
-    if value == 0.0 {
-        out.push('0');
+    // Safe integers have an exact, non-exponential spelling, including -0 as 0.
+    if value.abs() <= crate::scalar::MAX_SAFE_INTEGER as f64 && value.fract() == 0.0 {
+        let _ = write!(out, "{}", value as i64);
         return;
     }
     let scientific = format!("{:e}", value.abs());
@@ -322,10 +338,10 @@ impl<'de> Visitor<'de> for Node {
 
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Json, A::Error> {
         let depth = self.child()?;
-        let mut entries = Vec::new();
+        let mut entries = IndexMap::new();
         while let Some(key) = access.next_key::<String>()? {
-            entries.push((key, access.next_value_seed(Node { depth })?));
+            entries.insert(key, access.next_value_seed(Node { depth })?);
         }
-        Ok(Json::Object(entries.into_iter().collect()))
+        Ok(Json::Object(Object::ordered(entries)))
     }
 }

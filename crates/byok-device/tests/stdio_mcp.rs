@@ -766,6 +766,8 @@ fn test_gateway_stdio_direct() {
         let (env_text, failed) = agent.call(2, "z_env", json!({})).await;
         assert!(!failed, "{env_text}");
         let child_env: BTreeMap<String, String> = serde_json::from_str(&env_text).unwrap();
+        assert_eq!(child_env[ROLE_ENV], "server");
+        assert_eq!(child_env[STAGE_ENV], stage.to_str().unwrap());
         assert_isolated_child_env(child_env);
         let sentinel = cf_encoding_sentinel();
         let status = Command::new(std::env::current_exe().unwrap())

@@ -29,7 +29,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::io::{self, Read as _};
 use std::net::IpAddr;
 use std::path::Path;
@@ -1251,11 +1251,7 @@ fn validate_tool_name(tool: &str) -> Result<(), RemoteError> {
 }
 
 fn url_sha256(url: &Url) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(url.as_str().as_bytes()) {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    base16ct::lower::encode_string(&Sha256::digest(url.as_str().as_bytes()))
 }
 
 enum LoadedConnect {

@@ -386,6 +386,7 @@ name = "byok-device"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base16ct",
  "base64 0.23.1",
  "byok-kernel",
  "byok-platform",
@@ -488,6 +489,7 @@ name = "byok-store"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base16ct",
  "byok-kernel",
  "byok-store",
  "bytes",
@@ -511,6 +513,7 @@ name = "byok-wire"
 version = "0.0.0"
 dependencies = [
  "aes-gcm 0.11.1",
+ "base16ct",
  "base64 0.23.1",
  "ed25519-dalek",
  "emojis",
@@ -535,6 +538,7 @@ name = "byok-worker"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base16ct",
  "base64 0.23.1",
  "byok-bot-collaboration",
  "byok-cli",
