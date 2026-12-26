@@ -4,6 +4,8 @@
 //! non-secret file (`web-search`) in the device root tracks the random key-store slot name and
 //! which key stores may hold an entry (matching [`crate::providers`]).
 
+mod adapter;
+
 use crate::gateway::{Definition, Grant, GrantHolder, Listed, Permission, Tools};
 use crate::home::DeviceRoot;
 use crate::identity::Secrets;
@@ -11,7 +13,6 @@ use async_trait::async_trait;
 use byok_platform::directory::{Directory, FileVersion, ReplaceError};
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
 use reqwest::Client;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -802,51 +803,7 @@ async fn execute_tool_target(
     count: u32,
     cost: SearchCostClass,
 ) -> std::result::Result<SearchResponse, String> {
-    let mut request = if matches!(
-        provider,
-        SearchToolProvider::Brave | SearchToolProvider::Searxng
-    ) {
-        let mut req = client.get(endpoint).header(ACCEPT, "application/json");
-        let mut pairs = vec![("q", query.query.clone())];
-        if provider == SearchToolProvider::Searxng {
-            pairs.push(("format", "json".into()));
-        } else {
-            pairs.push(("count", count.to_string()));
-        }
-        req = req.query(&pairs);
-        if let Some(key) = key {
-            if provider == SearchToolProvider::Brave {
-                req = req.header("X-Subscription-Token", key.as_str());
-            } else {
-                req = req.header(AUTHORIZATION, format!("Bearer {}", key.as_str()));
-            }
-        }
-        req
-    } else {
-        let mut body = json!({
-            "query": query.query,
-            "max_results": count,
-        });
-        if !query.allowed_domains.is_empty() {
-            body["include_domains"] = json!(query.allowed_domains);
-        }
-        if !query.blocked_domains.is_empty() {
-            body["exclude_domains"] = json!(query.blocked_domains);
-        }
-        if let Some(days) = query.recency_days {
-            body["days"] = json!(days);
-        }
-        let mut req = client
-            .post(endpoint)
-            .header(ACCEPT, "application/json")
-            .header(CONTENT_TYPE, "application/json")
-            .body(body.to_string());
-        if let Some(key) = key {
-            req = req.header(AUTHORIZATION, format!("Bearer {}", key.as_str()));
-        }
-        req
-    };
-    let _ = &mut request;
+    let request = adapter::request(client, provider, endpoint, key, query, count)?;
     let response = request
         .send()
         .await
@@ -865,39 +822,7 @@ async fn execute_tool_target(
     let parsed: Value = serde_json::from_slice(&body)
         .map_err(|_| "invalid JSON from search provider".to_owned())?;
     let secret = key.map(|value| value.as_str()).unwrap_or("");
-    let raw_items = parsed["results"]
-        .as_array()
-        .or_else(|| parsed["web"]["results"].as_array())
-        .or_else(|| parsed["data"].as_array());
-    let citations = raw_items
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let url = item["url"].as_str()?;
-            let parsed_url = Url::parse(url).ok()?;
-            if !matches!(parsed_url.scheme(), "https" | "http")
-                || !parsed_url.username().is_empty()
-                || parsed_url.password().is_some()
-                || (!secret.is_empty() && url.contains(secret))
-            {
-                return None;
-            }
-            let text = |key: &str| {
-                item[key]
-                    .as_str()
-                    .map(|value| redact_secrets(value, std::iter::once(secret)))
-            };
-            Some(SearchCitation {
-                url: parsed_url.to_string(),
-                title: text("title"),
-                snippet: text("content")
-                    .or_else(|| text("snippet"))
-                    .or_else(|| text("description")),
-                published_at: text("published_date").or_else(|| text("publishedAt")),
-            })
-        })
-        .take(count as usize)
-        .collect();
+    let citations = adapter::citations(provider, &parsed, query, count, secret)?;
     Ok(SearchResponse {
         summary: parsed["answer"]
             .as_str()

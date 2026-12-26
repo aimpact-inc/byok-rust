@@ -98,7 +98,17 @@ impl Permission for TogglePermission {
     }
 }
 
+/// What a provider was sent: the pairs of its query, or its JSON body, and the headers.
+type Sent = Arc<Mutex<Vec<(Value, hyper::HeaderMap)>>>;
+
 async fn mock_provider(body: String) -> (String, Arc<AtomicUsize>) {
+    let (endpoint, hits, _) = recording_provider(body).await;
+    (endpoint, hits)
+}
+
+async fn recording_provider(body: String) -> (String, Arc<AtomicUsize>, Sent) {
+    let sent = Sent::default();
+    let sent_task = sent.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -109,14 +119,25 @@ async fn mock_provider(body: String) -> (String, Arc<AtomicUsize>) {
                 break;
             };
             let hits = hits_task.clone();
+            let sent = sent_task.clone();
             let body = body.clone();
             tokio::spawn(async move {
                 let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                     let hits = hits.clone();
+                    let sent = sent.clone();
                     let body = body.clone();
                     async move {
                         hits.fetch_add(1, Ordering::SeqCst);
-                        let _ = req.into_body().collect().await;
+                        let headers = req.headers().clone();
+                        let address = format!("http://mock{}", req.uri());
+                        let pairs: BTreeMap<String, String> = url::Url::parse(&address)
+                            .unwrap()
+                            .query_pairs()
+                            .into_owned()
+                            .collect();
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let asked = serde_json::from_slice(&bytes).unwrap_or(json!(pairs));
+                        sent.lock().unwrap().push((asked, headers));
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .status(StatusCode::OK)
@@ -132,7 +153,7 @@ async fn mock_provider(body: String) -> (String, Arc<AtomicUsize>) {
             });
         }
     });
-    (format!("http://{addr}/search"), hits)
+    (format!("http://{addr}/search"), hits, sent)
 }
 
 fn plain_launch() -> Launch {
@@ -385,4 +406,259 @@ async fn channel3_blocks_metered_provider_when_extra_fee_disallowed() {
         .unwrap_err();
     assert!(err.contains("extra fee"));
     assert!(!err.contains(SEARCH_KEY_MARKER));
+}
+
+const PROVIDERS: [SearchToolProvider; 8] = [
+    SearchToolProvider::Tavily,
+    SearchToolProvider::Exa,
+    SearchToolProvider::Firecrawl,
+    SearchToolProvider::Parallel,
+    SearchToolProvider::Perplexity,
+    SearchToolProvider::Tinyfish,
+    SearchToolProvider::Brave,
+    SearchToolProvider::Searxng,
+];
+
+/// An answer in the shape that the documentation of the provider gives.
+fn answer_of(provider: SearchToolProvider, url: &str) -> Value {
+    let item = |snippet: &str, date: &str, text: Value| json!({ "url": url, "title": "T", snippet: text, date: "2026-12-01" });
+    let text = json!("text");
+    match provider {
+        SearchToolProvider::Tavily => {
+            json!({ "results": [item("content", "published_date", text)] })
+        }
+        SearchToolProvider::Exa => {
+            json!({ "results": [item("highlights", "publishedDate", json!(["text"]))] })
+        }
+        SearchToolProvider::Firecrawl => {
+            json!({ "success": true, "data": { "web": [item("description", "date", text)] } })
+        }
+        SearchToolProvider::Parallel => {
+            json!({ "results": [item("excerpts", "publish_date", json!(["text"]))] })
+        }
+        SearchToolProvider::Perplexity | SearchToolProvider::Tinyfish => {
+            json!({ "results": [item("snippet", "date", text)] })
+        }
+        SearchToolProvider::Brave => {
+            json!({ "web": { "results": [item("description", "page_age", text)] } })
+        }
+        SearchToolProvider::Searxng => {
+            json!({ "results": [item("content", "publishedDate", text)] })
+        }
+    }
+}
+
+fn target_at(provider: SearchToolProvider, endpoint: String) -> SearchToolTarget {
+    SearchToolTarget {
+        provider,
+        endpoint: Some(endpoint),
+        credential: Some("slot".into()),
+    }
+}
+
+async fn ask(providers: Vec<SearchToolTarget>, arguments: Value) -> Result<Value, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = DeviceRoot::open(&dir.path().canonicalize().unwrap().join("root")).unwrap();
+    let search = Search::open(&root, Box::new(MemorySecrets::default())).unwrap();
+    let policy = WebSearch {
+        route: SearchRoute::Tool(SearchToolBackend::Pool {
+            strategy: None,
+            providers,
+            count: Some(3),
+        }),
+        max_searches: None,
+    };
+    let key = SlotChange::Set(vec![ProviderKey::new(SEARCH_KEY_MARKER.into())]);
+    search
+        .put(policy, BTreeMap::from([("slot".into(), key)]))
+        .unwrap();
+    let tools = search.tool_server(true, None).unwrap().unwrap();
+    let answer = tools
+        .call(BYOK_WEB_SEARCH_TOOL, &arguments.to_string())
+        .await?;
+    Ok(serde_json::from_str(&answer).unwrap())
+}
+
+#[tokio::test]
+async fn every_provider_is_asked_and_read_in_its_own_words() {
+    for provider in PROVIDERS {
+        let answer = answer_of(provider, "https://docs.example.com/a").to_string();
+        let (endpoint, _, sent) = recording_provider(answer).await;
+        let asked = json!({
+            "query": "rust",
+            "count": 2,
+            "allowedDomains": ["example.com"],
+            "blockedDomains": ["bad.example.com"],
+            "recencyDays": 30,
+        });
+        let found = ask(vec![target_at(provider, endpoint)], asked)
+            .await
+            .unwrap();
+        assert_eq!(
+            found["results"],
+            json!([{
+                "url": "https://docs.example.com/a",
+                "title": "T",
+                "snippet": "text",
+                "publishedAt": "2026-12-01",
+            }]),
+            "{provider:?}"
+        );
+
+        let (mut body, headers) = sent.lock().unwrap().pop().unwrap();
+        // The dates depend on today. Only their form is checked.
+        let mut date = |pointer: &str| {
+            let value = body.pointer_mut(pointer).unwrap().take();
+            let text = value.as_str().unwrap().to_owned();
+            text.replace(|c: char| c.is_ascii_digit(), "9")
+        };
+        let (key, name, expected) = match provider {
+            SearchToolProvider::Tavily => {
+                assert_eq!(date("/start_date"), "9999-99-99");
+                let body = json!({
+                    "query": "rust", "max_results": 2, "include_published_date": true,
+                    "include_domains": ["example.com"], "exclude_domains": ["bad.example.com"],
+                    "start_date": null,
+                });
+                ("authorization", "Bearer ", body)
+            }
+            SearchToolProvider::Exa => {
+                assert_eq!(date("/startPublishedDate"), "9999-99-99T99:99:99.999Z");
+                let body = json!({
+                    "query": "rust", "numResults": 2, "contents": { "highlights": true },
+                    "includeDomains": ["example.com"], "excludeDomains": ["bad.example.com"],
+                    "startPublishedDate": null,
+                });
+                ("authorization", "Bearer ", body)
+            }
+            SearchToolProvider::Firecrawl => {
+                assert_eq!(date("/tbs"), "cdr:9,cd_min:99/99/9999,cd_max:99/99/9999");
+                let body = json!({
+                    "query": "rust", "limit": 2, "includeDomains": ["example.com"], "tbs": null,
+                });
+                ("authorization", "Bearer ", body)
+            }
+            SearchToolProvider::Parallel => {
+                assert_eq!(
+                    date("/advanced_settings/source_policy/after_date"),
+                    "9999-99-99"
+                );
+                let body = json!({
+                    "search_queries": ["rust"],
+                    "advanced_settings": {
+                        "max_results": 2,
+                        "source_policy": { "include_domains": ["example.com"], "after_date": null },
+                    },
+                });
+                ("x-api-key", "", body)
+            }
+            SearchToolProvider::Perplexity => {
+                assert_eq!(date("/search_after_date_filter"), "99/99/9999");
+                let body = json!({
+                    "query": "rust", "max_results": 2, "search_domain_filter": ["example.com"],
+                    "search_after_date_filter": null,
+                });
+                ("authorization", "Bearer ", body)
+            }
+            SearchToolProvider::Tinyfish => {
+                assert_eq!(date("/after_date"), "9999-99-99");
+                let body = json!({
+                    "query": "rust", "include_domains": "example.com",
+                    "exclude_domains": "bad.example.com", "after_date": null,
+                });
+                ("x-api-key", "", body)
+            }
+            SearchToolProvider::Brave => {
+                assert_eq!(date("/freshness"), "9999-99-99to9999-99-99");
+                let body = json!({
+                    "q": "rust site:example.com -site:bad.example.com", "count": "2",
+                    "freshness": null,
+                });
+                ("x-subscription-token", "", body)
+            }
+            SearchToolProvider::Searxng => {
+                let body = json!({
+                    "q": "rust site:example.com -site:bad.example.com", "format": "json",
+                    "time_range": "month",
+                });
+                ("authorization", "Bearer ", body)
+            }
+        };
+        assert_eq!(body, expected, "{provider:?}");
+        assert_eq!(
+            headers[key],
+            format!("{name}{SEARCH_KEY_MARKER}"),
+            "{provider:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn blocked_domains_reach_the_providers_that_take_one_list() {
+    for (provider, pointer, expected) in [
+        (
+            SearchToolProvider::Firecrawl,
+            "/excludeDomains",
+            json!(["bad.com"]),
+        ),
+        (
+            SearchToolProvider::Parallel,
+            "/advanced_settings/source_policy/exclude_domains",
+            json!(["bad.com"]),
+        ),
+        (
+            SearchToolProvider::Perplexity,
+            "/search_domain_filter",
+            json!(["-bad.com"]),
+        ),
+    ] {
+        let answer = answer_of(provider, "https://example.com/").to_string();
+        let (endpoint, _, sent) = recording_provider(answer).await;
+        let asked = json!({ "query": "rust", "blockedDomains": ["bad.com"] });
+        ask(vec![target_at(provider, endpoint)], asked)
+            .await
+            .unwrap();
+        let (body, _) = sent.lock().unwrap().pop().unwrap();
+        assert_eq!(body.pointer(pointer), Some(&expected), "{provider:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_ignored_filter_or_another_shape_is_an_error_and_the_pool_goes_on() {
+    let good = SearchToolProvider::Exa;
+    for provider in PROVIDERS {
+        let elsewhere = answer_of(provider, "https://notexample.com/").to_string();
+        for body in [
+            elsewhere,
+            json!({ "results": {}, "data": [], "web": [] }).to_string(),
+        ] {
+            let asked = json!({ "query": "rust", "allowedDomains": ["example.com"] });
+            let (bad, hits) = mock_provider(body).await;
+            let alone = ask(vec![target_at(provider, bad.clone())], asked.clone()).await;
+            assert!(alone.is_err(), "{provider:?}: {alone:?}");
+
+            let next = answer_of(good, "https://example.com/").to_string();
+            let (next, _) = mock_provider(next).await;
+            let pool = vec![target_at(provider, bad), target_at(good, next)];
+            let found = ask(pool, asked).await.unwrap();
+            assert_eq!(found["results"][0]["url"], "https://example.com/");
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_filter_that_a_provider_cannot_take_is_refused_before_a_request() {
+    let provider = SearchToolProvider::Searxng;
+    let answer = answer_of(provider, "https://example.com/").to_string();
+    let (endpoint, hits) = mock_provider(answer).await;
+    for asked in [
+        json!({ "query": "rust", "recencyDays": 7 }),
+        json!({ "query": "rust", "allowedDomains": ["a.com OR site:b.com"] }),
+        json!({ "query": "rust", "blockedDomains": ["-a.com"] }),
+    ] {
+        let refused = ask(vec![target_at(provider, endpoint.clone())], asked).await;
+        assert!(refused.is_err());
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
