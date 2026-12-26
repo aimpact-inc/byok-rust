@@ -126,7 +126,7 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 
 依赖：B-1 现在就能做。M3-1 → B-2 → B-3 和 B-4。B-3 还要 M2-5 和 M3-5。
 
-完成标准：AiphaBee 产品代码用到的 78 个名字逐个有对应，或者写明不再需要；关掉 Bot 协作编译，`byok-host` 的公开接口不变。
+完成标准：AiphaBee 产品代码用到的 [78 个名字](research/2026-12-27-aiphabee-bot-surface.md)逐个有对应，或者写明不再需要；关掉 Bot 协作编译，`byok-host` 的公开接口不变。
 
 ## M4 下游切换
 
