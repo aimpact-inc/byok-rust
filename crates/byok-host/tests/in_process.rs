@@ -941,6 +941,21 @@ impl Control for ChildControl {
 }
 
 fn assert_no_listening_tcp_sockets() {
+    #[cfg(windows)]
+    {
+        let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; @(Get-NetTCPConnection | Where-Object { $_.State -eq 'Listen' -and $_.OwningProcess -eq [int]$env:BYOK_TEST_PID }).Count"])
+        .env("BYOK_TEST_PID", std::process::id().to_string())
+        .output().expect("inspect TCP listeners");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let listeners = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(listeners.trim(), "0", "unexpected listening TCP sockets");
+    }
     #[cfg(target_os = "macos")]
     {
         let pid = std::process::id().to_string();
