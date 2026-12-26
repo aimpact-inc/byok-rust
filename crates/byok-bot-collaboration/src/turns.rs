@@ -63,6 +63,17 @@ const LATER_MS: u64 = 60 * 60 * 1000;
 /// What a product decides about its Bots.
 #[async_trait]
 pub trait Product: Send + Sync {
+    /// Select a scheduled dream's template and optional completed history together. `after`
+    /// is the last turn covered by a successful dream, not the last one offered.
+    async fn dream_placement(
+        &self,
+        tenant: &TenantId,
+        thread: &Thread,
+        _after: Option<&TurnId>,
+    ) -> Result<crate::dream::DreamPlacement, StoreError> {
+        self.place(tenant, thread).await.map(Into::into)
+    }
+
     /// Called before publishing a successful coordinated main-thread answer. Products with
     /// mutable assignments return their conditional writes or withhold the answer. No external
     /// effects here: a write conflict repeats this decision against the latest assignment.
@@ -1011,7 +1022,7 @@ impl Turns {
             self.bots.execute(tenant, &call, now).await?;
             Ok(Waits::No)
         };
-        let Some(request) = context
+        let Some(mut request) = context
             .request
             .clone()
             .filter(|_| turn.images().next().is_none())
@@ -1019,7 +1030,20 @@ impl Turns {
             let reason = "this version of the Host cannot give this request to an agent";
             return block(reason.into(), Vec::new()).await;
         };
-        let place = match self.product.place(tenant, &thread).await? {
+        let (placement, dream) = if turn.is_dream() {
+            crate::dream::placement(
+                &*self.product,
+                store,
+                tenant,
+                &thread,
+                &turn.id,
+                &mut request,
+            )
+            .await?
+        } else {
+            (self.product.place(tenant, &thread).await?, None)
+        };
+        let place = match placement {
             Placed::At(place) => *place,
             Placed::Nowhere { reason, basis } => return block(reason, basis).await,
         };
@@ -1096,7 +1120,9 @@ impl Turns {
             limits: place.limits,
             wait: place.wait,
             basis,
-            beside: vec![change(&told, revision)?],
+            beside: std::iter::once(change(&told, revision)?)
+                .chain(dream)
+                .collect(),
         };
         // Trying again would not help, so the owner has to know.
         let unfit = Mutex::new(None);

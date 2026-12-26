@@ -35,7 +35,7 @@ pub const CONTRACT: &str = "bot-turn-outcome.v4";
 /// Earlier turns that a new session of an old thread reads.
 pub const HISTORY_TURNS: usize = 12;
 /// The space for all of them, and for one text among them.
-const HISTORY_BYTES: usize = 40 * 1024;
+pub(crate) const HISTORY_BYTES: usize = 40 * 1024;
 const HISTORY_TEXT_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
