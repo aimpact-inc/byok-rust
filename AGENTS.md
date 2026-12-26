@@ -21,6 +21,10 @@ byok SDK 的 Rust 版，重写 TypeScript 版 `aimpact-inc/byok-sdk`。完成后
 8. 新 crate 先在 `architecture.toml` 从 `planned` 改成 `active`。清单之外的 crate 要先有 ADR。
 9. TS 版的实现只当行为的证据，不当结构的范本。写得不好的地方在这里直接改好，把原来的问题、新的做法和理由记进 [TS 版基线](docs/research/2026-12-23-ts-baseline.md)，TS 版重整时照用。会改变用户看到的行为或 wire v9 的，先问 owner。移植一条规则时，在 PR 里写出它在 TS 版的 `file:line` 和它保护的东西；说不出保护什么的规则不移植。
 
+## TypeScript 阶段 E 的 API 冻结
+
+从 [#270](https://github.com/aimpact-inc/byok-rust/issues/270) 的 API 冻结标签创建起，到 [byok-sdk 阶段 E](https://github.com/aimpact-inc/byok-sdk/issues/3526) 合入其 `main` 为止，修改 Rust 公开 API 前，先在 [byok-sdk#3499](https://github.com/aimpact-inc/byok-sdk/issues/3499) 留言说明受影响的 Rust 路径和 TS 名称映射。冻结基线取自 [byok-sdk#3510](https://github.com/aimpact-inc/byok-sdk/issues/3510) 记录的标签提交及其 `api.tsv`。
+
 ## 测试
 
 - 状态规则用穷举，不用举例。
