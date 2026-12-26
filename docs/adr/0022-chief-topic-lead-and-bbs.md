@@ -1,6 +1,6 @@
 # ADR-0022 可选 `Chief Role`、`Topic Lead` 直接交付与有界 BBS 态势投影
 
-状态：提案（对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P4`，待 owner 批准后实施）。
+状态：已批准（owner，2026-12-26）。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P4`，由产品仓实现，本仓只提供配套接口。
 
 遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向与 [ADR-0006](0006-sdk-and-product-boundary.md)、[ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0020](0020-chief-outbox-routing-and-memory.md)、[ADR-0021](0021-unified-outbox-and-working-state.md)。
 

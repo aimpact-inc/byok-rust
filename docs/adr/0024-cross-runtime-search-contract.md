@@ -1,6 +1,6 @@
 # ADR-0024 跨 Runtime 统一搜索能力契约与合规四通道
 
-状态：提案（对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P7`，待 owner 批准后实施）。
+状态：已批准（owner，2026-12-26），代码已合入，通道 ② 尚未用真实账号验证。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P7`。
 
 **取代关系**：本 ADR **明确取代** [ADR-0012](0012-placement-of-remaining-features.md) 第 43 行“网页搜索由产品提供 MCP 工具集、SDK 不带默认搜索能力”的早期划分，以反映 PR #302 已将 `byok_runtime::{WebSearch, SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, SearchPoolStrategy, SearcherModel, MagpieSearch, SearchFallback, SearchKeys}`（`crates/byok-runtime/src/lib.rs:462-700`）与 `crates/byok-device/src/search.rs` 纳入 SDK 的事实。反向回链已同步补至 [ADR-0012](0012-placement-of-remaining-features.md) 第 43 行（遵循 `AGENTS.md` 权威规则）。
 
@@ -109,6 +109,8 @@ pub struct SearchProvenance {
 
    HTTP 状态码本身不能证明能力缺失。候选必须重新通过 `SearchPolicy`、用户授权和 [ADR-0023](0023-work-class-and-weekly-pace-routing.md) §4.3 的适用费用检查，保持查询、域名、时效、结果数和引用要求。取消、额度不足或没有符合要求的候选时停止。记录实际通道、费用属性和脱敏后的改道原因。
 4. **零 Token 泄露与 `pi-runtime` `Mode::Host` 桥接**：本机网关与 `pi-runtime` 只接收结构化检索结果与 `SearchProvenance`，绝不接触 ChatGPT access/refresh token 字节；`pi-runtime` 自身仍保持 `subscription = false`。内置 `pi-runtime` 通过其已有的 `Host search`（`"fallback": {"type": "host"}`，`pi-runtime/src/external_tools.rs:285`）配合 `byok-runtime` 新增 `SearchFallback::Host`（`crates/byok-runtime/src/lib.rs:599-603`）接入本通道，既由 `pi-runtime` 合法持有保留名 `web_search`（`web_fetch.rs:43`）与 `sources` 引用账本，又保持 `pi-runtime` 100% 零 OAuth；过滤参数 `count / allowedDomains / blockedDomains / recencyDays` 的 `Mode::Host` 暴露与透传见 [pi-runtime#41](https://github.com/aimpact-inc/pi-runtime/issues/41)（补齐 `pi-runtime/src/search/tools.rs:38-57`）。TS 凭据来源的迁移按 [M5](../plan.md) 单独验收。
+5. **快路径的请求**与 Codex 自己的 `web.run` 相同（`codex-rs/codex-api/src/endpoint/search.rs`）：`id`、`model`、`commands.search_query`、`settings` 和 `max_output_tokens`。`model` 必填，SDK 不写死名字，先取 `CODEX_HOME/config.toml` 里用户选的，再取 `models_cache.json` 里 Codex 会首先列出的。两处都没有时不发请求，按能力缺失处理。端点没有结果数字段，`count` 在本地截取引用。
+6. **CLI 能保留的过滤条件**只有 `allowedDomains`（`tools.web_search.allowed_domains`）和 `count`。带 `blockedDomains` 或 `recencyDays` 的查询不交给 CLI，返回能力错误。
 
 #### 通道 ③ 细则：向非 `pi` Runtime 暴露只读工具
 
@@ -116,6 +118,7 @@ pub struct SearchProvenance {
 2. 由 `byok-device` 本地网关挂载只读工具（`only_reads: true`、`is_harmless: true`，遵循 `web_fetch.rs:43` 避开 `web_read` / `web_search` 保留名，如 `byok_web_search`），使 `descriptor.mcp_servers == true` 但无原生检索的非 `pi` runtime 同样可使用搜索池，且 Key 字节不出设备网关进程（`I9`）。
 3. **与 `host_approves` / `ToolGate` 协同**：现有 `runtimes.rs:210-213` 在 `host_approves == true` 时跳过 `resolve_search`；改为允许只读搜索池挂载到网关并受 `ToolGate`（`ADR-0019`）正常策略控制，不再因 `host_approves == true` 悄悄剥夺搜索能力。若某 runtime 自身不支持工具也不支持原生检索，按 `I11` 明确拒绝 `SearchRoute::Tool`。
 4. 现有 `SearchFallback::Magpie`（`byok-runtime/src/lib.rs:599-603`、`search.rs:592-615`）保持可选本机 loopback（`127.0.0.1`）附加回退，不构成第 5 条 OAuth 通道。
+5. 每家服务商的请求字段、认证头和返回结构按其文档分别适配（`crates/byok-device/src/search/adapter.rs`）。无法保留的过滤条件在发送前拒绝，由池中下一家继续。返回后再按域名核对一次。结构不符是错误，不当作零条结果。SearXNG 的时效只接受 1、30 和 365 天，且只对支持它的引擎有效。
 
 #### 通道 ④ 细则：`pi-runtime` 显式 API-Key 小模型代搜
 
