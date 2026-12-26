@@ -626,6 +626,53 @@ async fn passes_the_checks_of_a_driver() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn the_gate_decides_on_the_repaired_edit() {
+    let rig = Rig::new();
+    let (gate, questions) = gate();
+    let mut launch = rig.launch();
+    launch.tool_gate = Some(gate);
+    let note = rig.stage.path("workspace/note");
+    fs::write(&note, "old\n").unwrap();
+    let mut session = rig.open(launch).await.unwrap();
+    let raw = json!({"path":"note", "oldText":"old", "newText":"new"});
+    let expected = json!({"path":"note","edits":[{"oldText":"old","newText":"new"}]});
+    for allow in [false, true] {
+        session
+            .control
+            .prompt(format!("[[use edit {raw}]]").into())
+            .await
+            .unwrap();
+        let (call, answer) = tokio::select! {
+            question = question(&questions) => question,
+            done = turn(&mut session.events) => panic!("no approval request: {done:?}"),
+        };
+        assert_eq!(call.name, "edit");
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.arguments).unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(&note).unwrap(), b"old\n");
+        answer
+            .send(if allow {
+                Verdict::Allow
+            } else {
+                Verdict::Deny {
+                    reason: "denied".into(),
+                }
+            })
+            .unwrap();
+        let (_, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert_eq!(
+            fs::read(&note).unwrap(),
+            if allow { b"new\n" } else { b"old\n" }
+        );
+    }
+    session.control.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
     let rig = Rig::new();
     let host = Host::start(&rig, plain(), Some("the host says 4711"));
