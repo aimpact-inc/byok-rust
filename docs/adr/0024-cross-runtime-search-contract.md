@@ -97,7 +97,7 @@ pub struct SearchProvenance {
 
 1. **为什么合规**：OpenAI 官方允许第三方 Coding Agent 使用 ChatGPT OAuth 且开源了 `codex-rs`。本通道严格复用 `oar` 托管的隔离 `CODEX_HOME`，不建立第二套 OAuth 登录器或独立 refresh token 存储，避免旋转 Refresh Token 双端互踢（`refresh_token_reused`）。
 2. **串行化刷新保护**：`byok-worker` 针对每个 `CODEX_HOME` 路径持有单飞锁（mutex / 文件锁），确保并发委派与正常 `codex` 会话不并发刷新同一份凭据。
-3. **按失败原因处理**。原生检索受委派许可、账号、数据去向、过滤条件、预算和费用约束。下表同时适用于首次调用和后续候选。每次实际发送计入调用上限。
+3. **按失败原因处理**。原生检索受委派许可、账号、数据去向、过滤条件、调用次数和渠道授权约束。下表同时适用于首次调用和后续候选。每次实际发送计入调用上限。
 
    | 结果 | 处理 |
    | --- | --- |
@@ -118,13 +118,13 @@ pub struct SearchProvenance {
 2. 由 `byok-device` 本地网关挂载只读工具（`only_reads: true`、`is_harmless: true`，遵循 `web_fetch.rs:43` 避开 `web_read` / `web_search` 保留名，如 `byok_web_search`），使 `descriptor.mcp_servers == true` 但无原生检索的非 `pi` runtime 同样可使用搜索池，且 Key 字节不出设备网关进程（`I9`）。
 3. **与 `host_approves` / `ToolGate` 协同**：现有 `runtimes.rs:210-213` 在 `host_approves == true` 时跳过 `resolve_search`；改为允许只读搜索池挂载到网关并受 `ToolGate`（`ADR-0019`）正常策略控制，不再因 `host_approves == true` 悄悄剥夺搜索能力。若某 runtime 自身不支持工具也不支持原生检索，按 `I11` 明确拒绝 `SearchRoute::Tool`。
 4. 现有 `SearchFallback::Magpie`（`byok-runtime/src/lib.rs:599-603`、`search.rs:592-615`）保持可选本机 loopback（`127.0.0.1`）附加回退，不构成第 5 条 OAuth 通道。
-5. 搜索 API 的 key 由用户自己提供，余额和花费上限由用户在供应商后台管理，SDK 不设预算。用户填了某家的 key，就是允许调用它：产品接线时向 `search_tool` 传 `allow_extra_fee = true`，不再另问一次。这不改变 §3.3：订阅通道（①、②）仍不得静默改走 ③/④。
+5. 搜索 API 的 key 由用户自己提供，余额和花费上限由用户在供应商后台管理，SDK 不查询供应商余额，也不为各渠道分配金额。用户配置的搜索池遇到 HTTP 402 或 429 时，按选择顺序尝试下一家已授权且能保留过滤条件的服务。用户填了某家的 key，就是允许调用它：产品接线时向 `search_tool` 传 `allow_extra_fee = true`，不再另问一次。这不改变 §3.3：订阅通道（①、②）仍不得静默改走 ③/④。
 6. 每家服务商的请求字段、认证头和返回结构按其文档分别适配（`crates/byok-device/src/search/adapter.rs`）。无法保留的过滤条件在发送前拒绝，由池中下一家继续。返回后再按域名核对一次。结构不符是错误，不当作零条结果。SearXNG 的时效只接受 1、30 和 365 天，且只对支持它的引擎有效。
 
 #### 通道 ④ 细则：`pi-runtime` 显式 API-Key 小模型代搜
 
 - 仅当目标槽位绑定 `Access::Api`（含独立 API Key 发放的 Coding Plan）或 `local: true` 的 `Access::Local` 时放行；任何试图绑定 OAuth 凭据或未配置 `vendor` / `model` 的请求均 fail-closed 拒绝（`search.rs:563-591`）。
-- 每次调用受 `max_calls`、`max_tokens`（`64..=8192`）与 `SearchPolicy.max_searches` 双重封顶，防止失控递归搜索烧光预算。
+- 每次调用受 `max_calls`、`max_tokens`（`64..=8192`）与 `SearchPolicy.max_searches` 双重封顶，限制单次任务内的递归调用和输出量。
 
 ### 3.3 明确禁止清单
 
@@ -149,9 +149,9 @@ pub struct SearchProvenance {
    - 断言 `pi.rs` 的 `Descriptor.subscription == false`，拒绝向 `Access::Api` 槽位注入 OAuth 凭据；
    - 断言通道 ② 响应结构、日志与网关 IPC 帧中不包含任何 Token 字节（`I9`）。
 2. **通道 ② 降级链测试（真实或本地 mock HTTP + CLI harness）**：
-   - 确认能力缺失且授权、预算和过滤能力满足时，CLI 只调用一次，检验全部过滤条件与 `SearchProvenance`。仅返回 404、400、422、401、403、429、超时或无效响应时，其他通道调用数为零。429 另验冷却范围。
+   - 确认能力缺失且授权、调用次数和过滤能力满足时，CLI 只调用一次，检验全部过滤条件与 `SearchProvenance`。仅返回 404、400、422、401、403、429、超时或无效响应时，其他通道调用数为零。429 另验冷却范围。
    - CLI 确认能力缺失且 `allow_extra_fee == false` 时返回不可用，③/④ 调用数为零。
-   - 即使允许额外费用，未授权的通道、无法保持过滤条件或超预算的候选调用数仍为零。成功时核对实际来源和费用标记。
+   - 即使允许额外费用，未授权的通道、无法保持过滤条件或超过调用次数上限的候选调用数仍为零。成功时核对实际来源和费用标记。
    - 并发 2 次通道 ② 委派共用同一 `CODEX_HOME` 时按单飞锁串行化刷新。
 3. **通道 ③ 跨 Runtime 与安全测试**：
    - 构造无原生搜索但 `mcp_servers: true` 的测试 runtime，验证可调用只读 HTTP 搜索池工具且 Key 不出现在子进程环境或输出；
@@ -174,5 +174,5 @@ pub struct SearchProvenance {
 ## 7. 代价与限制
 
 - 未登录 ChatGPT 账号且未启用原生检索的 `pi-runtime`，在放弃 Claude / Antigravity 跨进程 OAuth 代搜后，必须依赖用户自配的 HTTP Search API 池（通道 ③）或显式 API-Key 小模型代搜（通道 ④）。
-- 能力缺失时改用已授权的 CLI 可能增加模型调用。结果未知时保留错误和预算占用，避免重复提交。
+- 能力缺失时改用已授权的 CLI 可能增加模型调用。结果未知时保留错误和已使用的调用次数，避免重复提交。
 - 扩展 `byok-runtime` 的 `SearchCapability` 与调整 `runtimes.rs` `host_approves` 行为属于公开契约演进，实施 PR 需同步更新 `api.tsv`。

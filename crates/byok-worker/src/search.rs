@@ -11,9 +11,9 @@
 //!   and malformed responses return a structured [`SearchDelegateError`] with zero fallback calls.
 //! - `429` records a per-`CODEX_HOME` cooldown deadline (`Retry-After` seconds or bounded fallback).
 //! - Degradation to `oar` `codex` CLI read-only `web_search` runs strictly on explicit
-//!   [`SearchDelegateError::CapabilityUnsupported`] when filters and call budget permit.
+//!   [`SearchDelegateError::CapabilityUnsupported`] when filters and call count permit.
 //! - Degradation to optional metered fallback runs strictly when CLI also returns
-//!   `CapabilityUnsupported`, `allow_extra_fee == true`, filters match, and budget remains.
+//!   `CapabilityUnsupported`, `allow_extra_fee == true`, filters match, and the call limit permits.
 
 use async_trait::async_trait;
 use byok_runtime::{
@@ -57,7 +57,7 @@ pub(crate) enum SearchDelegateError {
     AuthDenied(&'static str),
     RateLimited { retry_after_ms: Option<u64> },
     UpstreamError(&'static str),
-    BudgetExhausted,
+    CallLimitReached,
     Unavailable(&'static str),
 }
 
@@ -90,7 +90,7 @@ impl std::fmt::Display for SearchDelegateError {
             Self::UpstreamError(reason) => {
                 write!(f, "delegated native search upstream error: {reason}")
             }
-            Self::BudgetExhausted => f.write_str("delegated native search call budget exhausted"),
+            Self::CallLimitReached => f.write_str("delegated native search call limit reached"),
             Self::Unavailable(reason) => {
                 write!(f, "delegated native search is unavailable: {reason}")
             }
@@ -159,7 +159,7 @@ pub(crate) trait CliFallback: Send + Sync {
 }
 
 /// Optional metered fallback (Channel 3 or Channel 4), invoked strictly when CLI also reports
-/// `CapabilityUnsupported`, `allow_extra_fee == true`, filters match, and budget remains.
+/// `CapabilityUnsupported`, `allow_extra_fee == true`, filters match, and the call limit permits.
 #[async_trait]
 pub(crate) trait MeteredFallback: Send + Sync {
     fn supports_query(&self, _query: &SearchQuery) -> bool {
@@ -368,7 +368,7 @@ pub(crate) async fn execute_delegated_search(
         ));
     }
     if calls_used >= cfg.max_calls {
-        return Err(SearchDelegateError::BudgetExhausted);
+        return Err(SearchDelegateError::CallLimitReached);
     }
     calls_used += 1;
     let cli_result = {
@@ -394,7 +394,7 @@ pub(crate) async fn execute_delegated_search(
                 return Err(SearchDelegateError::CapabilityUnsupported(cli_reason));
             }
             if calls_used >= cfg.max_calls {
-                return Err(SearchDelegateError::BudgetExhausted);
+                return Err(SearchDelegateError::CallLimitReached);
             }
             let Some(metered) = metered else {
                 return Err(SearchDelegateError::Unavailable("metered_fallback_missing"));
@@ -448,7 +448,7 @@ async fn fast_path_search(
         .build()
         .map_err(|_| SearchDelegateError::UpstreamError("http_client_error"))?;
     if *calls_used >= cfg.max_calls {
-        return Err(SearchDelegateError::BudgetExhausted);
+        return Err(SearchDelegateError::CallLimitReached);
     }
     *calls_used += 1;
     let auth_header = Zeroizing::new(format!("Bearer {}", auth.access_token.as_str()));
@@ -1168,7 +1168,7 @@ mod tests {
         );
         cfg.fast_path_enabled = false;
 
-        // CLI succeeds when fast-path explicitly unsupported and filters/budget match.
+        // CLI succeeds when fast-path explicitly unsupported and filters and call limit match.
         let cli_ok = StubCli {
             calls: AtomicUsize::new(0),
             result: Ok(SearchResponse {
@@ -1252,16 +1252,15 @@ mod tests {
         );
         assert_eq!(metered_no_filters.calls.load(Ordering::SeqCst), 0);
 
-        // Exhausted call budget stops metered fallback.
+        // Reaching the call limit stops metered fallback.
         cfg.max_calls = 1;
         assert_eq!(
             execute_delegated_search(&cfg, &cli_query(), &cli_skip, Some(&metered)).await,
-            Err(SearchDelegateError::BudgetExhausted)
+            Err(SearchDelegateError::CallLimitReached)
         );
         assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
 
-        // When CLI also reports CapabilityUnsupported, allow_extra_fee == true, filters match, and
-        // budget remains, metered fallback runs once and marks extra_fee_possible = true.
+        // An authorized fallback within the call limit runs once and reports its fee class.
         cfg.max_calls = 2;
         let response = execute_delegated_search(&cfg, &cli_query(), &cli_skip, Some(&metered))
             .await

@@ -107,6 +107,10 @@ async fn mock_provider(body: String) -> (String, Arc<AtomicUsize>) {
 }
 
 async fn recording_provider(body: String) -> (String, Arc<AtomicUsize>, Sent) {
+    provider_response(StatusCode::OK, body).await
+}
+
+async fn provider_response(status: StatusCode, body: String) -> (String, Arc<AtomicUsize>, Sent) {
     let sent = Sent::default();
     let sent_task = sent.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -140,7 +144,7 @@ async fn recording_provider(body: String) -> (String, Arc<AtomicUsize>, Sent) {
                         sent.lock().unwrap().push((asked, headers));
                         Ok::<_, Infallible>(
                             Response::builder()
-                                .status(StatusCode::OK)
+                                .status(status)
                                 .header("content-type", "application/json")
                                 .body(Full::new(Bytes::from(body)))
                                 .unwrap(),
@@ -644,6 +648,32 @@ async fn an_ignored_filter_or_another_shape_is_an_error_and_the_pool_goes_on() {
             assert_eq!(found["results"][0]["url"], "https://example.com/");
             assert_eq!(hits.load(Ordering::SeqCst), 2);
         }
+    }
+}
+
+#[tokio::test]
+async fn a_provider_reporting_exhaustion_or_throttling_yields_to_the_next_configured_channel() {
+    for status in [StatusCode::PAYMENT_REQUIRED, StatusCode::TOO_MANY_REQUESTS] {
+        let (first, first_hits, _) = provider_response(status, String::new()).await;
+        let next = SearchToolProvider::Exa;
+        let (second, second_hits, requests) =
+            recording_provider(answer_of(next, "https://example.com/").to_string()).await;
+        let result = ask(
+            vec![
+                target_at(SearchToolProvider::Tavily, first),
+                target_at(next, second),
+            ],
+            json!({"query":"rust","allowedDomains":["example.com"]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["results"][0]["url"], "https://example.com/");
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            requests.lock().unwrap()[0].0["includeDomains"],
+            json!(["example.com"])
+        );
     }
 }
 

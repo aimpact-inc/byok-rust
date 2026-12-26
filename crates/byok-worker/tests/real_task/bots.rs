@@ -332,7 +332,13 @@ pub async fn a_bot_works_and_stops(agent: Agent) {
     assert!(round.failed.is_empty(), "{:?}", round.failed);
     // The Host does nothing more for it.
     let device = &bots.scene.device;
-    let are_gone = async || bots.processes().is_empty();
+    // A zombie loses the command line matched by pgrep before its parent reaps the PID.
+    let are_gone = async || {
+        bots.processes().is_empty()
+            && processes
+                .iter()
+                .all(|pid| real::processes::args_and_env(pid).is_empty())
+    };
     device.until("no agent is left", are_gone).await;
     for process in processes {
         let left = real::processes::args_and_env(&process);
