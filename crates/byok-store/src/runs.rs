@@ -473,6 +473,19 @@ pub async fn forget(
     keep: Keep,
     now: u64,
 ) -> Result<(), StoreError> {
+    forget_with_attempt_rows(store, tenant, run, keep, now, &[]).await
+}
+
+/// Like [`forget`], including extension rows keyed by attempt id. Clear the content
+/// without reusing its revision. The caller supplies the areas that belong to the run.
+pub async fn forget_with_attempt_rows(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    run: &RunId,
+    keep: Keep,
+    now: u64,
+    areas: &[&str],
+) -> Result<(), StoreError> {
     for _ in 0..MAX_CONFLICTS {
         let Some(stored) = store.load_run(tenant, run).await? else {
             return Ok(());
@@ -483,7 +496,21 @@ pub async fn forget(
         let Some(next) = stored.forget(digest(&content)?, keep, now) else {
             return Ok(());
         };
-        let rows = blob_rows::release(store, tenant, run, now).await?;
+        let mut rows = blob_rows::release(store, tenant, run, now).await?;
+        for area in areas {
+            for attempt in stored.attempts() {
+                if let Some(row) = store.load_row(tenant, area, attempt.as_str()).await?
+                    && !row.value.is_empty()
+                {
+                    rows.push(RowChange {
+                        area: (*area).into(),
+                        key: attempt.to_string(),
+                        expected: Some(row.revision),
+                        ..RowChange::default()
+                    });
+                }
+            }
+        }
         match store.forget_run(tenant, &next, &rows).await {
             Err(StoreError::Conflict) => {}
             written => return written,

@@ -12,7 +12,13 @@
 
 pub(crate) mod approvals;
 mod artifacts;
+mod consumers;
 pub(crate) mod homes;
+pub(crate) mod messages;
+pub use consumers::{LateServerConsumers, ServerConsumers};
+pub use messages::{
+    AgentMessageConsumer, AgentMessageDecision, AgentMessageInput, TaskAgentMessage,
+};
 pub(crate) mod preparations;
 mod readers;
 mod work;
@@ -199,6 +205,7 @@ pub struct Runs {
     pub(crate) store: Arc<dyn RunStore>,
     pub(crate) blobs: Arc<dyn BlobStore>,
     follower: Arc<dyn Follower>,
+    consumer: Option<Arc<dyn AgentMessageConsumer>>,
 }
 
 impl fmt::Debug for Runs {
@@ -277,6 +284,11 @@ impl<J: Join> runs::Join for Together<'_, J> {
                 closed_added,
             )?;
             joined.rows.push(closed_row);
+        }
+        if let Some(attempt) = &change.attempt
+            && let Some(row) = self.runs.close_messages(self.tenant, attempt).await?
+        {
+            joined.rows.push(row);
         }
         readers.finish(&mut joined);
         Ok(joined)
@@ -542,6 +554,7 @@ impl Runs {
             store,
             blobs,
             follower,
+            consumer: None,
         }
     }
 
@@ -667,6 +680,19 @@ impl Runs {
         said: Option<&Payload>,
         now: u64,
     ) -> Result<Applied, RunError> {
+        if matches!(
+            &command,
+            attempt::Command::Settle {
+                report: attempt::Report::Completed { .. },
+                ..
+            }
+        ) && let Some(offer) = self.offer(tenant, attempt).await?
+            && !self
+                .accepts_completion(tenant, attempt, &offer, said)
+                .await?
+        {
+            return Err(StoreError::Conflict.into());
+        }
         let step = runs::Step::Report(attempt.clone(), command);
         let applied = self.take(tenant, &step, None, said, now, &Alone).await;
         applied.map_err(unrefused)
@@ -733,7 +759,15 @@ impl Runs {
         let next = ended.last().filter(|_| is_full).cloned();
         let mut failed = Vec::new();
         for due in ended {
-            let done = runs::forget(&*self.store, &due.tenant, &due.run, keep, now).await;
+            let done = runs::forget_with_attempt_rows(
+                &*self.store,
+                &due.tenant,
+                &due.run,
+                keep,
+                now,
+                &[messages::AREA],
+            )
+            .await;
             if let Err(error) = done {
                 failed.push((due, error));
             }

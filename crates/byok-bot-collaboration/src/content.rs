@@ -116,6 +116,7 @@ pub struct FrozenOpening<'a> {
     opening: &'a Opening,
     schema: ResultSchema,
     pub(crate) actions: std::borrow::Cow<'a, [Proposable]>,
+    pub(crate) message_egress: Option<byok_wire::v9::offer::MessageEgress>,
 }
 
 impl Opening {
@@ -128,6 +129,7 @@ impl Opening {
         };
         let schema = schema::of(self.role, &actions, policy)?;
         Ok(FrozenOpening {
+            message_egress: None,
             opening: self,
             schema,
             actions,
@@ -226,7 +228,7 @@ impl FrozenOpening<'_> {
             }),
             limits: None,
             egress_policy: Some(envelope.egress.clone()),
-            message_egress: None,
+            message_egress: self.message_egress.clone(),
         };
         Ok(Offer::Plain(Checked::new(PlainOffer {
             instruction: Some(Instruction::Text(instruction)),
