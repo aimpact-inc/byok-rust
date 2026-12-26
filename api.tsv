@@ -1160,8 +1160,8 @@ byok-bot-collaboration	byok_bot_collaboration::rules::PlanConflict::expected_rev
 byok-bot-collaboration	byok_bot_collaboration::rules::PlanConflict::path	field	path	pub byok_bot_collaboration::rules::PlanConflict::path: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::PlanConflict::reason	field	reason	pub byok_bot_collaboration::rules::PlanConflict::reason: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::PromotionConfirmation	struct	PromotionConfirmation	pub struct byok_bot_collaboration::rules::PromotionConfirmation	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::PromotionConfirmation::anchor	field	anchor	pub byok_bot_collaboration::rules::PromotionConfirmation::anchor: byok_bot_collaboration::rules::memory::MemoryOriginAnchor	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::PromotionConfirmation::by	field	by	pub byok_bot_collaboration::rules::PromotionConfirmation::by: byok_bot_collaboration::PersonId	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::PromotionConfirmation::message_sha256	field	message_sha256	pub byok_bot_collaboration::rules::PromotionConfirmation::message_sha256: [u8; 32]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::PromotionConfirmation::partition	field	partition	pub byok_bot_collaboration::rules::PromotionConfirmation::partition: byok_bot_collaboration::rules::memory::MemoryPartition	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::PromotionConfirmation::text_sha256	field	text_sha256	pub byok_bot_collaboration::rules::PromotionConfirmation::text_sha256: [u8; 32]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::PromotionDecision	enum	PromotionDecision	pub enum byok_bot_collaboration::rules::PromotionDecision	all	-
@@ -1946,8 +1946,8 @@ byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::label
 byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::notes_prefix	method	notes_prefix	pub fn byok_bot_collaboration::rules::memory::MemoryScope::notes_prefix(&self) -> core::option::Option<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::memory::MemoryScope::project	method	project	pub fn byok_bot_collaboration::rules::memory::MemoryScope::project(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, byok_bot_collaboration::rules::memory::ScopeError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionConfirmation	struct	PromotionConfirmation	pub struct byok_bot_collaboration::rules::memory::PromotionConfirmation	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionConfirmation::anchor	field	anchor	pub byok_bot_collaboration::rules::memory::PromotionConfirmation::anchor: byok_bot_collaboration::rules::memory::MemoryOriginAnchor	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionConfirmation::by	field	by	pub byok_bot_collaboration::rules::memory::PromotionConfirmation::by: byok_bot_collaboration::PersonId	all	-
-byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionConfirmation::message_sha256	field	message_sha256	pub byok_bot_collaboration::rules::memory::PromotionConfirmation::message_sha256: [u8; 32]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionConfirmation::partition	field	partition	pub byok_bot_collaboration::rules::memory::PromotionConfirmation::partition: byok_bot_collaboration::rules::memory::MemoryPartition	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionConfirmation::text_sha256	field	text_sha256	pub byok_bot_collaboration::rules::memory::PromotionConfirmation::text_sha256: [u8; 32]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::memory::PromotionDecision	enum	PromotionDecision	pub enum byok_bot_collaboration::rules::memory::PromotionDecision	all	-

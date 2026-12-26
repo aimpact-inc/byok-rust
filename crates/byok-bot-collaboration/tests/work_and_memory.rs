@@ -1134,8 +1134,7 @@ fn nothing_is_promoted_without_the_confirmation_of_the_owner_for_this_very_entry
         panic!("the owner wrote it");
     };
     messages[0].id = "m2".into();
-    let whole_message =
-        build_owner_anchor(tenant(), bot(), &turn, "m1", 0, message.len()).unwrap();
+    let whole_message = build_owner_anchor(tenant(), bot(), &turn, "m1", 0, message.len()).unwrap();
     let elsewhere_said =
         build_owner_anchor(tenant(), bot(), &other_turn, "m2", start, message.len()).unwrap();
     let scopes = [
