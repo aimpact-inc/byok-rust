@@ -40,7 +40,7 @@ struct World {
     bot: Bot,
     thread: Thread,
     turns: BTreeMap<TurnId, Turn>,
-    ends: BTreeMap<TurnId, Ending>,
+    ends: BTreeMap<TurnId, TurnEnd>,
     roots: BTreeMap<TurnId, Root>,
     /// Of the Bot, of its device and of another device.
     slots: [Slots; 3],
@@ -352,6 +352,7 @@ impl World {
             Step::Fail => ended(Outcome::Failed(Failure::Expired), true),
             Step::Stopped => ended(Outcome::Cancelled, false),
             Step::Cancel(turn) => Command::CancelTurn {
+                end: self.ends.get(turn),
                 roots: &[],
                 thread,
                 turn: turn.clone(),
@@ -484,7 +485,7 @@ impl World {
                         was_claimed.then_some(true)
                     );
                     assert_eq!(serde_json::from_value::<TurnEnd>(json).unwrap(), end);
-                    assert_eq!(next.ends.insert(end.turn, end.ending), None, "{step:?}");
+                    assert_eq!(next.ends.insert(end.turn.clone(), end), None, "{step:?}");
                 }
                 Row::Root(root) => {
                     next.roots.insert(root.id().clone(), root);
@@ -734,9 +735,40 @@ fn walk(start: World, bounds: Bounds) -> BTreeSet<&'static str> {
             Status::Idle(_) => "idle",
         });
         for (now, step) in world.steps(bounds) {
-            let Ok(decision) = world.decide(&step, now) else {
-                continue;
-            };
+            let result = world.decide(&step, now);
+            if let Step::Cancel(id) = &step {
+                let running = world.thread.running().filter(|r| r.turn == *id);
+                let settled = world.ends.get(id);
+                let pending = running.is_some_and(|r| r.cancelling);
+                let decision = result.as_ref().unwrap();
+                let unchanged = matches!(decision, Decision::Unchanged(_));
+                assert_eq!(unchanged, pending || settled.is_some());
+                let (Decision::Commit { reply, .. } | Decision::Unchanged(reply)) = decision;
+                let Reply::Cancel(receipt) = reply else {
+                    panic!("{reply:?}")
+                };
+                assert_eq!(&receipt.turn_id, id);
+                match &receipt.result {
+                    CancelOutcome::Cancelled => assert!(!unchanged),
+                    CancelOutcome::CancelPending => assert!(pending),
+                    CancelOutcome::AlreadySettled { conclusion } => {
+                        let expected = match &settled.unwrap().ending {
+                            Ending::Cancelled => "cancelled",
+                            Ending::Succeeded { .. } => "succeeded",
+                            Ending::Superseded => "superseded",
+                            Ending::Failed {
+                                failure: Failure::Declined,
+                            } => "declined",
+                            Ending::Failed {
+                                failure: Failure::Expired,
+                            } => "expired",
+                            Ending::Failed { .. } => "failed",
+                        };
+                        assert_eq!(conclusion, expected);
+                    }
+                }
+            }
+            let Ok(decision) = result else { continue };
             let next = world.after(&step, decision);
             if settles(&step) {
                 let again = next.decide(&step, now);
@@ -1451,7 +1483,7 @@ fn a_turn_whose_run_did_not_start_runs_once_more() {
         let failed = Ending::Failed {
             failure: Failure::Declined,
         };
-        assert_eq!(ended.ends[&turn("t1")], failed);
+        assert_eq!(ended.ends[&turn("t1")].ending, failed);
         running.session
     };
     let reset = Some(Reset::ResumeFailed);

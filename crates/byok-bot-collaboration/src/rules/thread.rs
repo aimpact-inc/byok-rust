@@ -934,6 +934,19 @@ impl Thread {
         }
     }
 
+    // A stop races the handoff to a continuation. Cancelling it in the queue leaves
+    // last.next intact, so the link alone does not say that work is still active.
+    pub(super) fn cancel_target<'a>(&'a self, turn: &'a TurnId) -> &'a TurnId {
+        self.last()
+            .filter(|last| last.turn == *turn)
+            .and_then(|last| last.next.as_ref())
+            .filter(|id| {
+                self.running().is_some_and(|running| &running.turn == *id)
+                    || self.queue().iter().any(|queued| &queued.turn == *id)
+            })
+            .unwrap_or(turn)
+    }
+
     /// Ends one turn that waits, and leaves the last result as it is. `None` when it does not
     /// wait here.
     pub(super) fn cancel_queued(&mut self, turn: &TurnId, now: u64) -> Option<Row> {

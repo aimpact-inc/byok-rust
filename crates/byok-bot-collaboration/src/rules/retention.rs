@@ -44,7 +44,7 @@ impl Receipt {
     pub fn turn(&self) -> Option<&TurnId> {
         match &self.answer.as_ref()?.reply {
             Reply::Turn(turn) => Some(turn),
-            Reply::Done | Reply::Thread(_) | Reply::Act { .. } => None,
+            Reply::Done | Reply::Thread(_) | Reply::Act { .. } | Reply::Cancel(_) => None,
         }
     }
 

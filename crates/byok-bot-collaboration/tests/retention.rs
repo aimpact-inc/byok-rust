@@ -176,7 +176,22 @@ async fn a_late_repetition_gets_its_answer_for_a_week_and_never_acts_again() {
         assert_eq!(again, Reply::Turn(turn("m1")));
     }
     let end = 2 * WEEK + DAY;
-    request(&bots, "cancel", cancel("m1"), end).await.unwrap();
+    let receipt = request(&bots, "cancel", cancel("m1"), end).await.unwrap();
+    assert_eq!(
+        receipt,
+        Reply::Cancel(TurnCancelResult {
+            turn_id: turn("m1"),
+            result: CancelOutcome::Cancelled
+        })
+    );
+    let before = dump(&path);
+    assert_eq!(
+        request(&bots, "cancel", cancel("m1"), end + 1)
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(dump(&path), before);
     request(&bots, "stop", stop.clone(), end).await.unwrap();
     request(&bots, "go", go, end).await.unwrap();
 

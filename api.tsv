@@ -606,6 +606,11 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Bot::standing	method	stand
 byok-bot-collaboration	byok_bot_collaboration::rules::CARD_MS	constant	CARD_MS	pub const byok_bot_collaboration::rules::CARD_MS: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::CONTINUED_PER_ROOT	constant	CONTINUED_PER_ROOT	pub const byok_bot_collaboration::rules::CONTINUED_PER_ROOT: usize	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::CONTINUED_PER_THREAD	constant	CONTINUED_PER_THREAD	pub const byok_bot_collaboration::rules::CONTINUED_PER_THREAD: usize	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CancelOutcome	enum	CancelOutcome	pub enum byok_bot_collaboration::rules::CancelOutcome	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CancelOutcome::AlreadySettled	variant	AlreadySettled	pub byok_bot_collaboration::rules::CancelOutcome::AlreadySettled	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CancelOutcome::AlreadySettled::conclusion	field	conclusion	pub byok_bot_collaboration::rules::CancelOutcome::AlreadySettled::conclusion: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CancelOutcome::CancelPending	variant	CancelPending	pub byok_bot_collaboration::rules::CancelOutcome::CancelPending	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::CancelOutcome::Cancelled	variant	Cancelled	pub byok_bot_collaboration::rules::CancelOutcome::Cancelled	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Card	struct	Card	pub struct byok_bot_collaboration::rules::Card	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Card::about	field	about	pub byok_bot_collaboration::rules::Card::about: byok_bot_collaboration::rules::About	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Card::digest	field	digest	pub byok_bot_collaboration::rules::Card::digest: alloc::string::String	all	-
@@ -669,6 +674,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Command::Block::roots	fiel
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Block::thread	field	thread	pub byok_bot_collaboration::rules::Command::Block::thread: &'a byok_bot_collaboration::rules::Thread	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Block::turn	field	turn	pub byok_bot_collaboration::rules::Command::Block::turn: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::CancelTurn	variant	CancelTurn	pub byok_bot_collaboration::rules::Command::CancelTurn	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::CancelTurn::end	field	end	pub byok_bot_collaboration::rules::Command::CancelTurn::end: core::option::Option<&'a byok_bot_collaboration::rules::TurnEnd>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::CancelTurn::roots	field	roots	pub byok_bot_collaboration::rules::Command::CancelTurn::roots: &'a [byok_bot_collaboration::rules::Root]	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::CancelTurn::thread	field	thread	pub byok_bot_collaboration::rules::Command::CancelTurn::thread: &'a byok_bot_collaboration::rules::Thread	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::CancelTurn::turn	field	turn	pub byok_bot_collaboration::rules::Command::CancelTurn::turn: byok_bot_collaboration::TurnId	all	-
@@ -1304,6 +1310,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Reply	enum	Reply	pub enum 
 byok-bot-collaboration	byok_bot_collaboration::rules::Reply::Act	variant	Act	pub byok_bot_collaboration::rules::Reply::Act	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reply::Act::card	field	card	pub byok_bot_collaboration::rules::Reply::Act::card: byok_bot_collaboration::CardId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reply::Act::until	field	until	pub byok_bot_collaboration::rules::Reply::Act::until: u64	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Reply::Cancel	variant	Cancel	pub byok_bot_collaboration::rules::Reply::Cancel(byok_bot_collaboration::rules::TurnCancelResult)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reply::Done	variant	Done	pub byok_bot_collaboration::rules::Reply::Done	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reply::Thread	variant	Thread	pub byok_bot_collaboration::rules::Reply::Thread(byok_bot_collaboration::ThreadId)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Reply::Turn	variant	Turn	pub byok_bot_collaboration::rules::Reply::Turn(byok_bot_collaboration::TurnId)	all	-
@@ -1588,6 +1595,9 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Turn::root	field	root	pub 
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::source	field	source	pub byok_bot_collaboration::rules::Turn::source: byok_bot_collaboration::rules::Source	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::thread	field	thread	pub byok_bot_collaboration::rules::Turn::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Turn::work_class	field	work_class	pub byok_bot_collaboration::rules::Turn::work_class: byok_bot_collaboration::rules::work::WorkClass	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::TurnCancelResult	struct	TurnCancelResult	pub struct byok_bot_collaboration::rules::TurnCancelResult	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::TurnCancelResult::result	field	result	pub byok_bot_collaboration::rules::TurnCancelResult::result: byok_bot_collaboration::rules::CancelOutcome	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::TurnCancelResult::turn_id	field	turn_id	pub byok_bot_collaboration::rules::TurnCancelResult::turn_id: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd	struct	TurnEnd	pub struct byok_bot_collaboration::rules::TurnEnd	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::at	field	at	pub byok_bot_collaboration::rules::TurnEnd::at: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::claimed	field	claimed	pub byok_bot_collaboration::rules::TurnEnd::claimed: bool	all	-
@@ -2480,6 +2490,7 @@ byok-bot-collaboration	byok_bot_collaboration::turns::Turns::actions	method	acti
 byok-bot-collaboration	byok_bot_collaboration::turns::Turns::advance	method	advance	pub async fn byok_bot_collaboration::turns::Turns::advance(&self, u64) -> core::result::Result<byok_bot_collaboration::turns::Round, byok_store::StoreError>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Turns::answers	method	answers	pub async fn byok_bot_collaboration::turns::Turns::answers(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, &byok_bot_collaboration::ThreadId, u32) -> core::result::Result<alloc::vec::Vec<byok_bot_collaboration::turns::Answer>, byok_bot_collaboration::store::Error>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Turns::bots	method	bots	pub fn byok_bot_collaboration::turns::Turns::bots(&self) -> &byok_bot_collaboration::store::Reader	all	-
+byok-bot-collaboration	byok_bot_collaboration::turns::Turns::cancel_turn	method	cancel_turn	pub async fn byok_bot_collaboration::turns::Turns::cancel_turn(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, &byok_bot_collaboration::TurnId, u64) -> core::result::Result<byok_bot_collaboration::rules::TurnCancelResult, byok_bot_collaboration::store::Error>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Turns::command	method	command	pub async fn byok_bot_collaboration::turns::Turns::command(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, &byok_bot_collaboration::store::Call, u64) -> core::result::Result<byok_bot_collaboration::rules::Reply, byok_bot_collaboration::store::Error>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Turns::create	method	create	pub async fn byok_bot_collaboration::turns::Turns::create(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::turns::Profile, byok_bot_collaboration::ThreadId, byok_bot_collaboration::rules::Title, u64) -> core::result::Result<(), byok_bot_collaboration::store::Error>	all	-
 byok-bot-collaboration	byok_bot_collaboration::turns::Turns::describe	method	describe	pub async fn byok_bot_collaboration::turns::Turns::describe(&self, &byok_kernel::ids::TenantId, &byok_bot_collaboration::PersonId, &byok_bot_collaboration::turns::Profile) -> core::result::Result<(), byok_bot_collaboration::store::Error>	all	-

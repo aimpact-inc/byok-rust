@@ -1198,6 +1198,7 @@ struct Loaded {
     /// The turn that a forward names, and for its reply the end and the thread.
     said: Option<Turn>,
     said_end: Option<TurnEnd>,
+    cancel_end: Option<TurnEnd>,
     said_in: Option<Thread>,
     root: Option<Root>,
     /// Of [`Thread::untold_roots`].
@@ -1287,6 +1288,13 @@ impl Loaded {
             | Intent::CancelTurn { thread, .. }
             | Intent::CloseThread { thread, .. } => {
                 let thread: Thread = rows.need(thread.as_str()).await?;
+                if let Intent::CancelTurn { turn, .. } = intent {
+                    let known: Turn = rows.need(turn.as_str()).await?;
+                    if known.thread != *thread.id() {
+                        return Err(Error::NotFound);
+                    }
+                    loaded.cancel_end = rows.read(turn.as_str()).await?;
+                }
                 for root in thread.untold_roots() {
                     loaded.roots.push(rows.need(root.as_str()).await?);
                 }
@@ -1594,6 +1602,7 @@ impl Loaded {
                 reason: reason.clone(),
             },
             Intent::CancelTurn { turn, .. } => Command::CancelTurn {
+                end: self.cancel_end.as_ref(),
                 roots: &self.roots,
                 thread: the_thread()?,
                 turn: turn.clone(),
