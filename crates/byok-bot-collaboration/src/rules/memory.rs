@@ -8,9 +8,13 @@
 //! `Authority::Owner`). Only a verified [`MemoryOriginAnchor`] backed by `Source::Owner` and a
 //! verbatim substring of `message.text` (never `message.quoted`) qualifies as
 //! [`VerifiedOrigin::RealOwnerMessage`].
+//!
+//! An anchor proves where a quote stands and not what the owner meant: "allow automatic release"
+//! stands in "do not allow automatic release" too. So [`can_promote`] also wants the owner's
+//! [`PromotionConfirmation`] of the very text that is to be remembered.
 
 use super::{Source, Turn};
-use crate::{BotId, ThreadId, TurnId};
+use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::TenantId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -28,7 +32,7 @@ pub struct MemoryOriginAnchor {
     pub turn_id: TurnId,
     pub message_id: String,
     pub sender: String,
-    /// Verified source classification; automatic promotion accepts only `RealOwnerMessage`.
+    /// Verified source classification; promotion accepts only `RealOwnerMessage`.
     pub origin: VerifiedOrigin,
     /// Verbatim quote inside `messages[i].text` at `[quote_start..quote_end]`.
     pub verbatim_quote: String,
@@ -69,10 +73,27 @@ pub enum AnchorError {
     NotRealOwnerOrigin,
 }
 
+/// The owner's yes to one memory entry, given after seeing it with the whole message that it was
+/// taken from. It covers only this text, this partition and this message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromotionConfirmation {
+    /// Whom the Host has authenticated.
+    pub by: PersonId,
+    pub partition: MemoryPartition,
+    /// SHA-256 of the UTF-8 bytes of the entry as it was shown.
+    pub text_sha256: [u8; 32],
+    /// [`MemoryOriginAnchor::message_sha256`] of the message that was shown with it.
+    pub message_sha256: [u8; 32],
+}
+
+/// Whether an entry may be written into durable memory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", content = "reason", rename_all = "snake_case")]
 pub enum PromotionDecision {
-    VerifiedOwner,
+    Confirmed,
+    /// The origin is verified. The owner has not said yes to this text yet.
+    NeedsConfirmation,
     UnverifiedCandidate(String),
 }
 
@@ -290,42 +311,40 @@ pub fn origin_of(
     }
 }
 
-/// Checks whether a candidate may be automatically promoted into `Global` durable memory.
-pub fn can_auto_promote_global(
+/// Checks whether `text`, distilled from a message in `turn`, may be written into the durable memory
+/// of `partition`. Nothing is promoted without the owner's confirmation, not even a verbatim quote.
+pub fn can_promote(
+    partition: &MemoryPartition,
+    text: &str,
     anchor: Option<&MemoryOriginAnchor>,
-    expected_tenant: &TenantId,
-    expected_bot: &BotId,
     turn: &Turn,
+    owner: &PersonId,
+    confirmation: Option<&PromotionConfirmation>,
 ) -> PromotionDecision {
+    let unverified = |reason: &str| PromotionDecision::UnverifiedCandidate(reason.into());
+    match partition.scope {
+        MemoryScope::Global | MemoryScope::Project { .. } => {}
+        MemoryScope::ThreadLocal { .. } => return unverified("thread-local memory is not durable"),
+    }
+    if text.trim().is_empty() {
+        return unverified("the entry is empty");
+    }
     let Some(anchor) = anchor else {
-        return PromotionDecision::UnverifiedCandidate("missing MemoryOriginAnchor".into());
+        return unverified("missing MemoryOriginAnchor");
     };
-    match verify_owner_anchor(anchor, expected_tenant, expected_bot, turn) {
-        Ok(()) => PromotionDecision::VerifiedOwner,
-        Err(AnchorError::IdentityMismatch) => {
-            PromotionDecision::UnverifiedCandidate("anchor identity mismatch".into())
-        }
-        Err(AnchorError::NotOwnerSource) => {
-            PromotionDecision::UnverifiedCandidate("turn source is not Source::Owner".into())
-        }
-        Err(AnchorError::MessageNotFound) => {
-            PromotionDecision::UnverifiedCandidate("anchor message not found".into())
-        }
-        Err(AnchorError::InvalidQuoteRange) => {
-            PromotionDecision::UnverifiedCandidate("invalid quote byte range".into())
-        }
-        Err(AnchorError::QuoteMismatch) => {
-            PromotionDecision::UnverifiedCandidate("quote does not match message.text".into())
-        }
-        Err(AnchorError::MessageDigestMismatch) => {
-            PromotionDecision::UnverifiedCandidate("message SHA-256 mismatch".into())
-        }
-        Err(AnchorError::TimestampMismatch) => {
-            PromotionDecision::UnverifiedCandidate("recorded_at mismatch".into())
-        }
-        Err(AnchorError::NotRealOwnerOrigin) => {
-            PromotionDecision::UnverifiedCandidate("origin is not RealOwnerMessage".into())
-        }
+    if let Err(error) = verify_owner_anchor(anchor, &partition.tenant, &partition.bot_id, turn) {
+        return unverified(&error.to_string());
+    }
+    let is_confirmed = confirmation.is_some_and(|given| {
+        given.by == *owner
+            && given.partition == *partition
+            && given.text_sha256 == sha256_bytes(text.as_bytes())
+            && given.message_sha256 == anchor.message_sha256
+    });
+    if is_confirmed {
+        PromotionDecision::Confirmed
+    } else {
+        PromotionDecision::NeedsConfirmation
     }
 }
 

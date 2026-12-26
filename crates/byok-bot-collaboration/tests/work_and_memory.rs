@@ -11,7 +11,7 @@ mod support;
 use byok_bot_collaboration::dream::{Dream, Night, Nightly, preview_consolidation};
 use byok_bot_collaboration::routine::New as NewRoutine;
 use byok_bot_collaboration::rules::*;
-use byok_bot_collaboration::{BotId, CardId, QuestionId, ThreadId, TurnId};
+use byok_bot_collaboration::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_host::schedule::Schedule;
 use byok_kernel::{InstallationId, RunId, TenantId};
 use serde_json::json;
@@ -37,6 +37,27 @@ fn title(s: &str) -> Title {
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+
+fn partition(scope: MemoryScope) -> MemoryPartition {
+    MemoryPartition {
+        tenant: tenant(),
+        bot_id: bot(),
+        scope,
+    }
+}
+
+fn confirmation(
+    scope: MemoryScope,
+    text: &str,
+    anchor: &MemoryOriginAnchor,
+) -> PromotionConfirmation {
+    PromotionConfirmation {
+        by: owner(),
+        partition: partition(scope),
+        text_sha256: sha256(text.as_bytes()),
+        message_sha256: anchor.message_sha256,
+    }
 }
 
 fn create_bot() -> (Bot, Thread) {
@@ -974,7 +995,14 @@ async fn routine_owner_authority_event_cannot_impersonate_real_owner_anchor() {
         VerifiedOrigin::NonOwnerOrQuoted
     );
     assert!(matches!(
-        can_auto_promote_global(Some(&forged), &tenant(), &bot(), &event_turn),
+        can_promote(
+            &partition(MemoryScope::Global),
+            "Daily",
+            Some(&forged),
+            &event_turn,
+            &owner(),
+            Some(&confirmation(MemoryScope::Global, "Daily", &forged)),
+        ),
         PromotionDecision::UnverifiedCandidate(_)
     ));
 }
@@ -1022,10 +1050,6 @@ fn owner_anchor_rejects_quoted_text_and_tampering_and_accepts_verbatim_utf8_quot
         origin_of(Some(&anchor), &tenant(), &bot(), &turn),
         VerifiedOrigin::RealOwnerMessage
     );
-    assert_eq!(
-        can_auto_promote_global(Some(&anchor), &tenant(), &bot(), &turn),
-        PromotionDecision::VerifiedOwner
-    );
 
     // Quote text coming from `message.quoted` instead of `message.text` fails verification.
     let quoted_spoof = MemoryOriginAnchor {
@@ -1069,6 +1093,112 @@ fn owner_anchor_rejects_quoted_text_and_tampering_and_accepts_verbatim_utf8_quot
         verify_owner_anchor(&anchor, &tenant(), &other_bot, &turn),
         Err(AnchorError::IdentityMismatch)
     );
+}
+
+/// Every scope, every kind of anchor and every way in which a confirmation can be about something
+/// else. The quote "allow automatic release" stands in a message that says the opposite.
+#[test]
+fn nothing_is_promoted_without_the_confirmation_of_the_owner_for_this_very_entry() {
+    let message = "不允许自动发布";
+    let quote = "允许自动发布";
+    let turn = Turn {
+        id: turn_id("t-own"),
+        thread: main_thread(),
+        root: turn_id("t-own"),
+        ordinal: 1,
+        authority: Authority::Owner,
+        audience: Audience::DirectOwner,
+        work_class: WorkClass::Required,
+        source: Source::Owner {
+            sender: "owner".into(),
+            messages: vec![Message {
+                id: "m1".into(),
+                text: message.into(),
+                quoted: Vec::new(),
+                images: Vec::new(),
+                received_at: NOW,
+            }],
+        },
+    };
+    let start = message.find(quote).unwrap();
+    let anchor = build_owner_anchor(tenant(), bot(), &turn, "m1", start, message.len()).unwrap();
+    let forged = MemoryOriginAnchor {
+        recorded_at: NOW + 1,
+        ..anchor.clone()
+    };
+    let scopes = [
+        MemoryScope::Global,
+        MemoryScope::project("repo-a").unwrap(),
+        MemoryScope::ThreadLocal {
+            thread_id: main_thread(),
+        },
+    ];
+    for scope in &scopes {
+        for (given_anchor, is_verified) in
+            [(Some(&anchor), true), (Some(&forged), false), (None, false)]
+        {
+            let decide = |text: &str, confirmation: Option<&PromotionConfirmation>| {
+                let partition = partition(scope.clone());
+                can_promote(
+                    &partition,
+                    text,
+                    given_anchor,
+                    &turn,
+                    &owner(),
+                    confirmation,
+                )
+            };
+            let is_durable = !matches!(scope, MemoryScope::ThreadLocal { .. });
+            let good = confirmation(scope.clone(), quote, &anchor);
+            assert!(matches!(
+                decide(" ", Some(&confirmation(scope.clone(), " ", &anchor))),
+                PromotionDecision::UnverifiedCandidate(_)
+            ));
+            if !is_verified || !is_durable {
+                for confirmation in [None, Some(&good)] {
+                    assert!(matches!(
+                        decide(quote, confirmation),
+                        PromotionDecision::UnverifiedCandidate(_)
+                    ));
+                }
+                continue;
+            }
+
+            assert_eq!(decide(quote, None), PromotionDecision::NeedsConfirmation);
+            assert_eq!(decide(quote, Some(&good)), PromotionDecision::Confirmed);
+            // It was changed after the owner had seen it.
+            assert_eq!(
+                decide("允许自动发布。", Some(&good)),
+                PromotionDecision::NeedsConfirmation
+            );
+            let mut others = vec![
+                PromotionConfirmation {
+                    by: PersonId::new("guest").unwrap(),
+                    ..good.clone()
+                },
+                PromotionConfirmation {
+                    message_sha256: sha256(quote.as_bytes()),
+                    ..good.clone()
+                },
+                PromotionConfirmation {
+                    partition: MemoryPartition {
+                        bot_id: BotId::new("other").unwrap(),
+                        ..partition(scope.clone())
+                    },
+                    ..good.clone()
+                },
+            ];
+            let elsewhere = scopes.iter().filter(|other| *other != scope);
+            others.extend(elsewhere.map(|other| confirmation(other.clone(), quote, &anchor)));
+            for other in &others {
+                assert_eq!(
+                    decide(quote, Some(other)),
+                    PromotionDecision::NeedsConfirmation,
+                    "{other:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1214,6 +1344,11 @@ async fn consolidation_preview_preserves_owner_anchors_and_cas_rollback_detects_
     assert!(work[0].text.contains("RealOwnerMessage"));
     assert!(work[0].text.contains("ReviewCandidate"));
     assert!(work[0].text.contains("UTF-8 byte-identical duplicates"));
+    assert!(
+        work[0]
+            .text
+            .contains("never reword one: report it for the owner to confirm")
+    );
 
     // 2. Dry-run ConsolidationPlan keeps cross-partition and conflicted items blocked, preserves
     //    verified owner anchors, and flags oversized MEMORY.md (> 8 KiB UTF-8 bytes).
