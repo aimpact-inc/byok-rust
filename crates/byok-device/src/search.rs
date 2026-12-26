@@ -599,7 +599,7 @@ impl SearchPoolTools {
         }
     }
 
-    fn take_budget(&self) -> std::result::Result<(), String> {
+    fn record_search_call(&self) -> std::result::Result<(), String> {
         let Some(limit) = self.resolved.search.max_searches else {
             return Ok(());
         };
@@ -756,7 +756,7 @@ impl Tools for SearchPoolTools {
         let query: SearchQuery = serde_json::from_str(arguments)
             .map_err(|error| format!("invalid search arguments: {error}"))?;
         query.validate().map_err(str::to_owned)?;
-        self.take_budget()?;
+        self.record_search_call()?;
         let response = self.run_pool(&query).await?;
         let payload = json!({
             "summary": response.summary,

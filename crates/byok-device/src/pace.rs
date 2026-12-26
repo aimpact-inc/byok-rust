@@ -15,7 +15,7 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-const STATE_FILE_VERSION: u32 = 2;
+const STATE_FILE_VERSION: u32 = 1;
 
 /// Orthogonal elasticity class mirroring `WorkClass` in `byok-bot-collaboration`.
 ///
@@ -719,6 +719,10 @@ enum HoldState {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct HoldEntry {
     amount: u64,
+    // Keep the admission facts in the existing ledger. Neither field limits spending.
+    class: PaceClass,
+    #[serde(rename = "usesOverageBudget")]
+    may_incur_extra_fee: bool,
     state: HoldState,
 }
 
@@ -1340,10 +1344,14 @@ impl PaceRouter {
         state.next_id += 1;
         state.meta.entry(account.clone()).or_default().last_event_at =
             prev_meta.map_or(now, |meta| meta.last_event_at.max(now));
+        let may_incur_extra_fee = allow_overage
+            && state.snapshots[&account].overage_billing != OverageBilling::ConfirmedDisabled;
         state.holds.entry(account.clone()).or_default().insert(
             id,
             HoldEntry {
                 amount: reserved_cost,
+                class: request.class,
+                may_incur_extra_fee,
                 state: HoldState::Active {
                     reserved_at: now,
                     dropped: false,
