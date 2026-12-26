@@ -3185,7 +3185,6 @@ byok-device	byok_device::pace::BucketThresholds::normal_pace	field	normal_pace	p
 byok-device	byok_device::pace::BucketThresholds::surplus_pace	field	surplus_pace	pub byok_device::pace::BucketThresholds::surplus_pace: f64	all	-
 byok-device	byok_device::pace::ClassPacePolicy	struct	ClassPacePolicy	pub struct byok_device::pace::ClassPacePolicy	all	-
 byok-device	byok_device::pace::ClassPacePolicy::allow_overage	field	allow_overage	pub byok_device::pace::ClassPacePolicy::allow_overage: bool	all	-
-byok-device	byok_device::pace::ClassPacePolicy::authorized_overage_budget	field	authorized_overage_budget	pub byok_device::pace::ClassPacePolicy::authorized_overage_budget: core::option::Option<u64>	all	-
 byok-device	byok_device::pace::ClassPacePolicy::min_pace_ratio	field	min_pace_ratio	pub byok_device::pace::ClassPacePolicy::min_pace_ratio: f64	all	-
 byok-device	byok_device::pace::ClassPacePolicy::overage_covers_unknown_billing	field	overage_covers_unknown_billing	pub byok_device::pace::ClassPacePolicy::overage_covers_unknown_billing: bool	all	-
 byok-device	byok_device::pace::ClassPacePolicy::safety_margin	field	safety_margin	pub byok_device::pace::ClassPacePolicy::safety_margin: u64	all	-
@@ -3193,7 +3192,6 @@ byok-device	byok_device::pace::CostGateReason	enum	CostGateReason	pub enum byok_
 byok-device	byok_device::pace::CostGateReason::BelowMargin	variant	BelowMargin	pub byok_device::pace::CostGateReason::BelowMargin	all	-
 byok-device	byok_device::pace::CostGateReason::Exhausted	variant	Exhausted	pub byok_device::pace::CostGateReason::Exhausted	all	-
 byok-device	byok_device::pace::CostGateReason::NoEligibleZeroFeeAccount	variant	NoEligibleZeroFeeAccount	pub byok_device::pace::CostGateReason::NoEligibleZeroFeeAccount	all	-
-byok-device	byok_device::pace::CostGateReason::OverageBudgetExceeded	variant	OverageBudgetExceeded	pub byok_device::pace::CostGateReason::OverageBudgetExceeded	all	-
 byok-device	byok_device::pace::CostGateReason::OverageEnabledWithoutHardCap	variant	OverageEnabledWithoutHardCap	pub byok_device::pace::CostGateReason::OverageEnabledWithoutHardCap	all	-
 byok-device	byok_device::pace::CostGateReason::OverageUnknown	variant	OverageUnknown	pub byok_device::pace::CostGateReason::OverageUnknown	all	-
 byok-device	byok_device::pace::CostGateReason::QuotaStale	variant	QuotaStale	pub byok_device::pace::CostGateReason::QuotaStale	all	-
@@ -3202,11 +3200,9 @@ byok-device	byok_device::pace::CostGateReason::Throttled	variant	Throttled	pub b
 byok-device	byok_device::pace::CostGateReason::Unavailable	variant	Unavailable	pub byok_device::pace::CostGateReason::Unavailable	all	-
 byok-device	byok_device::pace::GateInput	struct	GateInput	pub struct byok_device::pace::GateInput	all	-
 byok-device	byok_device::pace::GateInput::allow_overage	field	allow_overage	pub byok_device::pace::GateInput::allow_overage: bool	all	-
-byok-device	byok_device::pace::GateInput::authorized_overage_budget	field	authorized_overage_budget	pub byok_device::pace::GateInput::authorized_overage_budget: core::option::Option<u64>	all	-
 byok-device	byok_device::pace::GateInput::estimated_cost	field	estimated_cost	pub byok_device::pace::GateInput::estimated_cost: u64	all	-
 byok-device	byok_device::pace::GateInput::hard_cap	field	hard_cap	pub byok_device::pace::GateInput::hard_cap: core::option::Option<byok_device::pace::HardCapProof>	all	-
 byok-device	byok_device::pace::GateInput::now	field	now	pub byok_device::pace::GateInput::now: u64	all	-
-byok-device	byok_device::pace::GateInput::overage_committed	field	overage_committed	pub byok_device::pace::GateInput::overage_committed: u64	all	-
 byok-device	byok_device::pace::GateInput::overage_covers_unknown_billing	field	overage_covers_unknown_billing	pub byok_device::pace::GateInput::overage_covers_unknown_billing: bool	all	-
 byok-device	byok_device::pace::GateInput::reserved	field	reserved	pub byok_device::pace::GateInput::reserved: u64	all	-
 byok-device	byok_device::pace::GateInput::safety_margin	field	safety_margin	pub byok_device::pace::GateInput::safety_margin: u64	all	-

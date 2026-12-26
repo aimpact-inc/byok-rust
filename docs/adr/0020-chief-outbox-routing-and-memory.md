@@ -1,6 +1,6 @@
 # ADR-0020 总管-分管家协同、Unified Outbox、订阅周配速、搜索路由与分层记忆总体架构
 
-状态：提案（总体架构与模块边界总纲，待 owner 批准后按 `P1–P8` 工作包独立推进）。首期 `P1–P3` 的精确施工规格见同批 [ADR-0021](0021-unified-outbox-and-working-state.md)；后续 `P4–P8` 各以独立子 ADR（`0022..0025`）落定细节。本总纲遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向及 [ADR-0002](0002-crate-topology.md)、[ADR-0004](0004-runtime-contract-and-worker.md)、[ADR-0006](0006-sdk-and-product-boundary.md)、[ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0010](0010-postgres-store.md)、[ADR-0012](0012-placement-of-remaining-features.md)、[ADR-0019](0019-host-head-tool-approval.md) 与 `byok-sdk/docs/adr/ADR-0066-multiple-accounts-per-runtime.md`，不改变 `byok-store` `Format::version = 8` 与 `byok-wire` v9。
+状态：已批准（owner，2026-12-26）。总体架构与模块边界总纲，按 `P1–P8` 工作包独立推进，各包进度见子 ADR。首期 `P1–P3` 的精确施工规格见同批 [ADR-0021](0021-unified-outbox-and-working-state.md)；后续 `P4–P8` 各以独立子 ADR（`0022..0025`）落定细节。本总纲遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向及 [ADR-0002](0002-crate-topology.md)、[ADR-0004](0004-runtime-contract-and-worker.md)、[ADR-0006](0006-sdk-and-product-boundary.md)、[ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0010](0010-postgres-store.md)、[ADR-0012](0012-placement-of-remaining-features.md)、[ADR-0019](0019-host-head-tool-approval.md) 与 `byok-sdk/docs/adr/ADR-0066-multiple-accounts-per-runtime.md`，不改变 `byok-store` `Format::version = 8` 与 `byok-wire` v9。
 
 ---
 

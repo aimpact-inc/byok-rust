@@ -34,7 +34,9 @@ use url::Url;
 use zeroize::Zeroizing;
 
 pub(crate) const DEFAULT_FAST_PATH_URL: &str = "https://chatgpt.com/backend-api/codex/alpha/search";
-const FAST_PATH_TIMEOUT: Duration = Duration::from_secs(5);
+/// It searches live. Codex waits this long too.
+const FAST_PATH_TIMEOUT: Duration = Duration::from_secs(45);
+const FAST_PATH_OUTPUT_TOKENS: u32 = 4000;
 const CLI_FALLBACK_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_COOLDOWN: Duration = Duration::from_secs(3600);
@@ -43,6 +45,7 @@ const COOLDOWN_FILE: &str = ".byok-search-cooldown.json";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_CITATIONS: usize = 20;
 const MAX_TEXT_BYTES: usize = 4096;
+const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 
 /// Errors returned by Channel 2 delegation (never contain token bytes or raw upstream bodies).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +113,6 @@ pub(crate) struct DelegatedSearchConfig {
     pub cli_timeout: Duration,
     pub default_cooldown: Duration,
     pub max_calls: usize,
-    pub cli_supports_filters: bool,
     pub codex_executable: Option<PathBuf>,
 }
 
@@ -132,21 +134,15 @@ impl DelegatedSearchConfig {
             cli_timeout: CLI_FALLBACK_TIMEOUT,
             default_cooldown: DEFAULT_COOLDOWN,
             max_calls: DEFAULT_MAX_CALLS,
-            cli_supports_filters: true,
             codex_executable: None,
         }
     }
-
-    pub(crate) fn cli_supports_query(&self, query: &SearchQuery) -> bool {
-        self.cli_supports_filters || !has_query_filters(query)
-    }
 }
 
-fn has_query_filters(query: &SearchQuery) -> bool {
-    query.count.is_some()
-        || !query.allowed_domains.is_empty()
-        || !query.blocked_domains.is_empty()
-        || query.recency_days.is_some()
+/// The Codex CLI can limit its search to domains, and the count is cut from its answer. It has no
+/// setting for the other filters, and a request in the prompt would not hold it to them.
+fn cli_supports_query(query: &SearchQuery) -> bool {
+    query.blocked_domains.is_empty() && query.recency_days.is_none()
 }
 
 /// Fallback invoked solely on explicit `CapabilityUnsupported` from the fast-path.
@@ -185,6 +181,77 @@ fn home_lock(codex_home: &Path) -> Arc<tokio::sync::Mutex<()>> {
         .entry(key)
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+/// The model that the search is asked for. The endpoint requires one, and only Codex knows which
+/// ones this account has: first what the user chose, then the first one that Codex would offer.
+fn codex_model(codex_home: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Config {
+        model: Option<String>,
+        model_provider: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Cache {
+        models: Vec<Known>,
+    }
+    #[derive(Deserialize)]
+    struct Known {
+        slug: String,
+        visibility: String,
+        priority: i64,
+    }
+
+    let chosen = std::fs::read_to_string(codex_home.join("config.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<Config>(&text).ok())
+        .filter(|config| {
+            config
+                .model_provider
+                .as_deref()
+                .is_none_or(|provider| provider == "openai")
+        })
+        .and_then(|config| config.model);
+    let offered = || {
+        let text = std::fs::read_to_string(codex_home.join("models_cache.json")).ok()?;
+        let cache: Cache = serde_json::from_str(&text).ok()?;
+        cache
+            .models
+            .into_iter()
+            .filter(|model| model.visibility == "list")
+            .min_by_key(|model| model.priority)
+            .map(|model| model.slug)
+    };
+    chosen
+        .or_else(offered)
+        .filter(|model| !model.trim().is_empty())
+}
+
+/// The body that Codex sends for its own `web.run` search (`codex-api/src/endpoint/search.rs`).
+/// It has no field for the number of results.
+fn fast_path_body(query: &SearchQuery, model: &str) -> Value {
+    let mut search = json!({ "q": query.query });
+    let mut settings = json!({
+        "allowed_callers": ["direct"],
+        "external_web_access": true,
+    });
+    if !query.allowed_domains.is_empty() {
+        search["domains"] = json!(query.allowed_domains);
+        settings["filters"]["allowed_domains"] = json!(query.allowed_domains);
+    }
+    if !query.blocked_domains.is_empty() {
+        settings["filters"]["blocked_domains"] = json!(query.blocked_domains);
+    }
+    if let Some(days) = query.recency_days {
+        search["recency"] = json!(days);
+    }
+    json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "model": model,
+        "commands": { "search_query": [search] },
+        "settings": settings,
+        "max_output_tokens": FAST_PATH_OUTPUT_TOKENS,
+    })
 }
 
 struct CodexAuth {
@@ -241,7 +308,7 @@ fn cooldown_path(codex_home: &Path) -> PathBuf {
 fn active_cooldown_ms(codex_home: &Path, now: u64) -> Option<u64> {
     let raw = std::fs::read_to_string(cooldown_path(codex_home)).ok()?;
     let state: CooldownState = serde_json::from_str(&raw).ok()?;
-    (state.until_ms > now).then_some(state.until_ms - now)
+    state.until_ms.checked_sub(now).filter(|left| *left > 0)
 }
 
 fn persist_cooldown(codex_home: &Path, now: u64, duration: Duration) -> u64 {
@@ -295,7 +362,7 @@ pub(crate) async fn execute_delegated_search(
         Err(other) => return Err(other),
     };
 
-    if !cfg.cli_supports_query(query) {
+    if !cli_supports_query(query) {
         return Err(SearchDelegateError::CapabilityUnsupported(
             "cli_filters_unsupported",
         ));
@@ -364,6 +431,11 @@ async fn fast_path_search(
         });
     }
     let auth = read_codex_auth(&cfg.codex_home).map_err(SearchDelegateError::AuthDenied)?;
+    let Some(model) = codex_model(&cfg.codex_home) else {
+        return Err(SearchDelegateError::CapabilityUnsupported(
+            "fast_path_model_unknown",
+        ));
+    };
     let endpoint = Url::parse(&cfg.fast_path_url)
         .map_err(|_| SearchDelegateError::UpstreamError("invalid_endpoint"))?;
     let loopback = is_loopback(&endpoint);
@@ -379,26 +451,13 @@ async fn fast_path_search(
         return Err(SearchDelegateError::BudgetExhausted);
     }
     *calls_used += 1;
-    let mut body = json!({ "query": query.query });
-    if let Some(count) = query.count {
-        body["count"] = json!(count);
-    }
-    if !query.allowed_domains.is_empty() {
-        body["allowedDomains"] = json!(query.allowed_domains);
-    }
-    if !query.blocked_domains.is_empty() {
-        body["blockedDomains"] = json!(query.blocked_domains);
-    }
-    if let Some(days) = query.recency_days {
-        body["recencyDays"] = json!(days);
-    }
     let auth_header = Zeroizing::new(format!("Bearer {}", auth.access_token.as_str()));
     let mut request = client
         .post(endpoint)
         .header(AUTHORIZATION, auth_header.as_str())
         .header(ACCEPT, "application/json")
         .header(CONTENT_TYPE, "application/json")
-        .body(body.to_string());
+        .body(fast_path_body(query, &model).to_string());
     if let Some(account_id) = &auth.account_id {
         request = request.header("ChatGPT-Account-Id", account_id);
     }
@@ -446,15 +505,23 @@ async fn fast_path_search(
         }
         Err(_) => return Err(SearchDelegateError::UpstreamError("fast_path_timeout")),
     };
-    parse_fast_path_body(&bytes, auth.access_token.as_str())
+    parse_fast_path_body(&bytes, query, auth.access_token.as_str())
         .map_err(SearchDelegateError::UpstreamError)
 }
 
 #[derive(Deserialize)]
 struct RawFastPath {
+    output: String,
+    /// Items of other kinds, such as a calculation, have no URL.
+    #[serde(default)]
+    results: Option<Vec<Value>>,
+}
+
+#[derive(Deserialize)]
+struct RawCliAnswer {
     #[serde(default)]
     summary: Option<String>,
-    results: Option<Vec<RawCitation>>,
+    results: Vec<RawCitation>,
 }
 
 #[derive(Deserialize)]
@@ -464,20 +531,76 @@ struct RawCitation {
     title: Option<String>,
     #[serde(default)]
     snippet: Option<String>,
-    #[serde(default, alias = "published_at")]
+    #[serde(default)]
     published_at: Option<String>,
 }
 
-fn parse_fast_path_body(bytes: &[u8], secret: &str) -> Result<SearchResponse, &'static str> {
+fn parse_fast_path_body(
+    bytes: &[u8],
+    query: &SearchQuery,
+    secret: &str,
+) -> Result<SearchResponse, &'static str> {
+    let parsed: Value = serde_json::from_slice(bytes).map_err(|_| "fast_path_invalid_json")?;
     let parsed: RawFastPath =
-        serde_json::from_slice(bytes).map_err(|_| "fast_path_invalid_json")?;
-    let Some(raw_results) = parsed.results else {
-        return Err("fast_path_shape_mismatch");
-    };
-    let citations = sanitize_citations(raw_results, secret);
-    let summary = parsed.summary.map(|text| redact_and_cap(&text, secret));
-    Ok(SearchResponse {
-        summary,
+        serde_json::from_value(parsed).map_err(|_| "fast_path_shape_mismatch")?;
+    // It reports some failures as text, with HTTP 200.
+    if parsed.output.lines().any(|line| {
+        [
+            "Error parsing function call:",
+            "Found no tool response.",
+            "Internal Error (",
+        ]
+        .iter()
+        .any(|failure| line.trim_start().starts_with(failure))
+    }) {
+        return Err("fast_path_search_failed");
+    }
+    let results = parsed.results.unwrap_or_default();
+    let results = results
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect();
+    let summary = without_citation_marks(&parsed.output);
+    if summary.trim().is_empty() {
+        return Err("fast_path_empty");
+    }
+    Ok(answer(Some(&summary), results, query, secret))
+}
+
+/// The answer of the CLI, which may stand in a code fence.
+fn parse_cli_answer(
+    text: &str,
+    query: &SearchQuery,
+    secret: &str,
+) -> Result<SearchResponse, &'static str> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .and_then(|text| text.strip_suffix("```"))
+        .unwrap_or(text);
+    let parsed: RawCliAnswer =
+        serde_json::from_str(text).map_err(|_| "codex_cli_shape_mismatch")?;
+    Ok(answer(
+        parsed.summary.as_deref(),
+        parsed.results,
+        query,
+        secret,
+    ))
+}
+
+fn answer(
+    summary: Option<&str>,
+    results: Vec<RawCitation>,
+    query: &SearchQuery,
+    secret: &str,
+) -> SearchResponse {
+    let mut citations = sanitize_citations(results, secret);
+    if let Some(count) = query.count {
+        citations.truncate(usize::try_from(count).unwrap_or(usize::MAX));
+    }
+    SearchResponse {
+        summary: summary.map(|text| redact_and_cap(text, secret, MAX_SUMMARY_BYTES)),
         provenance: SearchProvenance {
             channel: SearchChannelKind::DelegatedNative,
             extra_fee_possible: false,
@@ -485,10 +608,26 @@ fn parse_fast_path_body(bytes: &[u8], secret: &str) -> Result<SearchResponse, &'
             degraded_reason: None,
             citations,
         },
-    })
+    }
+}
+
+/// Drops the marks `U+E200 cite … U+E201`, which only the Codex client can resolve.
+fn without_citation_marks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('\u{e200}') {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('\u{e201}') else {
+            return out;
+        };
+        rest = &rest[start + end + '\u{e201}'.len_utf8()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn sanitize_citations(raw: Vec<RawCitation>, secret: &str) -> Vec<SearchCitation> {
+    let cap = |text: &str| redact_and_cap(text, secret, MAX_TEXT_BYTES);
     raw.into_iter()
         .filter_map(|item| {
             let url = valid_citation_url(&item.url)?;
@@ -497,9 +636,9 @@ fn sanitize_citations(raw: Vec<RawCitation>, secret: &str) -> Vec<SearchCitation
             }
             Some(SearchCitation {
                 url,
-                title: item.title.map(|text| redact_and_cap(&text, secret)),
-                snippet: item.snippet.map(|text| redact_and_cap(&text, secret)),
-                published_at: item.published_at.map(|text| redact_and_cap(&text, secret)),
+                title: item.title.map(|text| cap(&text)),
+                snippet: item.snippet.map(|text| cap(&text)),
+                published_at: item.published_at.map(|text| cap(&text)),
             })
         })
         .take(MAX_CITATIONS)
@@ -523,13 +662,13 @@ fn valid_citation_url(raw: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
-fn redact_and_cap(text: &str, secret: &str) -> String {
+fn redact_and_cap(text: &str, secret: &str, most: usize) -> String {
     let cleaned = if !secret.is_empty() {
         text.replace(secret, "[redacted]")
     } else {
         text.to_owned()
     };
-    let end = cleaned.floor_char_boundary(MAX_TEXT_BYTES);
+    let end = cleaned.floor_char_boundary(most);
     cleaned[..end].to_owned()
 }
 
@@ -583,6 +722,14 @@ impl CliFallback for OarCodexFallback {
             "-c".into(),
             "features.memories=false".into(),
         ];
+        if !query.allowed_domains.is_empty() {
+            // A JSON array of strings is one in TOML too.
+            options.launch_args.push("-c".into());
+            options.launch_args.push(format!(
+                "tools.web_search.allowed_domains={}",
+                json!(query.allowed_domains)
+            ));
+        }
         options
             .env
             .insert("OAR_CODEX_SANDBOX".into(), Some("read-only".into()));
@@ -626,20 +773,8 @@ impl CliFallback for OarCodexFallback {
             let secret = read_codex_auth(codex_home)
                 .map(|auth| auth.access_token)
                 .unwrap_or_else(|_| Zeroizing::new(String::new()));
-            let trimmed = text.trim();
-            if let Ok(parsed) = parse_fast_path_body(trimmed.as_bytes(), secret.as_str()) {
-                return Ok(parsed);
-            }
-            Ok(SearchResponse {
-                summary: Some(redact_and_cap(trimmed, secret.as_str())),
-                provenance: SearchProvenance {
-                    channel: SearchChannelKind::DelegatedNative,
-                    extra_fee_possible: false,
-                    degraded_from: None,
-                    degraded_reason: None,
-                    citations: Vec::new(),
-                },
-            })
+            parse_cli_answer(&text, query, secret.as_str())
+                .map_err(SearchDelegateError::UpstreamError)
         })
         .await;
         let _ = timeout(Duration::from_secs(3), session.dispose()).await;
@@ -736,7 +871,7 @@ mod tests {
     #[async_trait]
     impl MeteredFallback for StubMetered {
         fn supports_query(&self, query: &SearchQuery) -> bool {
-            self.supports_filters || !has_query_filters(query)
+            self.supports_filters || query.allowed_domains.is_empty()
         }
 
         async fn search(
@@ -765,6 +900,7 @@ mod tests {
             }
         });
         std::fs::write(dir.join("auth.json"), auth.to_string()).unwrap();
+        std::fs::write(dir.join("config.toml"), "model = \"chosen\"\n").unwrap();
     }
 
     fn sample_query() -> SearchQuery {
@@ -777,15 +913,27 @@ mod tests {
         }
     }
 
+    /// One that the CLI can answer too.
+    fn cli_query() -> SearchQuery {
+        SearchQuery {
+            recency_days: None,
+            ..sample_query()
+        }
+    }
+
     #[tokio::test]
     async fn fast_path_returns_sanitized_provenance_without_leaking_token() {
         let dir = tempfile::tempdir().unwrap();
         write_auth(dir.path());
         let body = Box::leak(
             json!({
-                "summary": format!("found with {SECRET_TOKEN}"),
+                "encrypted_output": null,
+                "output": format!("found\u{e200}cite\u{e202}turn0search0\u{e201} with {SECRET_TOKEN}"),
                 "results": [
+                    { "type": "calculator_result", "ref_id": "turn0calc0" },
                     {
+                        "type": "text_result",
+                        "ref_id": "turn0search0",
                         "url": "https://doc.rust-lang.org/std/",
                         "title": "Rust std",
                         "snippet": format!("echo {SECRET_TOKEN}")
@@ -828,6 +976,7 @@ mod tests {
         assert!(!response.provenance.extra_fee_possible);
         assert_eq!(response.provenance.degraded_from, None);
         assert_eq!(response.provenance.citations.len(), 1);
+        assert_eq!(response.summary.as_deref(), Some("found with [redacted]"));
         assert!(!format!("{response:?}").contains(SECRET_TOKEN));
     }
 
@@ -874,14 +1023,26 @@ mod tests {
             ),
             (
                 200,
-                r#"{"summary":"no results field"}"#,
+                r#"{"results":[]}"#,
                 Duration::ZERO,
                 SearchDelegateError::UpstreamError("fast_path_shape_mismatch"),
             ),
             (
                 200,
-                r#"{"results":[]}"#,
-                Duration::from_millis(250),
+                r#"{"output":""}"#,
+                Duration::ZERO,
+                SearchDelegateError::UpstreamError("fast_path_empty"),
+            ),
+            (
+                200,
+                r#"{"output":"Internal Error ()"}"#,
+                Duration::ZERO,
+                SearchDelegateError::UpstreamError("fast_path_search_failed"),
+            ),
+            (
+                200,
+                r#"{"output":"late"}"#,
+                Duration::from_millis(1500),
                 SearchDelegateError::UpstreamError("fast_path_timeout"),
             ),
         ] {
@@ -893,7 +1054,7 @@ mod tests {
                 true,
             );
             cfg.fast_path_url = url;
-            cfg.fast_path_timeout = Duration::from_millis(60);
+            cfg.fast_path_timeout = Duration::from_millis(500);
             let cli = StubCli {
                 calls: AtomicUsize::new(0),
                 result: Ok(SearchResponse {
@@ -1025,7 +1186,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             supports_filters: true,
         };
-        let response = execute_delegated_search(&cfg, &sample_query(), &cli_ok, Some(&metered))
+        let response = execute_delegated_search(&cfg, &cli_query(), &cli_ok, Some(&metered))
             .await
             .unwrap();
         assert_eq!(cli_ok.calls.load(Ordering::SeqCst), 1);
@@ -1040,7 +1201,6 @@ mod tests {
         );
 
         // CLI filter mismatch fails closed without calling CLI or metered fallback.
-        cfg.cli_supports_filters = false;
         let cli_skip = StubCli {
             calls: AtomicUsize::new(0),
             result: Err(SearchDelegateError::CapabilityUnsupported(
@@ -1055,11 +1215,10 @@ mod tests {
         );
         assert_eq!(cli_skip.calls.load(Ordering::SeqCst), 0);
         assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
-        cfg.cli_supports_filters = true;
 
         // CLI CapabilityUnsupported + allow_extra_fee == false forbids metered fallback.
         assert_eq!(
-            execute_delegated_search(&cfg, &sample_query(), &cli_skip, Some(&metered)).await,
+            execute_delegated_search(&cfg, &cli_query(), &cli_skip, Some(&metered)).await,
             Err(SearchDelegateError::CapabilityUnsupported(
                 "cli_unsupported"
             ))
@@ -1074,7 +1233,7 @@ mod tests {
             result: Err(SearchDelegateError::Unavailable("codex_cli_timeout")),
         };
         assert_eq!(
-            execute_delegated_search(&cfg, &sample_query(), &cli_unavail, Some(&metered)).await,
+            execute_delegated_search(&cfg, &cli_query(), &cli_unavail, Some(&metered)).await,
             Err(SearchDelegateError::Unavailable("codex_cli_timeout"))
         );
         assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
@@ -1085,7 +1244,7 @@ mod tests {
             supports_filters: false,
         };
         assert_eq!(
-            execute_delegated_search(&cfg, &sample_query(), &cli_skip, Some(&metered_no_filters))
+            execute_delegated_search(&cfg, &cli_query(), &cli_skip, Some(&metered_no_filters))
                 .await,
             Err(SearchDelegateError::CapabilityUnsupported(
                 "metered_filters_unsupported"
@@ -1096,7 +1255,7 @@ mod tests {
         // Exhausted call budget stops metered fallback.
         cfg.max_calls = 1;
         assert_eq!(
-            execute_delegated_search(&cfg, &sample_query(), &cli_skip, Some(&metered)).await,
+            execute_delegated_search(&cfg, &cli_query(), &cli_skip, Some(&metered)).await,
             Err(SearchDelegateError::BudgetExhausted)
         );
         assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
@@ -1104,7 +1263,7 @@ mod tests {
         // When CLI also reports CapabilityUnsupported, allow_extra_fee == true, filters match, and
         // budget remains, metered fallback runs once and marks extra_fee_possible = true.
         cfg.max_calls = 2;
-        let response = execute_delegated_search(&cfg, &sample_query(), &cli_skip, Some(&metered))
+        let response = execute_delegated_search(&cfg, &cli_query(), &cli_skip, Some(&metered))
             .await
             .unwrap();
         assert_eq!(metered.calls.load(Ordering::SeqCst), 1);
@@ -1141,5 +1300,116 @@ mod tests {
             task.await.unwrap();
         }
         assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn the_body_is_that_of_codex_and_keeps_every_filter() {
+        let query = SearchQuery {
+            blocked_domains: vec!["example.com".into()],
+            ..sample_query()
+        };
+        let mut body = fast_path_body(&query, "chosen");
+        let id = body.as_object_mut().unwrap().remove("id").unwrap();
+        assert!(!id.as_str().unwrap().is_empty());
+        assert_eq!(
+            body,
+            json!({
+                "model": "chosen",
+                "commands": { "search_query": [{
+                    "q": "rust search",
+                    "recency": 7,
+                    "domains": ["rust-lang.org"],
+                }] },
+                "settings": {
+                    "filters": {
+                        "allowed_domains": ["rust-lang.org"],
+                        "blocked_domains": ["example.com"],
+                    },
+                    "allowed_callers": ["direct"],
+                    "external_web_access": true,
+                },
+                "max_output_tokens": FAST_PATH_OUTPUT_TOKENS,
+            })
+        );
+    }
+
+    #[test]
+    fn the_model_is_the_chosen_one_or_the_first_that_codex_offers() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(codex_model(dir.path()), None);
+        let cache = json!({ "models": [
+            { "slug": "hidden", "visibility": "hide", "priority": 0 },
+            { "slug": "second", "visibility": "list", "priority": 2 },
+            { "slug": "first", "visibility": "list", "priority": 1 },
+        ]});
+        std::fs::write(dir.path().join("models_cache.json"), cache.to_string()).unwrap();
+        for (config, expected) in [
+            ("", "first"),
+            ("model = \"chosen\"", "chosen"),
+            ("model = \"chosen\"\nmodel_provider = \"openai\"", "chosen"),
+            ("model = \"local\"\nmodel_provider = \"ollama\"", "first"),
+        ] {
+            std::fs::write(dir.path().join("config.toml"), config).unwrap();
+            assert_eq!(
+                codex_model(dir.path()).as_deref(),
+                Some(expected),
+                "{config}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_model_goes_to_the_cli_without_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        write_auth(dir.path());
+        std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+        let (url, hits) = mock_search_server(200, r#"{"output":"x"}"#, Duration::ZERO).await;
+        let mut cfg = DelegatedSearchConfig::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            false,
+        );
+        cfg.fast_path_url = url;
+        let cli = StubCli {
+            calls: AtomicUsize::new(0),
+            result: parse_cli_answer(r#"{"results":[]}"#, &cli_query(), "")
+                .map_err(SearchDelegateError::UpstreamError),
+        };
+        let response = execute_delegated_search(&cfg, &cli_query(), &cli, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(cli.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            response.provenance.degraded_reason.as_deref(),
+            Some("fast_path_model_unknown")
+        );
+    }
+
+    #[test]
+    fn the_answer_of_the_cli_is_cut_to_the_count_and_must_have_the_shape() {
+        let query = SearchQuery {
+            count: Some(1),
+            ..cli_query()
+        };
+        let text = "```json\n{\"summary\":\"s\",\"results\":[{\"url\":\"https://a.example/\"},{\"url\":\"https://b.example/\"}]}\n```";
+        let response = parse_cli_answer(text, &query, "").unwrap();
+        assert_eq!(response.summary.as_deref(), Some("s"));
+        assert_eq!(response.provenance.citations.len(), 1);
+        for text in ["", "I could not search."] {
+            assert_eq!(
+                parse_cli_answer(text, &query, ""),
+                Err("codex_cli_shape_mismatch")
+            );
+        }
+    }
+
+    #[test]
+    fn a_cooldown_that_has_ended_no_longer_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        persist_cooldown(dir.path(), 1_000, Duration::from_secs(1));
+        assert_eq!(active_cooldown_ms(dir.path(), 1_500), Some(500));
+        assert_eq!(active_cooldown_ms(dir.path(), 2_000), None);
+        assert_eq!(active_cooldown_ms(dir.path(), 3_000), None);
     }
 }

@@ -1,6 +1,6 @@
 # ADR-0021 Unified Outbox、三维输出决策与线程 `WorkingState`
 
-状态：提案（对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的首期工作包 `P1–P3`，待 owner 批准后实施）。
+状态：已批准（owner，2026-12-26），代码已合入。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的首期工作包 `P1–P3`。
 
 遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向与 [ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0010](0010-postgres-store.md)、[ADR-0019](0019-host-head-tool-approval.md)。
 

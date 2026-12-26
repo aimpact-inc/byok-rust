@@ -1,6 +1,6 @@
 # ADR-0025 分层记忆单一权威、无向量检索索引与安全 Sleep 整理
 
-状态：提案（对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`，待 owner 批准后实施）。
+状态：已批准（owner，2026-12-26），代码已合入，尚未接入运行时。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`。
 
 遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向与 [ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0012](0012-placement-of-remaining-features.md)、[ADR-0020](0020-chief-outbox-routing-and-memory.md)、[ADR-0021](0021-unified-outbox-and-working-state.md)。
 
