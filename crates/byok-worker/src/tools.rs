@@ -30,6 +30,7 @@ mod bash;
 mod edit;
 mod files;
 mod image;
+mod overflow;
 mod read;
 pub(crate) mod text;
 mod todo;
@@ -306,8 +307,15 @@ impl Tools {
             })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
+        let mut files = Files::new(cwd.clone(), &launch.env, limit)?;
+        let redact = crate::redact::Redactor::with_search(
+            launch.provider_key.as_ref(),
+            &launch.search_keys,
+            &launch.mcp_servers,
+        );
+        files.overflow = Some(Arc::new(overflow::Overflow::new(scratch.clone(), redact)?));
         Ok(Self(Arc::new(Session {
-            files: Arc::new(Files::new(cwd.clone(), &launch.env, limit)?),
+            files: Arc::new(files),
             cwd,
             runs_commands: may_do_all,
             scratch,
@@ -405,6 +413,29 @@ impl Tools {
         &self.0.scratch
     }
 
+    pub(crate) async fn bound_mcp_result(
+        &self,
+        result: Value,
+        can_read: bool,
+    ) -> Result<Value, String> {
+        let Some(overflow) = self
+            .0
+            .files
+            .overflow
+            .clone()
+            .filter(|_| overflow::Overflow::needs_mcp_spill(&result))
+        else {
+            return Ok(result);
+        };
+        let running = self.begin().ok_or("the call was cancelled")?;
+        spawn_blocking(move || {
+            let _running = running;
+            overflow.mcp(result, can_read)
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
     /// Runs a tool to its end. As soon as `cancelled` is ready, or when the returned future is
     /// dropped, the call stops, with everything that a command has started.
     pub async fn call(
@@ -456,13 +487,23 @@ impl Tools {
         };
         match prepared {
             Prepared::WebFetch(fetch) => {
-                let _running = running;
-                tokio::select! {
-                    result = fetch.run() => result.into(),
-                    () = &mut cancelled => Err(web_fetch::stopped(Why::Cancelled)).into(),
-                    () = closing => Err(web_fetch::stopped(Why::Cancelled)).into(),
-                    () = out_of_time => Err(web_fetch::stopped(Why::OutOfTime)).into(),
-                }
+                let page = tokio::select! {
+                    result = fetch.run() => match result {
+                        Ok(page) => page,
+                        Err(error) => return Err(error).into(),
+                    },
+                    () = &mut cancelled => return Err(web_fetch::stopped(Why::Cancelled)).into(),
+                    () = closing => return Err(web_fetch::stopped(Why::Cancelled)).into(),
+                    () = out_of_time => return Err(web_fetch::stopped(Why::OutOfTime)).into(),
+                };
+                let overflow = self.0.files.overflow.clone();
+                finished(
+                    spawn_blocking(move || {
+                        let _running = running;
+                        Ok(page.answer(overflow.as_deref()))
+                    })
+                    .await,
+                )
             }
             Prepared::Blocking(call) => {
                 let stop = StopOnDrop(Arc::default());
