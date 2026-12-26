@@ -61,6 +61,7 @@ const KEY: &str = "sk-\"1";
 const MEMORY: &str = "memory ";
 /// A prompt that never ends.
 const WAIT: &str = "wait";
+const EXIT_ON_INTERRUPT: &str = "exit at timeout interrupt";
 const FINAL_USAGE: &str = "final usage at close";
 const STALLED_INTERRUPT: &str = "stalled interrupt";
 /// A prompt for an agent that is not installed.
@@ -344,6 +345,17 @@ impl Control for Playing {
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {
+        if self.prompted(EXIT_ON_INTERRUPT) {
+            std::process::exit(42);
+        }
+        if self.prompted(FINAL_USAGE) {
+            let call = ToolCall {
+                name: "write".into(),
+                arguments: "{}".into(),
+            };
+            let verdict = self.gate.as_ref().unwrap().authorize(&call).await;
+            assert!(matches!(verdict, Verdict::Deny { .. }));
+        }
         if self.prompted(STALLED_INTERRUPT) {
             std::future::pending::<()>().await;
         }
@@ -442,6 +454,7 @@ impl Admission for Admit {
             runtime: Arc::new(self.0.clone()),
             launch,
             host_approves: prompt == ASK
+                || prompt == FINAL_USAGE
                 || [SUBMIT, SEND, INSIST]
                     .iter()
                     .any(|begin| prompt.starts_with(begin)),
@@ -634,7 +647,7 @@ struct Device {
     home: PathBuf,
     trouble: watch::Receiver<String>,
     exchange: AbortHandle,
-    _place: TempDir,
+    _place: Option<TempDir>,
     _running: SemaphorePermit<'static>,
 }
 
@@ -656,9 +669,15 @@ impl Device {
     }
 
     async fn storing(events: Vec<Event>, uploads: Option<Arc<dyn Upload>>) -> Self {
-        let running = RUNNING.acquire().await.unwrap();
         let place = tempfile::tempdir().unwrap();
-        let path = place.path().canonicalize().unwrap();
+        let mut device = Self::in_dir(events, uploads, place.path()).await;
+        device._place = Some(place);
+        device
+    }
+
+    async fn in_dir(events: Vec<Event>, uploads: Option<Arc<dyn Upload>>, root: &Path) -> Self {
+        let running = RUNNING.acquire().await.unwrap();
+        let path = root.canonicalize().unwrap();
         let store = SqliteMailbox::open(&path.join("mailbox")).unwrap();
         let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
         let trouble = connection.trouble();
@@ -712,7 +731,7 @@ impl Device {
             home: path.join("root/agents/agent"),
             trouble,
             exchange: exchange.abort_handle(),
-            _place: place,
+            _place: None,
             _running: running,
         }
     }
@@ -1301,6 +1320,40 @@ async fn a_time_limit_keeps_usage_at_close_without_accepting_late_success() {
     assert_eq!(fail["usage"]["steps"][0]["inputTokens"], 7);
     assert_eq!(fail["usage"]["steps"][1]["inputTokens"], 42);
     assert!(device.host.received("task.complete").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crash_in_interrupt_replays_the_timeout_without_restarting_the_agent() {
+    const ROOT: &str = "BYOK_TIMEOUT_TEST_ROOT";
+    let mut task = offer(EXIT_ON_INTERRUPT);
+    task["limits"] = json!({"maxDurationMs": 3000});
+    if let Some(root) = std::env::var_os(ROOT) {
+        let device = Device::in_dir(vec![usage(7)], None, Path::new(&root)).await;
+        device.host.send("task.offer", &task);
+        device.host.until("task.fail", 1).await;
+        panic!("the interrupt must exit before sending the report");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_crash_in_interrupt_replays_the_timeout_without_restarting_the_agent",
+        ])
+        .env(ROOT, dir.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+    let device = Device::in_dir(vec![], None, dir.path()).await;
+    // The Host retains the original offer at cursor 1 across the device restart.
+    device.host.send("task.offer", &task);
+    let fail = device.host.until("task.fail", 1).await.remove(0);
+    assert_eq!(
+        fail["reason"],
+        "resource limit exceeded: maxDurationMs of 3000"
+    );
+    assert_eq!(fail["usage"]["promptTokens"], 7);
+    assert!(device.seen.lock().unwrap().prompts.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

@@ -262,8 +262,9 @@ pub struct Usage {
 
 /// Where messages to the coordinator go. No call may wait for the coordinator.
 pub trait Outbox: Send + Sync {
-    /// Makes the bytes of the report that `execution` has. They are stored with it, so this happens
-    /// once. `offer` is the stored content of the offer: a report is sealed for the terms in it, and
+    /// Makes the bytes of the report that `execution` has. A timeout may be encoded again with
+    /// final usage before the first send. All deliveries replay identical stored bytes.
+    /// `offer` is the stored content of the offer: a report is sealed for the terms in it, and
     /// after a restart nobody else has them. `turn` is `None` when no session was opened since the
     /// device started. A completed execution always has one. `cancel_reason` is that of the cancellation
     /// that fixed the report.
@@ -725,6 +726,19 @@ impl Shared {
         Ok(servings)
     }
 
+    async fn commit(&self, entry: &Entry, pinned_preparation: Option<&PreparationEntry>) {
+        while let Err(error) = match pinned_preparation {
+            Some(preparation) => {
+                self.journal
+                    .commit_with_preparation(entry, preparation)
+                    .await
+            }
+            None => self.journal.commit(entry).await,
+        } {
+            self.again(error).await;
+        }
+    }
+
     async fn again(&self, error: impl fmt::Display) {
         self.trouble.send_replace(error.to_string());
         sleep(AGAIN).await;
@@ -886,8 +900,8 @@ enum Started {
 impl Worker {
     /// The time limit won the input queue. The event reader can still account for usage
     /// flushed on shutdown. A timeout here is never proof of cleanup for StopWorker.
-    async fn drain_usage(&self, drain: watch::Sender<bool>) {
-        let Some(Started::Open(control, _, _)) = self.started.borrow().clone() else {
+    async fn drain_usage(&self, drain: watch::Sender<bool>, shared: &Shared, entry: &mut Entry) {
+        let Some(Started::Open(control, turn, _)) = self.started.borrow().clone() else {
             return;
         };
         if drain.send(true).is_err() {
@@ -899,6 +913,29 @@ impl Worker {
             drain.closed().await;
         })
         .await;
+
+        // A crash before this commit replays the original timeout. No report has yet been
+        // sent. If the final usage cannot be sealed, keep the already sealed report.
+        let updated = {
+            let turn = lock(&turn);
+            if turn.last_usage.is_none() {
+                return;
+            }
+            shared
+                .outbox
+                .encode(&entry.execution, &entry.offer, Some(&turn), None, None)
+        };
+        match updated {
+            Ok(bytes) => {
+                entry.report = Some(bytes);
+                shared.commit(entry, None).await;
+            }
+            Err(error) => {
+                shared
+                    .trouble
+                    .send_replace(format!("cannot encode final timeout usage: {error:?}"));
+            }
+        }
     }
 
     fn turn(&self) -> Option<Arc<Mutex<Turn>>> {
@@ -916,7 +953,7 @@ impl Task {
             content,
             mut steer,
             mut work,
-            drain,
+            mut drain,
             no_turn,
             cancel_reason,
             body,
@@ -929,15 +966,13 @@ impl Task {
             },
             _ => None,
         };
-        let (decision, report) = self
-            .decide(
-                input,
-                &content,
-                no_turn.as_ref(),
-                cancel_reason.as_deref(),
-                drain,
-            )
-            .await;
+        let (decision, report) = self.decide(
+            input,
+            &content,
+            no_turn.as_ref(),
+            cancel_reason.as_deref(),
+            &mut drain,
+        );
         let effects = match decision {
             Decision::Commit { next, effects } => {
                 let pinned = if matches!(next.phase(), Phase::Claiming { .. }) {
@@ -1055,6 +1090,11 @@ impl Task {
                         worker.right = None;
                         worker.ended.send_replace(true);
                         worker.tools.revoke();
+                        if let Some(drain) = drain.take()
+                            && let Some(entry) = self.entry.as_mut()
+                        {
+                            worker.drain_usage(drain, shared, entry).await;
+                        }
                     }
                 }
                 Effect::StopWorker => {
@@ -1121,25 +1161,19 @@ impl Task {
 
     /// Decides, with the bytes of the report that the decision fixes. When it has none, the input has
     /// not happened, and the device gives a failure in its place.
-    async fn decide(
+    fn decide(
         &self,
         input: Input,
         content: &str,
         no_turn: Option<&NoTurn>,
         cancel_reason: Option<&str>,
-        drain: Option<watch::Sender<bool>>,
+        drain: &mut Option<watch::Sender<bool>>,
     ) -> (Decision, Option<String>) {
         let current = self.entry.as_ref().map(|entry| &entry.execution);
         let offer = self.entry.as_ref().map_or(content, |entry| &entry.offer);
         let outbox = &self.at.shared.outbox;
         let is_fixed = current.is_some_and(|current| current.report().is_some());
         let decision = decide(current, input);
-        if let Some(drain) = drain
-            && fixed(&decision).is_some()
-            && let Some(worker) = &self.worker
-        {
-            worker.drain_usage(drain).await;
-        }
         let turn = self.worker.as_ref().and_then(Worker::turn);
         let encode = |decision: &Decision, no_turn| match fixed(decision).filter(|_| !is_fixed) {
             Some((next, ending)) if next.offer().seals_output && !ending.is_sealed() => {
@@ -1159,6 +1193,8 @@ impl Task {
             Err(Unsealable::Report) => (REPORT_UNSEALABLE, true),
             Err(Unsealable::Key) => (REPORT_UNSEALABLE, false),
         };
+        // An encoding failure has its own terminal report, never a usage update.
+        *drain = None;
         let (reason, retryable) = (reason.into(), false);
         let mut decision = decide(current, Input::Fail { reason, retryable });
         if has_key && let Ok(report) = encode(&decision, None) {
@@ -1206,17 +1242,7 @@ impl Task {
                 message,
             },
         };
-        while let Err(error) = match &pinned_preparation {
-            Some(preparation) => {
-                shared
-                    .journal
-                    .commit_with_preparation(&entry, preparation)
-                    .await
-            }
-            None => shared.journal.commit(&entry).await,
-        } {
-            shared.again(error).await;
-        }
+        shared.commit(&entry, pinned_preparation.as_ref()).await;
         self.entry = Some(entry);
     }
 
