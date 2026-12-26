@@ -596,8 +596,14 @@ fn model_config(
     provider: &Provider,
     key: Option<&ProviderKey>,
     effort: Option<&str>,
+    reasoning: Option<&byok_runtime::PreparedReasoning>,
 ) -> Result<Value, OpenError> {
     let mut config = service::config(provider, key)?;
+    if reasoning.is_some() && effort.is_none() {
+        return Err(OpenError::Unsupported(
+            "prepared reasoning needs an effort".into(),
+        ));
+    }
     if let Some(level) = effort {
         if !matches!(
             level,
@@ -606,6 +612,17 @@ fn model_config(
             return Err(OpenError::Unsupported("effort".into()));
         }
         config["thinking"] = level.into();
+        if let Some(options) = reasoning {
+            if let Some(token) = &options.mapped_effort {
+                config["thinkingLevelMap"] = json!({(level): token});
+            }
+            if let Some(format) = &options.thinking_format {
+                config["thinkingFormat"] = json!(format);
+            }
+            if let Some(supports) = options.supports_reasoning_effort {
+                config["supportsReasoningEffort"] = supports.into();
+            }
+        }
     }
     Ok(config)
 }
@@ -619,6 +636,7 @@ fn configured(launch: &Launch) -> Result<(Provider, Value, Value), OpenError> {
         &provider,
         launch.provider_key.as_ref(),
         launch.effort.as_deref(),
+        launch.prepared.as_ref().and_then(|p| p.reasoning.as_ref()),
     )?;
     if launch.images {
         base["inputModalities"] = json!(["text", "image"]);
@@ -672,7 +690,12 @@ impl Runtime for Pi {
             return Err(failed("the scratch directory must be absolute"));
         }
         check_canonical_uuid(&input.session_id)?;
-        let mut config = model_config(&input.provider, None, input.effort.as_deref())?;
+        let mut config = model_config(
+            &input.provider,
+            None,
+            input.effort.as_deref(),
+            input.reasoning.as_ref(),
+        )?;
         if input.images {
             config["inputModalities"] = json!(["text", "image"]);
         }

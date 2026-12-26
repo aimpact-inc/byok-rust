@@ -1896,7 +1896,14 @@ mod with_a_fake {
 
         launch.provider = Some(provider.clone());
         launch.resume = Some(began.control.session_ref());
-        let mut launches = [(); 6].map(|()| launch.clone());
+        let mut invalid = launch.clone();
+        invalid.effort = Some("unknown-level".into());
+        assert!(matches!(
+            rig.open(invalid).await,
+            Err(OpenError::Unsupported(_))
+        ));
+        let mut launches = [(); 7].map(|()| launch.clone());
+        launches[6].effort = Some("high".into());
         launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
         // Known before anybody claims the task.
         let runtime = rig.runtime(&launch).await;
@@ -1920,6 +1927,7 @@ mod with_a_fake {
             "another `model`",
             "another `base_url`",
             "another `vendor`",
+            "another reasoning effort",
         ]) {
             let refused = rig.open(launch).await.unwrap_err();
             assert!(
@@ -4858,6 +4866,7 @@ mod track_2a {
             env.insert(name.into(), rig.stage.path("home").into());
         }
         PrepareInput {
+            reasoning: None,
             effort: None,
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
@@ -4910,6 +4919,7 @@ mod track_2a {
         launch.env.insert(stage::FAKE_PI.into(), "1".into());
         launch.instructions = Some("prepared-system".into());
         launch.prepared = Some(PreparedLaunch {
+            reasoning: None,
             session_id: session_id.into(),
             history: input.history.clone(),
             expected_request_body_sha256: prepared.body_sha256.clone(),
@@ -4939,6 +4949,7 @@ mod track_2a {
             .insert(stage::FAKE_PI.into(), "1".into());
         mismatch_launch.instructions = Some("prepared-system".into());
         mismatch_launch.prepared = Some(PreparedLaunch {
+            reasoning: None,
             session_id: mismatch_id.into(),
             history: input.history,
             expected_request_body_sha256: "f".repeat(64),
@@ -5209,6 +5220,11 @@ mod track_2a {
         let session_id = "33333333-3333-4333-8333-333333333333";
 
         let prep_input = PrepareInput {
+            reasoning: Some(byok_runtime::PreparedReasoning {
+                mapped_effort: Some("vendor-medium".into()),
+                thinking_format: Some("openai".into()),
+                supports_reasoning_effort: Some(true),
+            }),
             effort: Some("medium".into()),
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
@@ -5224,7 +5240,7 @@ mod track_2a {
                 model: "fixture".into(),
                 context_tokens: 32000,
                 output_tokens: 2048,
-                cache_retention: Some(CacheRetention::Off),
+                cache_retention: None,
                 allow_lan_http: false,
                 ca_cert_path: None,
                 headers: std::collections::BTreeMap::new(),
@@ -5277,6 +5293,7 @@ mod track_2a {
         launch.provider = Some(prep_input.provider.clone());
         launch.instructions = prep_input.instructions.clone();
         launch.prepared = Some(PreparedLaunch {
+            reasoning: prep_input.reasoning.clone(),
             session_id: session_id.into(),
             history: prep_input.history.clone(),
             expected_request_body_sha256: prepared.body_sha256.clone(),
@@ -5288,7 +5305,7 @@ mod track_2a {
         let posted = server.await.unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&posted).unwrap()["reasoning_effort"],
-            "medium"
+            "vendor-medium"
         );
         assert_eq!(sha256_hex(&posted), prepared.body_sha256);
         assert_eq!(posted.len() as u64, prepared.body_bytes);
@@ -5305,9 +5322,11 @@ mod track_2a {
         session.control.close().await.unwrap();
 
         // Tampered digest produces request_digest_mismatch with zero HTTP requests.
+        tamper_launch.effort = prep_input.effort;
         tamper_launch.provider = Some(prep_input.provider);
         tamper_launch.instructions = prep_input.instructions;
         tamper_launch.prepared = Some(PreparedLaunch {
+            reasoning: prep_input.reasoning,
             session_id: "44444444-4444-4444-8444-444444444444".into(),
             history: prep_input.history,
             expected_request_body_sha256: "0".repeat(64),

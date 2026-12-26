@@ -324,6 +324,14 @@ impl Runtime for FakePreparer {
             .unwrap()
             .clone()
             .unwrap_or_default();
+        if let Some(effort) = input.effort {
+            assert_eq!(effort, "medium");
+            assert_eq!(input.provider.vendor, None);
+            assert_eq!(
+                input.reasoning.unwrap().mapped_effort.as_deref(),
+                Some("medium")
+            );
+        }
         let _ = input.prompt;
         Ok(PreparedOutput {
             runtime_name: "pi-runtime".into(),
@@ -843,6 +851,72 @@ async fn salesko_v1_rejections_and_permanent_host_reply_settlement() {
     );
 }
 
+fn salesko_effort(request: &mut InputPreparation) {
+    use byok_wire::v9::Nullable;
+    use byok_wire::v9::input_preparation::{EffortToken, ThinkingLevel, ThinkingLevelMap};
+    let model = &mut request.selection.model;
+    model.reasoning = true;
+    model.provider = byok_wire::v9::common::OpaqueId::new("byok-sdk-binding-zai").unwrap();
+    model.thinking_level_map = Some(ThinkingLevelMap {
+        off: Nullable(None),
+        minimal: Nullable(None),
+        low: Nullable(None),
+        medium: Nullable(Some(EffortToken::new("medium").unwrap())),
+        high: Nullable(Some(EffortToken::new("high").unwrap())),
+        xhigh: Nullable(None),
+        max: Nullable(None),
+    });
+    request.selection.options.reasoning_effort = Some(ThinkingLevel::Medium);
+    request.selection.options.cache_retention =
+        byok_wire::v9::input_preparation::CacheRetention::Short;
+}
+
+#[tokio::test]
+async fn preparation_refuses_an_unsupported_or_unmapped_effort_before_runtime_work() {
+    for case in ["runtime", "model", "unmapped", "compat"] {
+        let (_dir, root) = temp_canonical();
+        let host = Arc::new(MockHost::default());
+        let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
+        let mut fake = FakePreparer::new(vec![]);
+        let mut req = prep_request(
+            &uuid(30),
+            "http://127.0.0.1:9999/v1",
+            "glm-5.3-flash",
+            200_000,
+            vec![],
+            true,
+        );
+        salesko_effort(&mut req);
+        match case {
+            "runtime" => fake.descriptor.effort = false,
+            "model" => req.selection.model.reasoning = false,
+            "unmapped" => {
+                req.selection.options.reasoning_effort =
+                    Some(byok_wire::v9::input_preparation::ThinkingLevel::Low)
+            }
+            "compat" => {
+                req.selection
+                    .model
+                    .compat
+                    .as_mut()
+                    .unwrap()
+                    .supports_reasoning_effort = Some(false)
+            }
+            _ => unreachable!(),
+        }
+        let fake = Arc::new(fake);
+        let (preps, _admission, _outbox, _ws, _homes, _conn) =
+            setup_device(&root, host.clone(), journal, fake.clone(), None).await;
+        preps.take(req).await.unwrap();
+        assert_eq!(
+            host.completions()[0]["reason"],
+            "unsupported_input",
+            "{case}"
+        );
+        assert_eq!(fake.prepare_calls.load(SeqCst), 0);
+    }
+}
+
 #[tokio::test]
 async fn adr0015_five_point_crash_kill_matrix() {
     let (_dir, root) = temp_canonical();
@@ -870,9 +944,7 @@ async fn adr0015_five_point_crash_kill_matrix() {
         true,
     );
 
-    req.selection.model.reasoning = true;
-    req.selection.options.reasoning_effort =
-        Some(byok_wire::v9::input_preparation::ThinkingLevel::Medium);
+    salesko_effort(&mut req);
 
     // Point 1: fail journal write (nothing persisted) -> retry recomputes cleanly.
     toggle.fail_commit_preparation.store(true, SeqCst);
@@ -956,6 +1028,19 @@ async fn adr0015_five_point_crash_kill_matrix() {
     let work = admission.admit(&offer1, &content1, &place).await.unwrap();
     assert!(work.prepared_pin.is_some());
     assert_eq!(work.launch.effort.as_deref(), Some("medium"));
+    assert_eq!(work.launch.provider.as_ref().unwrap().vendor, None);
+    assert_eq!(
+        work.launch
+            .prepared
+            .as_ref()
+            .unwrap()
+            .reasoning
+            .as_ref()
+            .unwrap()
+            .mapped_effort
+            .as_deref(),
+        Some("medium")
+    );
     assert!(matches!(
         base_journal
             .load_preparation_by_reference(&reference)
