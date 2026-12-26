@@ -187,8 +187,19 @@ fn zero_fee_gate_cartesian_matrix_covers_all_four_rows() {
                             },
                         );
                         let expected = match quota_name {
-                            "unknown" => Err(CostGateReason::QuotaUnknown),
-                            "stale" | "reset_due" => Err(CostGateReason::QuotaStale),
+                            "unknown" | "stale" | "reset_due" => match overage {
+                                OverageBilling::ConfirmedDisabled => Ok(0),
+                                OverageBilling::Enabled if allow_overage => Ok(0),
+                                OverageBilling::Unknown if allow_overage && covers_unknown => Ok(0),
+                                OverageBilling::Enabled | OverageBilling::Unknown
+                                    if quota_name == "unknown" =>
+                                {
+                                    Err(CostGateReason::QuotaUnknown)
+                                }
+                                OverageBilling::Enabled | OverageBilling::Unknown => {
+                                    Err(CostGateReason::QuotaStale)
+                                }
+                            },
                             "fresh_below" | "fresh_above" => {
                                 let remaining = if quota_name == "fresh_above" {
                                     500u64
@@ -348,16 +359,13 @@ fn row_one_capacity_preconditions_block_even_with_allow_overage_and_confirmed_di
                 CostGateReason::Throttled,
             ),
             (
-                "unknown",
-                AccountCapacitySnapshot {
-                    quota: QuotaKnowledge::Unknown,
-                    ..snapshot("a", overage, 900, DAY_MS, NOW)
-                },
-                CostGateReason::QuotaUnknown,
+                "depleted cycle despite stale telemetry",
+                snapshot("a", overage, 0, DAY_MS, NOW - 60_001),
+                CostGateReason::Exhausted,
             ),
             (
-                "stale",
-                snapshot("a", overage, 900, DAY_MS, NOW - 60_001),
+                "invalid future observation",
+                snapshot("a", overage, 900, DAY_MS, NOW + 1),
                 CostGateReason::QuotaStale,
             ),
         ] {
@@ -765,7 +773,7 @@ fn pace_config_round_trips_and_rejects_local_overage_billing_self_assertion() {
 #[test]
 fn usage_projection_converts_ratio_to_floor_u64_and_stays_overage_unknown() {
     let cfg = account_cfg();
-    let usage = AccountUsage::Available {
+    let mut usage = AccountUsage::Available {
         plan: None,
         email: None,
         display_name: None,
@@ -774,7 +782,7 @@ fn usage_projection_converts_ratio_to_floor_u64_and_stays_overage_unknown() {
             AccountUsageWindow {
                 label: "5h".into(),
                 used_ratio: 1.0,
-                resets_at: Some("2027-01-15T10:00:00+02:00".into()),
+                resets_at: Some("2027-01-15T11:00:00+02:00".into()),
                 id: None,
                 duration_ms: Some(5 * 3_600_000),
                 scope: None,
@@ -808,6 +816,12 @@ fn usage_projection_converts_ratio_to_floor_u64_and_stays_overage_unknown() {
         snap.short_window,
         ShortWindowState::Throttled { .. }
     ));
+    // A generic limit flag must not shorten the explicit reset when no cycle is configured.
+    if let AccountUsage::Available { rate_limited, .. } = &mut usage {
+        *rate_limited = true;
+    }
+    let unpaced = AccountCapacitySnapshot::from_usage(key("a"), &usage, None, NOW);
+    assert_eq!(unpaced.short_window, snap.short_window);
 }
 
 #[test]
@@ -1256,5 +1270,211 @@ fn an_existing_in_flight_hold_survives_the_removal_of_spending_caps() {
         snapshot("a", OverageBilling::Enabled, 900, WEEK_MS, NOW + 3),
         NOW + 3,
     );
+    assert_eq!(router.reserved_for(&key("a")), 0);
+}
+
+#[test]
+fn eligible_accounts_without_telemetry_are_fallbacks_and_do_not_invent_holds() {
+    let mut cfg = base_config();
+    for name in ["measured", "unread", "stale"] {
+        cfg.set_account(key(name), account_cfg());
+    }
+    let router = PaceRouter::new(cfg).unwrap();
+    let mut unread = AccountCapacitySnapshot::unknown(key("unread"));
+    unread.overage_billing = OverageBilling::ConfirmedDisabled;
+    router.update_snapshot(unread, NOW);
+    router.update_snapshot(
+        snapshot(
+            "stale",
+            OverageBilling::ConfirmedDisabled,
+            950,
+            DAY_MS,
+            NOW - 60_001,
+        ),
+        NOW,
+    );
+    router.update_snapshot(
+        snapshot(
+            "measured",
+            OverageBilling::ConfirmedDisabled,
+            500,
+            WEEK_MS,
+            NOW,
+        ),
+        NOW,
+    );
+    let mut req = RouteRequest {
+        class: PaceClass::Required,
+        allowed_accounts: vec![key("unread"), key("measured"), key("stale")],
+        previous_account: None,
+        retarget: false,
+        allow_overage: None,
+        estimated_cost: None,
+        hard_cap: None,
+    };
+    let measured = router.try_acquire(&req, NOW).unwrap();
+    assert_eq!(measured.account(), &key("measured"));
+    measured.abort_unsent();
+    router.observe_throttle(&key("measured"), NOW + 5_000, NOW);
+    for name in ["unread", "stale"] {
+        req.previous_account = Some(key(name));
+        let selected = router.try_acquire(&req, NOW + 1).unwrap();
+        assert_eq!(selected.account(), &key(name));
+        assert_eq!(selected.reserved_cost(), 0);
+        selected.retain_unknown(NOW + 2);
+        assert_eq!(router.reserved_for(&key(name)), 0);
+    }
+}
+
+#[test]
+fn a_cold_start_needs_permission_for_unknown_billing_and_respects_provider_refusals() {
+    let mut cfg = base_config();
+    cfg.classes
+        .get_mut(&PaceClass::Required)
+        .unwrap()
+        .overage_covers_unknown_billing = true;
+    let router = PaceRouter::new(cfg).unwrap();
+    let mut req = RouteRequest {
+        class: PaceClass::Required,
+        allowed_accounts: vec![key("cold")],
+        previous_account: None,
+        retarget: false,
+        allow_overage: None,
+        estimated_cost: None,
+        hard_cap: None,
+    };
+    assert!(router.try_acquire(&req, NOW).is_err());
+    req.allow_overage = Some(true);
+    router.try_acquire(&req, NOW).unwrap().abort_unsent();
+    router.observe_throttle(&key("cold"), NOW + 100, NOW);
+    assert_eq!(
+        router.try_acquire(&req, NOW + 1).unwrap_err().reason,
+        CostGateReason::Throttled
+    );
+    router.try_acquire(&req, NOW + 100).unwrap().abort_unsent();
+    router.update_snapshot(
+        snapshot(
+            "cold",
+            OverageBilling::ConfirmedDisabled,
+            0,
+            DAY_MS,
+            NOW + 101,
+        ),
+        NOW + 101,
+    );
+    assert_eq!(
+        router.try_acquire(&req, NOW + 70_000).unwrap_err().reason,
+        CostGateReason::Exhausted
+    );
+    router.update_snapshot(AccountCapacitySnapshot::unknown(key("cold")), NOW + 71_000);
+    assert_eq!(
+        router.try_acquire(&req, NOW + 72_000).unwrap_err().reason,
+        CostGateReason::Exhausted
+    );
+    router
+        .try_acquire(&req, NOW + DAY_MS)
+        .unwrap()
+        .abort_unsent();
+}
+
+#[test]
+fn a_model_window_does_not_reduce_the_capacity_of_the_whole_account() {
+    use byok_runtime::AccountUsageScope;
+    for scope in [
+        AccountUsageScope::Model { name: "a".into() },
+        AccountUsageScope::Models {
+            name: "group".into(),
+        },
+    ] {
+        let full = AccountUsageWindow {
+            label: "limited".into(),
+            used_ratio: 1.0,
+            resets_at: Some("2027-01-20T08:00:00Z".into()),
+            id: None,
+            duration_ms: Some(WEEK_MS),
+            scope: Some(scope),
+        };
+        let usage = AccountUsage::Available {
+            plan: None,
+            email: None,
+            display_name: None,
+            rate_limited: false,
+            credits: None,
+            windows: vec![
+                full.clone(),
+                AccountUsageWindow {
+                    duration_ms: None,
+                    ..full.clone()
+                },
+                AccountUsageWindow {
+                    scope: Some(AccountUsageScope::Account),
+                    used_ratio: 0.5,
+                    ..full
+                },
+            ],
+        };
+        let snapshot =
+            AccountCapacitySnapshot::from_usage(key("a"), &usage, Some(&account_cfg()), NOW);
+        assert!(matches!(
+            snapshot.quota,
+            QuotaKnowledge::Known {
+                cycle_remaining: 500,
+                ..
+            }
+        ));
+        assert_eq!(snapshot.short_window, ShortWindowState::Clear);
+    }
+}
+
+#[test]
+fn depleted_account_windows_are_enforced_even_when_not_used_for_cycle_ranking() {
+    let window = |used_ratio| AccountUsageWindow {
+        label: "week".into(),
+        used_ratio,
+        resets_at: Some("2027-01-20T08:00:00Z".into()),
+        id: None,
+        duration_ms: Some(WEEK_MS),
+        scope: None,
+    };
+    for windows in [vec![window(1.1)], vec![window(0.3), window(1.0)]] {
+        let usage = AccountUsage::Available {
+            plan: None,
+            email: None,
+            display_name: None,
+            rate_limited: false,
+            credits: None,
+            windows,
+        };
+        let snap = AccountCapacitySnapshot::from_usage(key("a"), &usage, Some(&account_cfg()), NOW);
+        assert!(matches!(snap.short_window, ShortWindowState::Throttled { until } if until > NOW));
+    }
+}
+
+#[test]
+fn a_known_hard_cap_is_reserved_even_without_a_cycle_ranking_config() {
+    let router = PaceRouter::new(base_config()).unwrap();
+    router.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 150, DAY_MS, NOW),
+        NOW,
+    );
+    let req = RouteRequest {
+        class: PaceClass::Required,
+        allowed_accounts: vec![key("a")],
+        previous_account: None,
+        retarget: false,
+        allow_overage: None,
+        estimated_cost: None,
+        hard_cap: Some(HardCapProof {
+            maximum_charge: 100,
+            shared_pool_atomic: true,
+        }),
+    };
+    let hold = router.try_acquire(&req, NOW).unwrap();
+    assert_eq!(router.reserved_for(&key("a")), 100);
+    assert_eq!(
+        router.try_acquire(&req, NOW).unwrap_err().rejected[&key("a")],
+        CostGateReason::BelowMargin
+    );
+    hold.abort_unsent();
     assert_eq!(router.reserved_for(&key("a")), 0);
 }
