@@ -325,6 +325,9 @@ pub struct PreparedLaunch {
 /// Intentionally carries no `ProviderKey`, no `SearchKeys`, and no `resume`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrepareInput {
+    /// Same model effort as the launch whose first request is being prepared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(with = "pipe::path")]
     pub cwd: PathBuf,
     #[serde(with = "pipe::path")]

@@ -289,6 +289,7 @@ impl FakePreparer {
                 instructions: true,
                 mcp_servers: true,
                 prepare_input: true,
+                effort: true,
                 provider: true,
                 ..byok_runtime::testing::ScriptedRuntime::plain()
                     .descriptor()
@@ -860,7 +861,7 @@ async fn adr0015_five_point_crash_kill_matrix() {
     let (preps, admission, outbox, workspaces, homes, connection) =
         setup_device(&root, host.clone(), toggle.clone(), fake.clone(), None).await;
 
-    let req = prep_request(
+    let mut req = prep_request(
         &uuid(10),
         "http://127.0.0.1:9999/v1",
         "gpt-test",
@@ -868,6 +869,10 @@ async fn adr0015_five_point_crash_kill_matrix() {
         vec![],
         true,
     );
+
+    req.selection.model.reasoning = true;
+    req.selection.options.reasoning_effort =
+        Some(byok_wire::v9::input_preparation::ThinkingLevel::Medium);
 
     // Point 1: fail journal write (nothing persisted) -> retry recomputes cleanly.
     toggle.fail_commit_preparation.store(true, SeqCst);
@@ -936,10 +941,21 @@ async fn adr0015_five_point_crash_kill_matrix() {
 
     // Point 4: offer saved/admitted fails atomic claim commit -> preparation remains unpinned.
     let offer_payload = prepared_offer_json(&reference, &binding_digest, &artifact_digest, &[]);
+    let mut conflict = offer_payload.clone();
+    conflict["target"]["effort"] = json!("low");
+    let (other, content) = offer_envelope("other", &conflict);
+    let err = admission
+        .admit(&other, &content, &Place_dummy(&root.join("conflict")))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Declined::Unable(ref refusal) if refusal.code == Some(DeclineCode::PreparationRequestDigestMismatch))
+    );
     let (offer1, content1) = offer_envelope("attempt-1", &offer_payload);
     let place = Place_dummy(&root.join("place-1"));
     let work = admission.admit(&offer1, &content1, &place).await.unwrap();
     assert!(work.prepared_pin.is_some());
+    assert_eq!(work.launch.effort.as_deref(), Some("medium"));
     assert!(matches!(
         base_journal
             .load_preparation_by_reference(&reference)

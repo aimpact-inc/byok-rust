@@ -103,6 +103,8 @@ pub enum PreparationError {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoredContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub system_prompt: String,
     pub history: Vec<PreparedHistoryMessage>,
     pub prompt: String,
@@ -114,6 +116,7 @@ pub(crate) struct StoredContext {
 /// Everything admission needs after pinning a preparation record.
 #[derive(Clone, Debug)]
 pub(crate) struct PinnedPreparation {
+    pub effort: Option<String>,
     pub entry: PreparationEntry,
     pub launch: PreparedLaunch,
     pub system_prompt: String,
@@ -273,6 +276,19 @@ impl Preparations {
                 .await;
         };
 
+        if push.selection.options.reasoning_effort.is_some()
+            && !candidate.runtime.descriptor().effort
+        {
+            return self
+                .record_and_upload_rejection(
+                    &push,
+                    incoming_digest,
+                    deadline_at,
+                    now,
+                    PreparationRejectionReason::UnsupportedInput,
+                )
+                .await;
+        }
         let provider = match provider_from_selection(&push) {
             Ok(provider) => provider,
             Err(reason) => {
@@ -340,7 +356,13 @@ impl Preparations {
             .iter()
             .map(|serving| serving.address().clone())
             .collect();
+        let effort = push
+            .selection
+            .options
+            .reasoning_effort
+            .map(|level| level.as_str().to_owned());
         let input = PrepareInput {
+            effort: effort.clone(),
             cwd: scratch.clone(),
             scratch: scratch.clone(),
             records: self.records_root.clone(),
@@ -394,6 +416,7 @@ impl Preparations {
         }
 
         let stored_context = StoredContext {
+            effort,
             system_prompt: context.system_prompt,
             history: context.history,
             prompt: context.prompt,
@@ -489,6 +512,7 @@ impl Preparations {
         executable: Option<&Path>,
         chosen_provider: Option<&Provider>,
         requested_model_id: Option<&str>,
+        requested_effort: Option<&str>,
         current_tool_names: &[String],
         current_tool_manifest_digest: &Digest,
         now: u64,
@@ -590,6 +614,13 @@ impl Preparations {
             }
         };
 
+        if requested_effort.is_some() && requested_effort != stored_context.effort.as_deref() {
+            return Err(decline_code(
+                DeclineCode::PreparationRequestDigestMismatch,
+                "the requested effort differs from the prepared input",
+                false,
+            ));
+        }
         let provider = match chosen_provider {
             Some(provider) => provider.clone(),
             None => {
@@ -645,6 +676,7 @@ impl Preparations {
             hide_built_in_tools: artifact.hide_built_in_tools,
         };
         Ok(PinnedPreparation {
+            effort: stored_context.effort,
             entry: pinned_entry,
             launch,
             system_prompt: stored_context.system_prompt,
@@ -865,6 +897,16 @@ fn validate_and_parse(
     if selection.model.input.to_vec().contains(&ModelInput::Image) {
         return Err(PreparationRejectionReason::UnsupportedInput);
     }
+    // A prepared request must never omit an explicit reasoning override.
+    if selection.options.reasoning_effort.is_some()
+        && (!selection.model.reasoning
+            || selection.model.thinking_level_map.is_some()
+            || selection.model.compat.as_ref().is_some_and(|c| {
+                c.supports_reasoning_effort == Some(false) || c.thinking_format.is_some()
+            }))
+    {
+        return Err(PreparationRejectionReason::UnsupportedInput);
+    }
     if selection.options.temperature.is_some() || selection.options.tool_choice.is_some() {
         return Err(PreparationRejectionReason::UnsupportedInput);
     }
@@ -923,7 +965,9 @@ fn provider_from_selection(
     };
     Ok(Provider {
         protocol,
-        vendor: None,
+        vendor: options
+            .reasoning_effort
+            .map(|_| model.provider.as_str().to_owned()),
         plan: None,
         base_url,
         model: model.id.as_str().to_owned(),

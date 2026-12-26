@@ -4949,6 +4949,7 @@ byok-runtime	byok_runtime::OpenError::Unavailable	variant	Unavailable	pub byok_r
 byok-runtime	byok_runtime::OpenError::Unsupported	variant	Unsupported	pub byok_runtime::OpenError::Unsupported(alloc::string::String)	all	-
 byok-runtime	byok_runtime::PrepareInput	struct	PrepareInput	pub struct byok_runtime::PrepareInput	all	-
 byok-runtime	byok_runtime::PrepareInput::cwd	field	cwd	pub byok_runtime::PrepareInput::cwd: std::path::PathBuf	all	-
+byok-runtime	byok_runtime::PrepareInput::effort	field	effort	pub byok_runtime::PrepareInput::effort: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::PrepareInput::env	field	env	pub byok_runtime::PrepareInput::env: alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>	all	-
 byok-runtime	byok_runtime::PrepareInput::executable	field	executable	pub byok_runtime::PrepareInput::executable: core::option::Option<std::path::PathBuf>	all	-
 byok-runtime	byok_runtime::PrepareInput::hide_built_in_tools	field	hide_built_in_tools	pub byok_runtime::PrepareInput::hide_built_in_tools: bool	all	-

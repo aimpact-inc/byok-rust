@@ -1092,6 +1092,53 @@ async fn asks_each_service_in_its_own_way_to_keep_the_conversation() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn effort_reaches_the_provider_in_its_own_format() {
+    for (vendor, effort, field, expected) in [
+        (
+            "openai",
+            Some("medium"),
+            "reasoning_effort",
+            json!("medium"),
+        ),
+        ("qwen", Some("high"), "enable_thinking", json!(true)),
+        ("qwen", Some("off"), "enable_thinking", json!(false)),
+        ("qwen", None, "enable_thinking", Value::Null),
+    ] {
+        let rig = Rig::new();
+        let mut launch = rig.launch();
+        launch.provider = Some(Provider {
+            protocol: Protocol::OpenAiChat,
+            vendor: Some(vendor.into()),
+            ..provider(rig.model.url("v1"))
+        });
+        launch.effort = effort.map(str::to_owned);
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let (events, end) = ask(&mut session, "[[say hi]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        session.control.close().await.unwrap();
+        assert_eq!(rig.bodies()[0][field], expected, "{vendor} {effort:?}");
+        if effort == Some("medium") {
+            launch.resume = Some(session.control.session_ref());
+            launch.effort = Some("low".into());
+            assert!(matches!(
+                rig.open(launch).await,
+                Err(OpenError::NotResumable(_))
+            ));
+            assert_eq!(rig.bodies().len(), 1);
+        }
+    }
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    launch.effort = Some("invented".into());
+    assert!(matches!(
+        rig.open(launch).await,
+        Err(OpenError::Unsupported(_))
+    ));
+    assert!(rig.model.received().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn forwards_plans_local_presets_and_custom_headers() {
     // Direct API subscription plan with custom headers.
     let rig = Rig::new();
@@ -4811,6 +4858,7 @@ mod track_2a {
             env.insert(name.into(), rig.stage.path("home").into());
         }
         PrepareInput {
+            effort: None,
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
             records: rig.stage.path("records"),
@@ -5161,6 +5209,7 @@ mod track_2a {
         let session_id = "33333333-3333-4333-8333-333333333333";
 
         let prep_input = PrepareInput {
+            effort: Some("medium".into()),
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
             records: rig.stage.path("records"),
@@ -5224,6 +5273,7 @@ mod track_2a {
         });
 
         let mut tamper_launch = launch.clone();
+        launch.effort = prep_input.effort.clone();
         launch.provider = Some(prep_input.provider.clone());
         launch.instructions = prep_input.instructions.clone();
         launch.prepared = Some(PreparedLaunch {
@@ -5236,6 +5286,10 @@ mod track_2a {
         let (events, end) = ask(&mut session, "final question").await;
         assert_eq!(end, TurnEnd::Completed);
         let posted = server.await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&posted).unwrap()["reasoning_effort"],
+            "medium"
+        );
         assert_eq!(sha256_hex(&posted), prepared.body_sha256);
         assert_eq!(posted.len() as u64, prepared.body_bytes);
         let rl = events.iter().find_map(|event| match event {

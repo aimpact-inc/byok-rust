@@ -457,6 +457,7 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
     );
 
     let input = PrepareInput {
+        effort: None,
         cwd: "/work".into(),
         scratch: "/scratch".into(),
         records: "/records".into(),
