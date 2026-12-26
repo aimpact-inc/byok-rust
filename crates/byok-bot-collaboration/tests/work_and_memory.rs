@@ -56,7 +56,7 @@ fn confirmation(
         by: owner(),
         partition: partition(scope),
         text_sha256: sha256(text.as_bytes()),
-        message_sha256: anchor.message_sha256,
+        anchor: anchor.clone(),
     }
 }
 
@@ -1126,6 +1126,18 @@ fn nothing_is_promoted_without_the_confirmation_of_the_owner_for_this_very_entry
         recorded_at: NOW + 1,
         ..anchor.clone()
     };
+    let mut other_turn = turn.clone();
+    other_turn.id = turn_id("t-other");
+    other_turn.root = turn_id("t-other");
+    other_turn.thread = tid("other");
+    let Source::Owner { messages, .. } = &mut other_turn.source else {
+        panic!("the owner wrote it");
+    };
+    messages[0].id = "m2".into();
+    let whole_message =
+        build_owner_anchor(tenant(), bot(), &turn, "m1", 0, message.len()).unwrap();
+    let elsewhere_said =
+        build_owner_anchor(tenant(), bot(), &other_turn, "m2", start, message.len()).unwrap();
     let scopes = [
         MemoryScope::Global,
         MemoryScope::project("repo-a").unwrap(),
@@ -1177,10 +1189,6 @@ fn nothing_is_promoted_without_the_confirmation_of_the_owner_for_this_very_entry
                     ..good.clone()
                 },
                 PromotionConfirmation {
-                    message_sha256: sha256(quote.as_bytes()),
-                    ..good.clone()
-                },
-                PromotionConfirmation {
                     partition: MemoryPartition {
                         bot_id: BotId::new("other").unwrap(),
                         ..partition(scope.clone())
@@ -1190,6 +1198,10 @@ fn nothing_is_promoted_without_the_confirmation_of_the_owner_for_this_very_entry
             ];
             let elsewhere = scopes.iter().filter(|other| *other != scope);
             others.extend(elsewhere.map(|other| confirmation(other.clone(), quote, &anchor)));
+            // The same words in another message, for which the owner has not been asked.
+            others.push(confirmation(scope.clone(), quote, &elsewhere_said));
+            // Another part of the same message.
+            others.push(confirmation(scope.clone(), quote, &whole_message));
             for other in &others {
                 assert_eq!(
                     decide(quote, Some(other)),

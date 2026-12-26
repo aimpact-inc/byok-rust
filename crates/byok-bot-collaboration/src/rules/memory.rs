@@ -74,7 +74,8 @@ pub enum AnchorError {
 }
 
 /// The owner's yes to one memory entry, given after seeing it with the whole message that it was
-/// taken from. It covers only this text, this partition and this message.
+/// taken from. It covers only this text, this partition and this message: the same words in another
+/// message are another question.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromotionConfirmation {
@@ -83,8 +84,8 @@ pub struct PromotionConfirmation {
     pub partition: MemoryPartition,
     /// SHA-256 of the UTF-8 bytes of the entry as it was shown.
     pub text_sha256: [u8; 32],
-    /// [`MemoryOriginAnchor::message_sha256`] of the message that was shown with it.
-    pub message_sha256: [u8; 32],
+    /// Where the quote stands in the message that was shown with it.
+    pub anchor: MemoryOriginAnchor,
 }
 
 /// Whether an entry may be written into durable memory.
@@ -339,7 +340,7 @@ pub fn can_promote(
         given.by == *owner
             && given.partition == *partition
             && given.text_sha256 == sha256_bytes(text.as_bytes())
-            && given.message_sha256 == anchor.message_sha256
+            && given.anchor == *anchor
     });
     if is_confirmed {
         PromotionDecision::Confirmed
