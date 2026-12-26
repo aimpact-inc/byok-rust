@@ -1010,3 +1010,369 @@ fn ids_have_the_lengths_of_the_wire() {
     let hash = format!("sha256:{}", "0".repeat(64));
     same!(Digest, common::ContentHash, hash.clone());
 }
+
+mod agent_messages {
+    use super::*;
+    use byok_host::runs::{
+        AgentMessageConsumer, AgentMessageDecision, AgentMessageInput, LateServerConsumers, Runs,
+        ServerConsumers,
+    };
+    use byok_store::{FileBlobs, SqliteStore, StoreError, runs::Due};
+    use byok_wire::v9::agent::{Disposition, ReasonCode};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use support::{attempt, offer_payload, submit_offer};
+
+    struct Consumer(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl AgentMessageConsumer for Consumer {
+        async fn consume(
+            &self,
+            input: AgentMessageInput<'_>,
+        ) -> Result<AgentMessageDecision, StoreError> {
+            assert_eq!(input.tenant.as_str(), "a");
+            assert_eq!(input.attempt.as_str(), "chat.1");
+            assert_eq!(input.run.as_str(), "chat");
+            assert!(!format!("{input:?}").contains(input.payload.body.as_str()));
+            self.0.fetch_add(1, SeqCst);
+            let outcome = match input.payload.body.as_str() {
+                "no" => Disposition::Refused,
+                "wait" => Disposition::Held,
+                "exit" if std::env::var_os("BYOK_TEST_MESSAGE_DB").is_some() => {
+                    std::process::exit(42)
+                }
+                _ => Disposition::Accepted,
+            };
+            Ok(AgentMessageDecision {
+                outcome,
+                reason_code: (outcome == Disposition::Refused)
+                    .then(|| ReasonCode::new("denied").unwrap()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ServerConsumers for Consumer {
+        async fn wake(&self, due: &Due) -> Result<(), StoreError> {
+            assert_eq!(due.run.as_str(), "chat");
+            self.0.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    fn publish(body: &str) -> Value {
+        let mut frame = message(
+            4,
+            "agent.message.publish",
+            "chat.1",
+            json!({
+                "executor":null, "sessionRef":"session-1", "contract":"conversation-turn/v1", "cursor":1,
+                "contentType":"text/markdown", "body":body, "byteCount":body.len(),
+                "contentHash":byok_store::blobs::BlobId::of(body.as_bytes()).to_string(),
+            }),
+        );
+        frame["payload"]["messageId"] = frame["id"].clone();
+        frame
+    }
+
+    async fn open(consumer: Arc<dyn AgentMessageConsumer>) -> (Host, Device) {
+        let mut host = Host::new();
+        host.app.runs = host.app.runs.clone().with_agent_messages(consumer);
+        let device = host.pair("a", 1).await;
+        let mut hello = hello(1, &device);
+        hello["payload"]["capabilities"] = json!(["agent-message-egress"]);
+        assert_eq!(host.outcome_of(&device, hello).await, "accepted -");
+        let mut offer = offer_payload("agent");
+        offer["session"] = json!({"mode":"resume","sessionRef":"session-1"});
+        offer["messageEgress"] = json!({"mode":"required","contract":"conversation-turn/v1","contentType":"text/markdown","maxBytes":32});
+        submit_offer(&host.app, "a", "chat", &device.id, &offer)
+            .await
+            .unwrap();
+        assert_eq!(
+            host.outcome_of(&device, claim(2, "chat.1", &device)).await,
+            "accepted -"
+        );
+        assert_eq!(
+            host.outcome_of(&device, started(3, "chat.1")).await,
+            "accepted -"
+        );
+        (host, device)
+    }
+
+    #[tokio::test]
+    async fn one_frozen_publish_and_one_durable_disposition() {
+        for (text, outcome) in [
+            ("你好", "accepted"),
+            ("direct", "accepted"),
+            ("wait", "held"),
+            ("no", "refused"),
+        ] {
+            let consumer = Arc::new(Consumer(AtomicUsize::new(0)));
+            let (host, device) = open(consumer.clone()).await;
+            let owner = tenant("a");
+            let id = attempt("chat.1");
+            let by = InstallationId::new(&device.id).unwrap();
+            let runs = &host.app.runs;
+            let agent = runs
+                .offer(&owner, &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .terms()
+                .agent_ref
+                .clone();
+            let frame = publish(text);
+            assert_eq!(
+                host.outcome_of(&device, complete(5, "chat.1")).await,
+                "rejected state_conflict"
+            );
+            for (key, bad) in [
+                ("sessionRef", "other"),
+                ("contract", "other"),
+                ("contentType", "text/plain"),
+            ] {
+                let mut other = frame.clone();
+                other["payload"][key] = bad.into();
+                assert_eq!(
+                    host.outcome_of(&device, other).await,
+                    "rejected not_permitted"
+                );
+            }
+            let mut forged = frame.clone();
+            forged["payload"]["contentHash"] = publish("other")["payload"]["contentHash"].clone();
+            assert_eq!(
+                host.outcome_of(&device, forged).await,
+                "rejected payload_invalid"
+            );
+            assert_eq!(
+                host.outcome_of(&device, publish(&"a".repeat(33))).await,
+                "rejected limit_exceeded"
+            );
+            assert_eq!(host.outcome_of(&device, frame.clone()).await, "accepted -");
+            assert_eq!(
+                host.outcome_of(&device, publish("changed")).await,
+                "rejected state_conflict"
+            );
+            let (status, page) = host.poll(&device, "cursor=1").await;
+            assert_eq!(status, StatusCode::OK);
+            let polled: Value = serde_json::from_str(&page).unwrap();
+            let event = &polled["events"][0];
+            assert_eq!(event["type"], "agent.message.disposition");
+            assert_eq!(event["payload"]["outcome"], outcome);
+            assert_eq!(
+                event["payload"]["contentHash"],
+                frame["payload"]["contentHash"]
+            );
+            assert_eq!(event["payload"]["messageId"], frame["id"]);
+            assert_eq!(polled["cursor"], 2);
+            assert!(
+                runs.agent_message(&tenant("b"), &by, &id, &agent)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let saved = runs
+                .agent_message(&owner, &by, &id, &agent)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.payload.body.as_str(), text);
+            assert_eq!(saved.disposition.unwrap().outcome.as_str(), outcome);
+            let expected = if outcome == "accepted" {
+                "accepted -"
+            } else {
+                "rejected state_conflict"
+            };
+            assert_eq!(
+                host.outcome_of(&device, complete(5, "chat.1")).await,
+                expected
+            );
+            assert_eq!(host.outcome_of(&device, frame).await, "duplicate -");
+            assert_eq!(host.poll(&device, "cursor=1").await.1, page);
+            assert_eq!(consumer.0.load(SeqCst), 1);
+            if outcome == "accepted" {
+                if text == "direct" {
+                    byok_store::runs::forget(
+                        runs.store(),
+                        &owner,
+                        &run_id("chat"),
+                        Keep::DEFAULT,
+                        Keep::DEFAULT.after(START),
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    let cleaned = runs
+                        .clean(Keep::DEFAULT, Keep::DEFAULT.after(START), None, 8)
+                        .await
+                        .unwrap();
+                    assert!(cleaned.failed.is_empty());
+                }
+                assert!(
+                    runs.agent_message(&owner, &by, &id, &agent)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    runs.store()
+                        .load_row(&owner, "agent-messages", id.as_str())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .value
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn late_binding_delivers_waiters_once_and_close_releases_unbound_calls() {
+        for bind in [true, false] {
+            let late = Arc::new(LateServerConsumers::default());
+            let (host, device) = open(late.clone()).await;
+            let due = Due {
+                tenant: tenant("a"),
+                run: run_id("chat"),
+                at: START,
+            };
+            let consumer = Arc::new(Consumer(AtomicUsize::new(0)));
+            let mut wake = pin!(late.wake(&due));
+            let frame = [publish("ready")];
+            let mut delivery = pin!(host.report(&device, &frame));
+            let by = InstallationId::new(&device.id).unwrap();
+            let id = attempt("chat.1");
+            let agent = host
+                .app
+                .runs
+                .offer(&due.tenant, &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .terms()
+                .agent_ref
+                .clone();
+            let reserved = async {
+                while host
+                    .app
+                    .runs
+                    .agent_message(&due.tenant, &by, &id, &agent)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = &mut wake => panic!("wake did not wait"),
+                _ = &mut delivery => panic!("publish did not wait"),
+                _ = reserved => {}
+            }
+            if bind {
+                late.bind(consumer.clone()).unwrap()
+            } else {
+                late.close()
+            }
+            assert!(late.bind(consumer.clone()).is_err());
+            assert_eq!(wake.await.is_ok(), bind);
+            assert_eq!(delivery.await.0.is_success(), bind);
+            assert_eq!(consumer.0.load(SeqCst), if bind { 2 } else { 0 });
+            late.close();
+            assert!(late.wake(&due).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_exit_in_the_consumer_keeps_the_reservation_for_exact_retry() {
+        const ROOT: &str = "BYOK_TEST_MESSAGE_DB";
+        let consumer = Arc::new(Consumer(AtomicUsize::new(0)));
+        if let Some(root) = std::env::var_os(ROOT) {
+            let path = std::path::PathBuf::from(root);
+            let mut host = Host::new();
+            host.app.runs = Runs::alone(
+                Arc::new(SqliteStore::open(&path.join("byok.sqlite")).unwrap()),
+                Arc::new(FileBlobs::open(&path.join("blobs"), support::BLOBS).unwrap()),
+            )
+            .with_agent_messages(consumer);
+            let mut device = Device::new(1);
+            (device.id, device.token) = serde_json::from_reader(std::io::stdin()).unwrap();
+            let response = host.report(&device, &[publish("exit")]).await;
+            panic!("consumer did not exit: {:?}", response.0);
+        }
+        let (host, device) = open(consumer.clone()).await;
+        let dir = host.dir;
+        drop(host.app);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "agent_messages::a_host_exit_in_the_consumer_keeps_the_reservation_for_exact_retry",
+            ])
+            .env(ROOT, dir.path())
+            .env("TMPDIR", dir.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(json!([device.id, device.token]).to_string().as_bytes())
+            .unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(42));
+        let mut host = Host::new();
+        host.app.runs = Runs::alone(
+            Arc::new(SqliteStore::open(&dir.path().join("byok.sqlite")).unwrap()),
+            Arc::new(FileBlobs::open(&dir.path().join("blobs"), support::BLOBS).unwrap()),
+        )
+        .with_agent_messages(consumer.clone());
+        let id = attempt("chat.1");
+        let agent = host
+            .app
+            .runs
+            .offer(&tenant("a"), &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .terms()
+            .agent_ref
+            .clone();
+        let saved = host
+            .app
+            .runs
+            .agent_message(
+                &tenant("a"),
+                &InstallationId::new(&device.id).unwrap(),
+                &id,
+                &agent,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saved.disposition.is_none());
+        assert_eq!(
+            host.outcome_of(&device, publish("changed")).await,
+            "rejected state_conflict"
+        );
+        assert_eq!(
+            host.outcome_of(&device, hello(6, &device)).await,
+            "accepted -"
+        );
+        assert_eq!(
+            host.outcome_of(&device, publish("exit")).await,
+            "rejected not_permitted"
+        );
+        assert_eq!(consumer.0.load(SeqCst), 0);
+        let mut restored = hello(7, &device);
+        restored["payload"]["capabilities"] = json!(["agent-message-egress"]);
+        assert_eq!(host.outcome_of(&device, restored).await, "accepted -");
+        assert_eq!(
+            host.outcome_of(&device, publish("exit")).await,
+            "accepted -"
+        );
+        assert_eq!(consumer.0.load(SeqCst), 1);
+    }
+}

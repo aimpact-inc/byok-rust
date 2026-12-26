@@ -122,6 +122,25 @@ impl App {
         let tenant = &device.tenant;
         let message = match &delivery.mail {
             Mail::Attempt(message) => message,
+            Mail::Row { area, key, version } if area == byok_store::runs::AGENT_MESSAGES => {
+                let attempt = AttemptId::new(key).map_err(internal)?;
+                let Some((reply, at)) = self
+                    .runs
+                    .message_delivery(tenant, &device.installation, &attempt, version)
+                    .await
+                    .map_err(internal)?
+                else {
+                    return Ok(None);
+                };
+                let header = Header {
+                    id: version.clone(),
+                    ts: date_time(at),
+                    task_id: Some(key.clone()),
+                    session_ref: None,
+                    seq: Some(safe(delivery.seq)?.get()),
+                };
+                return entry(header, &Payload::from(reply)).map(Some);
+            }
             Mail::Row { area, key, version } if area == homes::AREA => {
                 return self.render_home(device, delivery.seq, key, version).await;
             }

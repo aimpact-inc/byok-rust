@@ -142,6 +142,24 @@ impl Readers {
         submission: &Submission,
         offer: &Offer,
     ) -> Result<(), JoinError<UnknownBlob>> {
+        if offer.terms().message_egress.is_some() {
+            if !matches!(offer, Offer::Plain(_)) || runs.consumer.is_none() {
+                return Err(StoreError::Backend(
+                    "agent message egress needs a plain offer and a consumer".into(),
+                )
+                .into());
+            }
+            if !runs
+                .greeting(tenant, &submission.installation)
+                .await?
+                .is_some_and(|g| g.value.messages)
+            {
+                return Err(StoreError::Backend(
+                    "installation did not advertise agent-message-egress".into(),
+                )
+                .into());
+            }
+        }
         for blob in named(offer) {
             let (id, check) = runs.known(tenant, &blob).await?;
             // The first check holds, so a blob that changes between two offers is a lost race.

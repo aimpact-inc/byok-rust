@@ -59,6 +59,7 @@ fn main_thread() -> ThreadId {
 /// What the owner has set.
 #[derive(Clone, Debug)]
 struct Settings {
+    needs_message: bool,
     outcome: Option<content::OutcomeOffer>,
     nowhere: bool,
     nowhere_reason: &'static str,
@@ -87,6 +88,25 @@ struct Fixed(Arc<Mutex<Settings>>, Meanwhile);
 
 #[async_trait]
 impl Product for Fixed {
+    async fn message_egress(
+        &self,
+        _: &TenantId,
+        _: &Thread,
+        _: &Turn,
+    ) -> Result<Option<byok_wire::v9::offer::MessageEgress>, StoreError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .needs_message
+            .then(|| byok_wire::v9::offer::MessageEgress {
+                mode: byok_wire::v9::offer::MessageEgressMode::Required,
+                contract: byok_wire::v9::common::MessageContract::new("reply/v1").unwrap(),
+                content_type: byok_wire::v9::common::MessageContentType::Markdown,
+                max_bytes: byok_wire::v9::Int::new(1024).unwrap(),
+            }))
+    }
+
     async fn outcome_offer(
         &self,
         _: &TenantId,
@@ -322,6 +342,7 @@ struct Stage {
 impl Stage {
     async fn new() -> Self {
         let settings = Settings {
+            needs_message: false,
             outcome: None,
             nowhere: false,
             nowhere_reason: "no model",
@@ -378,7 +399,7 @@ impl Stage {
         registry.add_action(Box::new(self.mails.clone())).unwrap();
         let store = self.store();
         self.clock.now.fetch_max(self.now, SeqCst);
-        Turns::new(Parts {
+        let parts = Parts {
             store: store.clone(),
             actions: store,
             blobs: Arc::new(NoBlobs),
@@ -386,7 +407,15 @@ impl Stage {
             environment: Arc::new(self.clock.clone()),
             product: Arc::new(Fixed(self.settings.clone(), self.meanwhile.clone())),
             keep: Keep::DEFAULT,
-        })
+        };
+        if self.settings.lock().unwrap().needs_message {
+            Turns::new_with_agent_messages(
+                parts,
+                Arc::new(byok_host::runs::LateServerConsumers::default()),
+            )
+        } else {
+            Turns::new(parts)
+        }
     }
 
     async fn say(&mut self, text: &str) -> TurnId {
@@ -552,6 +581,44 @@ impl Stage {
 
 fn is_success(ending: Option<Ending>) -> bool {
     matches!(ending, Some(Ending::Succeeded { .. }))
+}
+
+#[tokio::test]
+async fn enabling_message_delivery_changes_the_frozen_opening() {
+    let mut stage = Stage::new().await;
+    stage.say("one").await;
+    let first = stage.offer().await;
+    assert!(first.offer.terms().message_egress.is_none());
+    stage
+        .complete(&first, "first answer", "session", None)
+        .await;
+    stage.settings.lock().unwrap().needs_message = true;
+    stage
+        .host()
+        .runs()
+        .greet(
+            &tenant(),
+            &device(),
+            &[
+                "agent-home-projection".into(),
+                "agent-message-egress".into(),
+            ],
+        )
+        .await
+        .unwrap();
+    stage.say("two").await;
+    let next = stage.offer().await;
+    assert_eq!(next.session(), None);
+    assert_eq!(
+        next.offer
+            .terms()
+            .message_egress
+            .as_ref()
+            .unwrap()
+            .contract
+            .as_str(),
+        "reply/v1"
+    );
 }
 
 #[tokio::test]

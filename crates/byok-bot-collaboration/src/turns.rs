@@ -63,6 +63,17 @@ const LATER_MS: u64 = 60 * 60 * 1000;
 /// What a product decides about its Bots.
 #[async_trait]
 pub trait Product: Send + Sync {
+    /// Require one message in addition to the result document. The product must
+    /// install its consumer when constructing Turns. Dreams never publish messages.
+    async fn message_egress(
+        &self,
+        _tenant: &TenantId,
+        _thread: &Thread,
+        _turn: &Turn,
+    ) -> Result<Option<byok_wire::v9::offer::MessageEgress>, StoreError> {
+        Ok(None)
+    }
+
     /// Select a scheduled dream's template and optional completed history together. `after`
     /// is the last turn covered by a successful dream, not the last one offered.
     async fn dream_placement(
@@ -236,6 +247,21 @@ impl fmt::Debug for Turns {
 
 impl Turns {
     pub fn new(parts: Parts) -> Self {
+        Self::build(parts, None)
+    }
+
+    /// Both the HTTP application and the Bot writer must use [`Self::runs`].
+    pub fn new_with_agent_messages(
+        parts: Parts,
+        consumer: Arc<dyn byok_host::runs::AgentMessageConsumer>,
+    ) -> Self {
+        Self::build(parts, Some(consumer))
+    }
+
+    fn build(
+        parts: Parts,
+        consumer: Option<Arc<dyn byok_host::runs::AgentMessageConsumer>>,
+    ) -> Self {
         let Parts {
             store,
             actions,
@@ -253,7 +279,10 @@ impl Turns {
             store: store.clone(),
             environment: environment.clone(),
         };
-        let runs = Runs::new(store, blobs, Arc::new(ear));
+        let mut runs = Runs::new(store, blobs, Arc::new(ear));
+        if let Some(consumer) = consumer {
+            runs = runs.with_agent_messages(consumer);
+        }
         Self {
             bots: Bots::new(runs.clone()),
             runs,
@@ -1119,10 +1148,13 @@ impl Turns {
             actions,
         );
         let policy = self.product.outcome_offer(tenant, &thread, &turn).await?;
-        let opening = match opening.freeze(policy.as_ref()) {
+        let mut opening = match opening.freeze(policy.as_ref()) {
             Ok(opening) => opening,
             Err(error) => return block(error.to_string(), basis).await,
         };
+        if !turn.is_dream() {
+            opening.message_egress = self.product.message_egress(tenant, &thread, &turn).await?;
+        }
         let state = ear::state(store, &*self.product, tenant, &thread, &opening.actions).await?;
         let told = context.told(id, &turn.id, state.as_ref(), &opening.actions);
         let (before, revision) = load::<Told>(store, tenant, id.as_str()).await?;

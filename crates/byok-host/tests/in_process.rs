@@ -583,7 +583,22 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
         hold_ms: 10_000,
         ..Settings::default()
     };
-    let (app, contents) = make_app(&place, settings);
+    struct Inbox;
+    #[async_trait]
+    impl byok_host::runs::AgentMessageConsumer for Inbox {
+        async fn consume(
+            &self,
+            input: byok_host::runs::AgentMessageInput<'_>,
+        ) -> Result<byok_host::runs::AgentMessageDecision, byok_store::StoreError> {
+            assert_eq!(input.payload.body.as_str(), "first reply");
+            Ok(byok_host::runs::AgentMessageDecision {
+                outcome: byok_wire::v9::agent::Disposition::Accepted,
+                reason_code: None,
+            })
+        }
+    }
+    let (mut app, contents) = make_app(&place, settings);
+    app.runs = app.runs.with_agent_messages(Arc::new(Inbox));
     let logged = Arc::new(Mutex::new(Vec::<String>::new()));
     let poll_active = Arc::new(AtomicUsize::new(0));
     let poll_dropped = Arc::new(Notify::new());
@@ -683,6 +698,7 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
         runtime: Arc::new(RecordingRuntime {
             inner: ScriptedRuntime::new(Descriptor {
                 id: Executor::new("pi").unwrap(),
+                mcp_servers: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             }),
             prompts: prompts.clone(),
@@ -774,7 +790,32 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
         );
     }
 
-    // Task 3: Host cancellation stops a running task and preserves Cancelled outcome (I3).
+    // A real device waits for the Host disposition before completing.
+    let mut reply = offer_payload("agent");
+    reply["agentMemory"] = json!("none");
+    reply["instruction"] = json!("first reply");
+    reply["messageEgress"] = json!({
+        "mode": "required", "contract": "conversation-turn/v1",
+        "contentType": "text/markdown", "maxBytes": 65536,
+    });
+    submit_offer(&app, "a", "reply", &device_id, &reply)
+        .await
+        .unwrap();
+    assert!(matches!(
+        wait_outcome(&app, "a", "reply.1").await.outcome(),
+        Some(Outcome::Completed { .. })
+    ));
+    assert!(
+        watched
+            .answers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, answer)| *kind == MessageType::AgentMessagePublish
+                && *answer == MailAnswer::Accepted)
+    );
+
+    // Host cancellation stops a running task and preserves Cancelled outcome (I3).
     let mut offer3 = offer_payload("agent");
     offer3["agentMemory"] = json!("none");
     offer3["instruction"] = json!("endless");
