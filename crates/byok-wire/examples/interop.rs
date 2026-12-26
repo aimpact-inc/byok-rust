@@ -7,6 +7,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::{BufRead as _, Write as _};
 use std::sync::Arc;
@@ -19,20 +20,25 @@ use byok_wire::direct_channel::{
 };
 use byok_wire::hpke::{self, P256PrivateKey, P256PublicKey};
 use byok_wire::member::{
-    Change, MemberBundle, MemberChain, MemberKeys, PairingVerification, approval_code,
+    Change, MemberBundle, MemberChain, MemberId, MemberKeys, PairingVerification, approval_code,
 };
 use byok_wire::proof::{
-    Claims, DeviceAssertionClaims, DeviceKeyRow, DeviceProofClaims, DeviceSigningKey,
+    AgentRef, Claims, DeviceAssertionClaims, DeviceKeyRow, DeviceProofClaims, DeviceSigningKey,
     Envelope as Signed, ExpectedBinding, ProofLimits, ProofRequest, TaskAssertionClaims, Valid,
     VerifyError,
 };
 use byok_wire::provider_secret::{
     ModelConfig, ProvisioningConfig, ProvisioningHeader, ProvisioningRequest,
 };
-use byok_wire::sealed::{ScopeEpoch, ScopeKey, ScopeKeyPackage};
-use byok_wire::v9::Positive;
-use byok_wire::v9::common::{ContentHash, NonEmpty};
-use byok_wire::v9::sealed::{SealedCategory, SealedChainHead};
+use byok_wire::sealed::{
+    Binding, IdentityValue, Opener, ScopeEpoch, ScopeKey, ScopeKeyPackage, SealedContent,
+    SealedDirection, Sealer, Target,
+};
+use byok_wire::v9::common::{ContentHash, NonEmpty, Uuid};
+use byok_wire::v9::json::Json;
+use byok_wire::v9::lifecycle::{SealedSteer, Steer};
+use byok_wire::v9::sealed::{SealedCategory, SealedChainHead, SealedInput};
+use byok_wire::v9::{Envelope, Header, Payload, Positive};
 use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -229,6 +235,10 @@ fn write_chain(request: &Value, rng: &mut SeededRng) -> Answer {
         members: &members,
     };
     append(policy, &client)?;
+    if text(request, "op") == "seal" {
+        let envelope = seal(request, rng, &client, chain.head().unwrap())?;
+        return Ok(json!({"entries": entries, "sender": client.id().as_str(), "sealed": envelope}));
+    }
     device.begin_kem_rotation(rng).unwrap();
     append(Change::Rotate(device.next_kem().unwrap()), &device)?;
     append(Change::Remove(device.id()), &client)?;
@@ -240,18 +250,124 @@ fn write_chain(request: &Value, rng: &mut SeededRng) -> Answer {
     Ok(json!({ "entries": entries, "head": head }))
 }
 
-fn apply_chain(request: &Value) -> Answer {
+fn verified_chain(request: &Value) -> Result<MemberChain, String> {
     let entries: Vec<&str> = request["entries"]
         .as_array()
         .unwrap()
         .iter()
         .map(|entry| entry.as_str().unwrap())
         .collect();
-    let chain = MemberChain::empty(non_empty(text(request, "tenantId")))
+    MemberChain::empty(non_empty(text(request, "tenantId")))
         .apply(&entries)
-        .map_err(refused("ChainError"))?;
+        .map_err(refused("ChainError"))
+}
+
+fn apply_chain(request: &Value) -> Answer {
+    let chain = verified_chain(request)?;
     let members: Vec<_> = chain.members().map(|member| member.id().as_str()).collect();
     Ok(json!({ "head": head_json(chain.head().unwrap()), "members": members }))
+}
+
+fn steer_binding(request: &Value) -> Binding {
+    Binding {
+        tenant_id: non_empty(text(request, "tenantId")),
+        family: "task.steer".into(),
+        direction: SealedDirection::ServerToDaemon,
+        identity: BTreeMap::from(["taskId", "steerId"].map(|field| {
+            (
+                field.to_owned(),
+                IdentityValue::Text(non_empty(text(request, field))),
+            )
+        })),
+        target: Target::Device(non_empty("device-1")),
+        agent_ref: Some(AgentRef {
+            agent_id: "agent-1".into(),
+            profile_revision: "3".into(),
+        }),
+        categories: vec![SealedCategory::TaskInput],
+    }
+}
+
+fn seal(
+    request: &Value,
+    rng: &mut SeededRng,
+    sender: &MemberKeys,
+    head: &SealedChainHead,
+) -> Answer {
+    let binding = steer_binding(request);
+    let Ok(Json::Object(content)) = Json::parse(text(request, "content")) else {
+        panic!("`content` is not an object");
+    };
+    let sealer = Sealer {
+        scope_key: &scope_key(request),
+        scope_id: &non_empty(text(request, "scopeId")),
+        epoch: positive(&request["epoch"]),
+        chain_head: head,
+        sender,
+        category: SealedCategory::TaskInput,
+        binding: &binding,
+    };
+    let max_bytes = usize::try_from(number(request, "maxBytes")).unwrap();
+    let sealed = sealer
+        .seal(&content, max_bytes, rng)
+        .map_err(refused("SealError"))?;
+    let (fields, blob) = match sealed {
+        SealedContent::Inline(fields) => (fields, None),
+        SealedContent::Blob(upload) => {
+            let blob = encode(upload.ciphertext());
+            let fields = upload.finish("blob-1".to_owned(), "application/octet-stream".to_owned());
+            (fields, Some(blob))
+        }
+    };
+    let steer = Steer::Sealed(SealedSteer {
+        steer_id: Uuid::new(text(request, "steerId")).unwrap(),
+        sealed: SealedInput::new(fields).map_err(refused("PayloadError"))?,
+    });
+    let header = Header {
+        id: text(request, "messageId").to_owned(),
+        ts: "2026-12-23T00:00:00.000Z".to_owned(),
+        task_id: Some(text(request, "taskId").to_owned()),
+        session_ref: None,
+        seq: Some(1),
+    };
+    let envelope = Envelope::new(header, &Payload::from(steer)).map_err(refused("DecodeError"))?;
+    Ok(json!({ "envelope": envelope.encode().unwrap(), "blob": blob }))
+}
+
+fn open(request: &Value) -> Answer {
+    let envelope = Envelope::decode(text(request, "envelope")).map_err(refused("DecodeError"))?;
+    assert_eq!(envelope.task_id(), Some(text(request, "taskId")));
+    let payload = envelope.typed().map_err(refused("PayloadError"))?;
+    let Payload::TaskSteer(steer) = payload else {
+        panic!("not a steer");
+    };
+    let Steer::Sealed(steer) = *steer else {
+        panic!("not a sealed steer");
+    };
+    let chain = verified_chain(request)?;
+    let fields = &steer.sealed;
+    let binding = steer_binding(request);
+    assert_eq!(steer.steer_id.as_str(), text(request, "steerId"));
+    assert_eq!(chain.head(), Some(&fields.chain_head));
+    let policy = chain.scope(text(request, "scopeId")).unwrap();
+    let id = MemberId::new(fields.sender.as_str()).unwrap();
+    assert!(policy.members.contains(&id) && policy.categories.contains(&fields.category));
+    let sender = chain.member(&id).unwrap();
+    let blob = request["blob"].as_str().map(|_| bytes(request, "blob"));
+    let opener = Opener {
+        scope_id: &non_empty(text(request, "scopeId")),
+        min_epoch: positive(&request["epoch"]),
+        binding: &binding,
+    };
+    let verified = opener
+        .verify(fields, sender, blob.as_deref())
+        .map_err(refused("Verify"))?;
+    // Negative cases omit the key entirely. Reaching this lookup must fail the test.
+    let key = scope_key(request);
+    let opened = verified
+        .open(&key, usize::try_from(number(request, "maxBytes")).unwrap())
+        .map_err(refused("OpenError"))?;
+    Ok(json!({"content": opened.as_json(), "sender": opened.sender().as_str()}))
 }
 
 fn pairing_write(request: &Value, rng: &mut SeededRng) -> Answer {
@@ -344,7 +460,8 @@ impl State {
                 let now = i64::try_from(number(request, "nowMs")).unwrap();
                 envelope.verify(&expected(request), &row(request), now, 300_000)
             }),
-            "chain_write" => write_chain(request, rng),
+            "chain_write" | "seal" => write_chain(request, rng),
+            "open" => open(request),
             "chain_apply" => apply_chain(request),
             "package_wrap" => {
                 let scope = scope_epoch(&request["scope"]);

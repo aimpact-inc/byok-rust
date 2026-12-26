@@ -1,5 +1,5 @@
 // Proves that the Rust and the TypeScript implementation of wire v9 read each other. The
-// TypeScript side is the published SDK. The Rust side is `crates/byok-wire/examples/interop.rs`,
+// base cases run against the published SDK. The Rust side is `crates/byok-wire/examples/interop.rs`,
 // one process per case. Every kind runs in both directions, and each direction also changes one
 // byte and expects the refusal of the check that guards that byte.
 //
@@ -178,9 +178,9 @@ class Rust {
     return answer.ok;
   }
 
-  async refuses(op: string, args: Json, kind: string): Promise<void> {
+  async refuses(op: string, args: Json, kind: string, changed = 'input'): Promise<void> {
     const answer = await this.answer({ op, ...args });
-    equal(answer.err, kind, `Rust on the changed input of \`${op}\``);
+    equal(answer.err, kind, `Rust on the changed ${changed} of \`${op}\``);
   }
 
   async close() {
@@ -527,9 +527,7 @@ async function tsMember(tenantId: string, deviceId?: string) {
   return { record, keys, bundle };
 }
 
-async function chainTsWrites(rust: Rust) {
-  const tenantId = `tenant-${id()}`;
-  const scopeId = `scope-${id()}`;
+export async function scopedMembers(tenantId: string, scopeId: string) {
   const client = await tsMember(tenantId);
   const device = await tsMember(tenantId, 'device-1');
   const entries: string[] = [];
@@ -558,6 +556,14 @@ async function chainTsWrites(rust: Rust) {
     },
     client,
   );
+  return { client, device, entries, append, get head() { return head!; } };
+}
+
+async function chainTsWrites(rust: Rust) {
+  const tenantId = `tenant-${id()}`;
+  const scopeId = `scope-${id()}`;
+  const chain = await scopedMembers(tenantId, scopeId);
+  const { client, device, entries, append } = chain;
   const rotating = await openMemberKeyRecord(await beginMemberKemRotation(device.record));
   check(rotating?.nextKem, 'next KEM key');
   const next = await createMemberKeyBundle({
@@ -575,7 +581,7 @@ async function chainTsWrites(rust: Rust) {
   await append('remove', { memberId: device.bundle.memberId }, client);
   await append('shred', { scopeId }, client);
   const applied = await rust.ok('chain_apply', { tenantId, entries });
-  equal(applied, { head, members: [client.bundle.memberId] }, 'chain');
+  equal(applied, { head: chain.head, members: [client.bundle.memberId] }, 'chain');
   await rust.refuses(
     'chain_apply',
     { tenantId, entries: changedChain(entries, scopeId) },
@@ -777,7 +783,10 @@ async function approvalTsWrites(rust: Rust) {
 const RUST = 'Rust -> TS';
 const TS = 'TS -> Rust';
 
-const cases: [kind: string, direction: string, run: (rust: Rust) => Promise<unknown>][] = [
+export { Rust, RUST, TS, awkwardText, b64, check, equal, flip, flipByte, id, unb64, uuid };
+export type Case = [kind: string, direction: string, run: (rust: Rust) => Promise<unknown>];
+
+const cases: Case[] = [
   ['HPKE ciphertext', RUST, hpkeRustWrites],
   ['HPKE ciphertext', TS, hpkeTsWrites],
   ['direct channel frame, Rust host', RUST, async (rust) => {
@@ -814,21 +823,25 @@ const cases: [kind: string, direction: string, run: (rust: Rust) => Promise<unkn
   ['approval code', TS, approvalTsWrites],
 ];
 
-let failed = 0;
-for (const [kind, direction, run] of cases) {
-  const ownSeed = `${seed}/${kind}/${direction}`;
-  const rust = new Rust(ownSeed);
-  try {
-    await run(rust);
-    await rust.close();
-    console.log(`ok    ${direction}  ${kind}`);
-  } catch (error) {
-    failed += 1;
-    console.log(`FAIL  ${direction}  ${kind}`);
-    console.log(error);
-    console.log(`INTEROP_SEED=${seed}`);
-    console.log(rust.transcript.join('\n'));
+export async function runCases(cases: Case[]) {
+  let failed = 0;
+  for (const [kind, direction, run] of cases) {
+    const ownSeed = `${seed}/${kind}/${direction}`;
+    const rust = new Rust(ownSeed);
+    try {
+      await run(rust);
+      await rust.close();
+      console.log(`ok    ${direction}  ${kind}`);
+    } catch (error) {
+      failed += 1;
+      console.log(`FAIL  ${direction}  ${kind}`);
+      console.log(error);
+      console.log(`INTEROP_SEED=${seed}`);
+      console.log(rust.transcript.join('\n'));
+    }
   }
+  console.log(`${cases.length - failed} of ${cases.length} passed, INTEROP_SEED=${seed}`);
+  process.exit(failed === 0 ? 0 : 1);
 }
-console.log(`${cases.length - failed} of ${cases.length} passed, INTEROP_SEED=${seed}`);
-process.exit(failed === 0 ? 0 : 1);
+
+if (import.meta.main) await runCases(cases);
