@@ -304,11 +304,15 @@ fn account_config_apply_env_and_identity_matching() {
     let mut env = std::collections::BTreeMap::new();
     env.insert("runtime_config_dir".into(), "/old".into());
     assert!(cfg.apply_env(&mut env, Path::new("relative/dir")).is_err());
-    cfg.apply_env(&mut env, Path::new("/isolated/dir")).unwrap();
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join("isolated")
+        .join("dir");
+    cfg.apply_env(&mut env, &dir).unwrap();
     assert!(!env.contains_key(OsStr::new("runtime_config_dir")));
     assert_eq!(
         env.get(OsStr::new("RUNTIME_CONFIG_DIR")).unwrap(),
-        "/isolated/dir"
+        dir.as_os_str()
     );
 
     let a = AccountIdentity {
@@ -446,7 +450,7 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
         cwd: "/work".into(),
         scratch: "/scratch".into(),
         records: "/records".into(),
-        env: BTreeMap::new(),
+        env: BTreeMap::from([("PREPARE_TEST".into(), "local-value".into())]),
         executable: Some("/bin/pi-runtime".into()),
         instructions: Some("sys".into()),
         provider: Provider {
@@ -478,7 +482,11 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
     );
     let encoded_req = encode(&ToWorker::Prepare(Box::new(input))).unwrap();
     let decoded_req: ToWorker = serde_json::from_slice(&encoded_req[4..]).unwrap();
-    assert!(matches!(decoded_req, ToWorker::Prepare(_)));
+    let ToWorker::Prepare(decoded) = decoded_req else {
+        panic!("expected a preparation frame");
+    };
+    assert!(decoded.env.is_empty());
+    assert!(!String::from_utf8_lossy(&encoded_req[4..]).contains("local-value"));
 
     let output = PreparedOutput {
         runtime_name: "pi-runtime".into(),

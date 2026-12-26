@@ -478,6 +478,11 @@ impl Tools {
         began.then(|| Running(self.0.clone()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_call(&self) -> Option<impl Drop> {
+        self.begin()
+    }
+
     /// Stops every call and refuses new ones. `Ok` proves that everything has ended that the
     /// commands had started, as far as [`byok_platform::process_tree`] can. It answers `within` the
     /// time. The call can be repeated.

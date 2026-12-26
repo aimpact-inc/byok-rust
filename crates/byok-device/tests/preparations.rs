@@ -19,7 +19,7 @@ use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{Assignment, TaskOutbox, Tasks};
-use byok_device::toolsets::{StdioToolset, Toolsets};
+use byok_device::toolsets::Toolsets;
 use byok_device::workspaces::{Admission, AgentWorkspaces};
 use byok_kernel::device::Execution;
 use byok_kernel::preparation::{PreparationPhase, PreparationRecord, StoredPreparationOutcome};
@@ -32,7 +32,7 @@ use byok_runtime::{
 use byok_store::{
     Entry, Journal, PreparationEntry, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError,
 };
-use byok_wire::v9::common::{AgentRef, BlobRef, ClientVersion, ToolsetId};
+use byok_wire::v9::common::{AgentRef, BlobRef, ClientVersion};
 use byok_wire::v9::http::{
     ActivityIngress, Body as _, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
     InputPreparationCompletionRequest, InputPreparationReadback, MessagesSendRequest,
@@ -1153,6 +1153,9 @@ async fn usage_unavailable_and_context_overflow_fail_with_contract_reasons() {
 #[cfg(unix)]
 #[tokio::test]
 async fn tool_surface_tamper_declines_before_claim_with_zero_starts() {
+    use byok_device::toolsets::StdioToolset;
+    use byok_wire::v9::common::ToolsetId;
+
     let (_dir, root) = temp_canonical();
     let tool_file = root.join("tool-name.txt");
     fs::write(&tool_file, "alpha").unwrap();

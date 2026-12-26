@@ -1551,17 +1551,11 @@ mod tests {
         let records = root.join("records");
         fs::create_dir_all(&scratch).unwrap();
         let trees = Arc::new(ProcessTrees::open(&records).unwrap());
-        let mut launch_env = BTreeMap::new();
-        for name in ["PATH", "SystemRoot", "SystemDrive", "COMSPEC"] {
-            if let Some(val) = std::env::var_os(name) {
-                launch_env.insert(name.into(), val);
-            }
-        }
         let launch = Launch {
             cwd: root.clone(),
             scratch: scratch.clone(),
             state: root.clone(),
-            env: launch_env,
+            env: BTreeMap::new(),
             executable: None,
             model: None,
             effort: None,
@@ -1629,21 +1623,10 @@ mod tests {
             },
         );
 
-        // Start a long-running tool call inside `sub_tools` so `sub_tools.is_idle() == false`.
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let busy_tools = sub_tools.clone_handle();
-        let busy_task = tokio::spawn(async move {
-            let mut rx = stop_rx;
-            let cancelled = async move {
-                let _ = rx.wait_for(|v| *v).await;
-            };
-            busy_tools
-                .call("bash", json!({"command": "sleep 30"}), cancelled)
-                .await
-        });
-        while sub_tools.is_idle() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // close() cancels commands, so a shell can finish before the deadline is
+        // checked. Keep the same guard as a running command until the second close.
+        let call = sub_tools.hold_call().unwrap();
+        assert!(!sub_tools.is_idle());
 
         // `tree_ok == true`, `tools_ok == false` while `sub_tools` is still running:
         // `finish_entry` MUST delete `sub_dir`, keep `ActiveEntry` in `registry.active`, and
@@ -1667,10 +1650,14 @@ mod tests {
         let now_os = std::time::Instant::now();
         assert!(runner.close(now, now_os).await.is_err());
         assert!(runner.has_active_or_spawning());
+        assert_eq!(
+            runner.slots.available_permits(),
+            MAX_CONCURRENT_SUBAGENTS - 1
+        );
+        assert_eq!(runner.in_flight.load(Ordering::Acquire), 1);
 
         // Once the tool stops, `runner.close` proves everything ended and releases permit/slot.
-        stop_tx.send_replace(true);
-        let _ = busy_task.await;
+        drop(call);
         let future = Instant::now() + Duration::from_secs(3);
         let future_os = std::time::Instant::now() + Duration::from_secs(3);
         runner.close(future, future_os).await.unwrap();
