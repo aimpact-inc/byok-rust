@@ -242,3 +242,12 @@ pub struct OutboxPage {
     /// Inclusive cursor of the highest returned `change_seq`, or the input cursor when empty.
     pub next_cursor: u64,
 }
+
+impl OutboxItem {
+    /// Seen and deferred still carry work. Only final business decisions age out.
+    pub(crate) fn archive_at(&self, keep: byok_kernel::retention::Keep) -> Option<u64> {
+        self.state
+            .is_terminal()
+            .then(|| keep.after(self.updated_at))
+    }
+}
