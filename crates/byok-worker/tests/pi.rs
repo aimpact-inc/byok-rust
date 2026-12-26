@@ -322,6 +322,15 @@ struct Host {
 impl Host {
     /// Without an answer the call never returns.
     fn start(rig: &Rig, schema: Value, answer: Option<&'static str>) -> Self {
+        Self::with_result(
+            rig,
+            schema,
+            answer.map(|answer| json!({"content": [{"type":"text", "text":answer}]})),
+        )
+    }
+
+    fn with_result(rig: &Rig, schema: Value, answer: Option<Value>) -> Self {
+        let answer = answer.map(Arc::new);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (told, heard) = unbounded_channel();
@@ -332,8 +341,16 @@ impl Host {
             for stream in listener.incoming().flatten() {
                 let (schema, told, file) = (schema.clone(), told.clone(), file.clone());
                 let turned = turned.clone();
+                let answer = answer.clone();
                 std::thread::spawn(move || {
-                    drop(serve(stream, &schema, answer, &told, &file, &turned));
+                    drop(serve(
+                        stream,
+                        &schema,
+                        answer.as_deref(),
+                        &told,
+                        &file,
+                        &turned,
+                    ));
                 });
             }
         });
@@ -403,7 +420,7 @@ fn think(stream: &mut TcpStream, body: &Value) -> io::Result<()> {
 fn serve(
     stream: TcpStream,
     schema: &Value,
-    answer: Option<&str>,
+    answer: Option<&Value>,
     told: &UnboundedSender<String>,
     ran: &PathBuf,
     (turned, both): &(AtomicBool, Barrier),
@@ -457,7 +474,7 @@ fn serve(
                 if body["params"]["name"] == "look" {
                     both.wait();
                 }
-                json!({"content": [{"type": "text", "text": answer}]})
+                answer.clone()
             }
             _ => {
                 let _ = told.send(method.into());
@@ -1311,6 +1328,216 @@ mod with_a_fake {
         let (events, end) = turn(&mut session.events).await;
         assert_eq!(end, TurnEnd::Completed);
         text(&events)
+    }
+
+    fn last_mcp_result(rig: &Rig) -> Value {
+        fs::read_to_string(rig.stage.path(HEARD))
+            .unwrap()
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find_map(|mut frame| {
+                (frame["type"] == "external_tool_response").then(|| frame["result"].take())
+            })
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spilled_mcp_text_stays_readable_and_read_only_in_the_worker() {
+        // Both sessions use a real worker process. The fixture Pi subprocess scripts the calls.
+        for scoped in [false, true] {
+            let rig = Rig::new();
+            // One long line in the scoped session. In the other, each block fits on its own.
+            let body = format!("{KEY}{}", "界".repeat(if scoped { 21_000 } else { 11_000 }));
+            let public = body.replace(KEY, "[redacted]");
+            let extra = format!(
+                "{}second text block",
+                if scoped {
+                    String::new()
+                } else {
+                    "ß".repeat(11_000)
+                }
+            );
+            let structured = json!({"details": {"source": "local fixture"}});
+            let host = Host::with_result(
+                &rig,
+                plain(),
+                Some(json!({
+                    "content": [{"type":"text", "text":body}, {"type":"text", "text":extra}],
+                    "structuredContent": structured,
+                    "isError": false,
+                })),
+            );
+            let (mut launch, questions) = launch(&rig, &host);
+            if scoped {
+                launch.file_scope = Some(vec![FileRoot {
+                    path: rig.stage.path("workspace"),
+                    writable: true,
+                }]);
+            }
+            let mut session = rig.open(launch).await.unwrap();
+            let overflow = rig.stage.path("scratch/overflow");
+            allow(&mut session, &questions, ASK, json!({})).await;
+            let result = last_mcp_result(&rig);
+            let shown = result["content"].to_string();
+            assert_eq!(result["structuredContent"], structured);
+            assert_eq!(result["isError"], false);
+            let files: Vec<_> = fs::read_dir(&overflow)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(files.len(), 1);
+            let path = &files[0];
+            assert!(result["content"].as_array().unwrap().iter().any(|block| {
+                block["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&path.display().to_string())
+            }));
+            assert!(!shown.contains(KEY));
+            assert!(!shown.contains("second text block"));
+            let whole = format!("{public}\n{extra}");
+            assert_eq!(fs::read_to_string(path).unwrap(), whole);
+            // The second identical call refers to the same stored file.
+            allow(&mut session, &questions, ASK, json!({})).await;
+            assert_eq!(last_mcp_result(&rig), result);
+            assert_eq!(fs::read_dir(&overflow).unwrap().count(), 1);
+
+            let first = allow(
+                &mut session,
+                &questions,
+                "read",
+                json!({"path": path, "limit": 1}),
+            )
+            .await;
+            let (first, note) = first.split_once("\n\n[More overflow text.").unwrap();
+            assert!(note.contains("offset=2"));
+            let rest = allow(
+                &mut session,
+                &questions,
+                "read",
+                json!({"path": path, "offset": 2}),
+            )
+            .await;
+            assert_eq!(format!("{first}{rest}"), whole);
+
+            let denied = allow(
+                &mut session,
+                &questions,
+                "write",
+                json!({"path": path, "content": "change"}),
+            )
+            .await;
+            assert!(denied.contains("read_only"), "{denied}");
+            let outside = rig.stage.path("home/note");
+            fs::write(&outside, "outside spill").unwrap();
+            #[cfg(unix)]
+            {
+                let alias = rig.stage.path("workspace/alias");
+                std::os::unix::fs::symlink(path, &alias).unwrap();
+                let denied = allow(
+                    &mut session,
+                    &questions,
+                    "write",
+                    json!({"path": alias, "content": "change"}),
+                )
+                .await;
+                assert!(
+                    denied.contains("read_only") || denied.contains("symlink"),
+                    "{denied}"
+                );
+                let planted = overflow.join("planted");
+                std::os::unix::fs::symlink(&outside, &planted).unwrap();
+                let refused =
+                    allow(&mut session, &questions, "read", json!({"path": planted})).await;
+                assert!(!refused.contains("outside spill"), "{refused}");
+            }
+            let escaped = overflow.join("../..").join("home/note");
+            if scoped {
+                let denied =
+                    allow(&mut session, &questions, "read", json!({"path": escaped})).await;
+                assert!(denied.contains("outside_scope"), "{denied}");
+            }
+            assert_eq!(fs::read_to_string(path).unwrap(), whole);
+            #[cfg(unix)]
+            {
+                fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink(&outside, path).unwrap();
+                let refused = allow(&mut session, &questions, "read", json!({"path": path})).await;
+                assert!(
+                    !refused.is_empty() && !refused.contains("outside spill"),
+                    "{refused}"
+                );
+            }
+            assert_eq!(fs::read_to_string(outside).unwrap(), "outside spill");
+            session.control.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_truncated_mcp_reply_keeps_captions_next_to_their_images() {
+        let rig = Rig::new();
+        let caption_a =
+            json!({"type":"text", "text":"caption A", "annotations":{"audience":["assistant"]}});
+        let image_a = json!({"type":"image", "mimeType":"image/png", "data":"iVBORw0KGgo="});
+        let caption_b = json!({"type":"text", "text":"caption B", "annotations":{"priority":0.8}});
+        let image_b = json!({"type":"image", "mimeType":"image/jpeg", "data":"/9j/4A=="});
+        let long = format!("prefix {KEY} {} omitted-tail", "a".repeat(60 * 1024));
+        let later = "later text";
+        let host = Host::with_result(
+            &rig,
+            plain(),
+            Some(json!({
+                "content": [caption_a, image_a, caption_b, image_b, {"type":"text", "text":long},
+                    {"type":"text", "text":later}],
+            })),
+        );
+        let (mut launch, questions) = launch(&rig, &host);
+        launch.images = true;
+        let mut session = rig.open(launch).await.unwrap();
+        allow(&mut session, &questions, ASK, json!({})).await;
+
+        let result = last_mcp_result(&rig);
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 5);
+        assert_eq!(&content[..4], &[caption_a, image_a, caption_b, image_b]);
+        let shown = content[4]["text"].as_str().unwrap();
+        assert!(shown.starts_with("prefix [redacted] "));
+        let (preview, note) = shown.split_once("\n\n[Output truncated.]").unwrap();
+        assert!(preview.len() + "caption A\ncaption B\n".len() <= 50 * 1024);
+        let path = fs::read_dir(rig.stage.path("scratch/overflow"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(note.contains(&path.display().to_string()));
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!(
+                "caption A\ncaption B\n{}\n{later}",
+                long.replace(KEY, "[redacted]")
+            )
+        );
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mcp_frame_over_the_transport_limit_never_spills() {
+        let rig = Rig::new();
+        let host = Host::with_result(
+            &rig,
+            plain(),
+            Some(json!({
+                "content": [{"type":"text", "text":"x".repeat(4 * 1024 * 1024)}],
+            })),
+        );
+        let (launch, questions) = launch(&rig, &host);
+        let mut session = rig.open(launch).await.unwrap();
+        let refused = allow(&mut session, &questions, ASK, json!({})).await;
+        assert!(refused.contains("more than 4194304 bytes"), "{refused}");
+        assert!(!rig.stage.path("scratch/overflow").exists());
+        session.control.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -265,7 +265,11 @@ impl PiTools {
         tokio::select! {
             biased;
             () = cancelled => Err("the call was cancelled".into()),
-            result = self.host.call(name, arguments) => result,
+            result = async {
+                let result = self.host.call(name, arguments).await?;
+                let can_read = self.definitions_of_built_in().any(|tool| tool.name == "read");
+                self.built_in.bound_mcp_result(result, can_read).await
+            } => result,
         }
     }
 }
