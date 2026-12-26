@@ -93,8 +93,12 @@ impl OutcomeOffer {
                 }
             }
         }
-        let offers_actions = role == Role::Worker
-            && (self.allows(super::schema::CONFIRM) || self.allows(super::schema::RULE));
+        // Only an executor offering confirmation submits a draft. A shared
+        // catalog can be empty while a coordinator or a rule-only turn runs.
+        let offers_drafts = role == Role::Worker && self.allows(super::schema::CONFIRM);
+        if !offers_drafts && (role != Role::Worker || !self.allows(super::schema::RULE)) {
+            return Ok(Vec::new());
+        }
         let mut actions = Vec::new();
         for source in available {
             if self
@@ -115,21 +119,18 @@ impl OutcomeOffer {
                 )));
             }
             let mut action = source.clone();
-            let choices = self.draft_choices.get(&source.name);
-            if offers_actions || choices.is_some() || self.confirmable.is_some() {
-                action.input_schema = draft(source, choices)?;
+            if offers_drafts {
+                action.input_schema = draft(source, self.draft_choices.get(&source.name))?;
             }
             actions.push(action);
         }
-        if let Some(name) = self
-            .draft_choices
-            .keys()
-            .find(|name| !actions.iter().any(|a| &a.name == *name))
+        if offers_drafts
+            && let Some(name) = self
+                .draft_choices
+                .keys()
+                .find(|name| !actions.iter().any(|a| &a.name == *name))
         {
             return Err(invalid(format!("no offered draft for {name}")));
-        }
-        if !offers_actions {
-            actions.clear();
         }
         Ok(actions)
     }

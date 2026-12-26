@@ -93,7 +93,7 @@ impl Product for Fixed {
         thread: &Thread,
         _: &Turn,
     ) -> Result<Option<content::OutcomeOffer>, StoreError> {
-        if !thread.is_main() && thread.bot().as_str() == "bot" {
+        if thread.bot().as_str() == "bot" {
             return Ok(self.0.lock().unwrap().outcome.clone());
         }
         Ok(None)

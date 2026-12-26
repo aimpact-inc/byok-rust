@@ -565,3 +565,53 @@ fn the_outcome_intersects_the_role_and_the_routine_calendar() {
         );
     }
 }
+
+#[test]
+fn a_main_turn_does_not_consume_an_executors_empty_model_list() {
+    let mut opening = catalog_opening();
+    let policy = OutcomeOffer {
+        draft_choices: DraftChoices::from([(
+            "create_bot".into(),
+            [("model".into(), vec![])].into(),
+        )]),
+        ..Default::default()
+    };
+    assert!(opening.freeze(Some(&policy)).is_err());
+    opening.role = Role::Main;
+    let offer = opening
+        .freeze(Some(&policy))
+        .unwrap()
+        .offer(&FRESH, &[], None, "", &envelope("1", "one"))
+        .unwrap();
+    assert!(accepts(&offer, json!({"status_note":"working"})));
+    assert!(!accepts(
+        &offer,
+        json!({"confirmable_action":[{"action":"create_bot","summary":"x","draft":{}}]})
+    ));
+}
+
+#[test]
+fn a_rule_only_turn_does_not_offer_or_size_action_drafts() {
+    let mut opening = catalog_opening();
+    opening.actions[0].input_schema = r#"{"type":"object"}"#.into();
+    opening.actions[0].is_repeatable = true;
+    let name = &opening.actions[0].name;
+    let policy = OutcomeOffer {
+        actions: Some(vec!["propose_rule".into()]),
+        confirmable: Some(vec![name.clone()]),
+        ..Default::default()
+    };
+    let offer = opening
+        .freeze(Some(&policy))
+        .unwrap()
+        .offer(&FRESH, &[], None, "", &envelope("1", "one"))
+        .unwrap();
+    assert!(accepts(
+        &offer,
+        json!({"propose_rule":{"action":name,"reason":"always"}})
+    ));
+    assert!(!accepts(
+        &offer,
+        json!({"confirmable_action":[{"action":name,"summary":"x","draft":{}}]})
+    ));
+}
