@@ -1042,10 +1042,6 @@ impl PaceRouter {
 
         match snapshot.quota {
             QuotaKnowledge::Unknown => {
-                // A failed probe is not evidence that a signed-out account has recovered.
-                snapshot.unavailable |= prev_snapshot
-                    .as_ref()
-                    .is_some_and(|prior| prior.unavailable);
                 let exhausted_cycle = prev_snapshot.as_ref().and_then(|prior| match prior.quota {
                     QuotaKnowledge::Known {
                         cycle_remaining: 0,

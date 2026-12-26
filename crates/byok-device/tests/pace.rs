@@ -1375,20 +1375,6 @@ fn a_cold_start_needs_permission_for_unknown_billing_and_respects_provider_refus
         .try_acquire(&req, NOW + DAY_MS)
         .unwrap()
         .abort_unsent();
-    let mut unavailable = AccountCapacitySnapshot::unknown(key("cold"));
-    unavailable.unavailable = true;
-    router.update_snapshot(unavailable, NOW + DAY_MS);
-    router.update_snapshot(
-        AccountCapacitySnapshot::unknown(key("cold")),
-        NOW + DAY_MS + 1,
-    );
-    assert_eq!(
-        router
-            .try_acquire(&req, NOW + DAY_MS + 2)
-            .unwrap_err()
-            .reason,
-        CostGateReason::Unavailable
-    );
 }
 
 #[test]
