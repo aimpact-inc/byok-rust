@@ -21,6 +21,7 @@ use byok_device::workspaces::AgentWorkspaces;
 use byok_host::http::{AddressKey, App, Failure, Live, Settings, Usage};
 use byok_host::runs::Runs;
 use byok_kernel::Executor;
+use byok_kernel::attempt::{Attempt, Outcome, Phase, Report, Settlement};
 use byok_platform::key_store::KeyStoreError;
 use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root as TreeRoot};
 use byok_runtime::testing::ScriptedRuntime;
@@ -364,7 +365,7 @@ async fn start_device(
     (watched, blobs, running)
 }
 
-async fn wait_outcome(app: &App, owner: &str, attempt: &str) -> String {
+async fn wait_outcome(app: &App, owner: &str, attempt: &str) -> Attempt {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let state = app
@@ -378,8 +379,8 @@ async fn wait_outcome(app: &App, owner: &str, attempt: &str) -> String {
             .unwrap()
             .unwrap()
             .value;
-        if let Some(outcome) = state.outcome() {
-            return format!("{outcome:?}");
+        if state.outcome().is_some() {
+            return state;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -718,11 +719,10 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
     submit_offer(&app, "a", "first", &device_id, &offer1)
         .await
         .unwrap();
-    assert!(
-        wait_outcome(&app, "a", "first.1")
-            .await
-            .starts_with("Completed")
-    );
+    assert!(matches!(
+        wait_outcome(&app, "a", "first.1").await.outcome(),
+        Some(Outcome::Completed { .. })
+    ));
 
     // Wait past the 2-second token lifetime so task 2 forces token renewal + blob download.
     tokio::time::sleep(Duration::from_millis(2_500)).await;
@@ -744,11 +744,10 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
     submit_offer(&app, "a", "second", &device_id, &offer2)
         .await
         .unwrap();
-    assert!(
-        wait_outcome(&app, "a", "second.1")
-            .await
-            .starts_with("Completed")
-    );
+    assert!(matches!(
+        wait_outcome(&app, "a", "second.1").await.outcome(),
+        Some(Outcome::Completed { .. })
+    ));
 
     // Direct Blobs::fetch against the readable blob returns exact bytes.
     let blob_ref = BlobRef {
@@ -804,8 +803,11 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
         )
         .await
         .unwrap();
-    let outcome = wait_outcome(&app, "a", "cancel-me.1").await;
-    assert!(outcome.starts_with("Cancelled"), "{outcome}");
+    let attempt = wait_outcome(&app, "a", "cancel-me.1").await;
+    assert!(
+        matches!(attempt.outcome(), Some(Outcome::Cancelled { .. })),
+        "{attempt:?}"
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         while !closed.load(SeqCst) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1257,10 +1259,18 @@ async fn in_process_sigkill_crash_recovery_and_zero_tcp_sockets() {
     );
 
     // I7: the already-started task must NOT execute again after restart.
-    let outcome = wait_outcome(&app, "a", "crash-run.1").await;
+    let attempt = wait_outcome(&app, "a", "crash-run.1").await;
     assert!(
-        !outcome.starts_with("Completed"),
-        "expected non-completed recovery outcome, got {outcome}"
+        matches!(
+            attempt.phase(),
+            Phase::Settled {
+                settlement: Settlement::Installation {
+                    report: Report::Interrupted,
+                    ..
+                }
+            }
+        ),
+        "expected the original attempt to report interruption, got {attempt:?}"
     );
     assert_eq!(
         starts.load(SeqCst),
