@@ -91,6 +91,17 @@ pub trait Product: Send + Sync {
 
     /// What a new thread of a Bot can work with. The Bot chooses from it when it opens the thread.
     async fn choice(&self, tenant: &TenantId, bot: &BotId) -> Result<Choice, StoreError>;
+
+    /// Restrictions and current draft choices for this Bot and turn. Include mutable
+    /// catalog revisions in [`Place::basis`] when they must still hold at commit.
+    async fn outcome_offer(
+        &self,
+        _tenant: &TenantId,
+        _thread: &Thread,
+        _turn: &Turn,
+    ) -> Result<Option<content::OutcomeOffer>, StoreError> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1098,16 +1109,6 @@ impl Turns {
             Introduced::Waits => return Ok(Waits::ForDevice),
             Introduced::Never(reason) => return block(reason, basis).await,
         };
-        let state = ear::state(store, &*self.product, tenant, &thread, &actions).await?;
-        let told = context.told(id, &turn.id, state.as_ref(), &actions);
-        let (before, revision) = load::<Told>(store, tenant, id.as_str()).await?;
-        // Only a turn that ended well has certainly read its message.
-        let knows = before.is_some_and(|before| {
-            let read = thread.last().is_some_and(|last| {
-                last.turn == before.turn && matches!(last.ending, Ending::Succeeded { .. })
-            });
-            read && before.state == told.state
-        });
         let tools_version = place.tools_version;
         let opening = context.opening(
             turn.authority,
@@ -1117,6 +1118,21 @@ impl Turns {
             tools_version,
             actions,
         );
+        let policy = self.product.outcome_offer(tenant, &thread, &turn).await?;
+        let opening = match opening.freeze(policy.as_ref()) {
+            Ok(opening) => opening,
+            Err(error) => return block(error.to_string(), basis).await,
+        };
+        let state = ear::state(store, &*self.product, tenant, &thread, &opening.actions).await?;
+        let told = context.told(id, &turn.id, state.as_ref(), &opening.actions);
+        let (before, revision) = load::<Told>(store, tenant, id.as_str()).await?;
+        // Only a turn that ended well has certainly read its message.
+        let knows = before.is_some_and(|before| {
+            let read = thread.last().is_some_and(|last| {
+                last.turn == before.turn && matches!(last.ending, Ending::Succeeded { .. })
+            });
+            read && before.state == told.state
+        });
         let envelope = ear::envelope(&home, place.egress)?;
         let digest = match opening.digest(&envelope) {
             Ok(digest) => digest,

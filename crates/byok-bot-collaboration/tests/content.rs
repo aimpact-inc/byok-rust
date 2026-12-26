@@ -353,3 +353,265 @@ fn a_proposal_names_its_account_and_keeps_its_draft() {
     let main = proposal(r#""account":"a","#, draft);
     assert!(answer(Role::Main, main).is_err());
 }
+
+fn accepts(offer: &Offer, value: serde_json::Value) -> bool {
+    let document = ResultDocument::new(Json::parse(&value.to_string()).unwrap()).unwrap();
+    read_answer(&owner_turn(), offer, Some(&document)).is_ok()
+}
+
+fn catalog_opening() -> Opening {
+    let mut opening = opening(Role::Worker);
+    let draft = json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["model", "tools", "skills", "mode"],
+        "properties": {
+            "model": {"type":"string", "enum":["default"]},
+            "tools": {"type":"array", "maxItems":2, "items":{"type":"string", "enum":["_"]}},
+            "skills": {"type":"array", "minItems":1, "maxItems":2, "items":{"enum":["a"]}},
+            "mode": {"enum":["auto", "observe"]},
+            "name": {"type":"string", "maxLength":80}
+        }
+    });
+    opening.actions = ["create_bot", "other"]
+        .map(|name| Proposable {
+            name: name.to_owned(),
+            input_schema: draft.to_string(),
+            has_account: false,
+            ..proposable(name)
+        })
+        .into();
+    opening
+}
+
+#[test]
+fn a_turn_freezes_both_single_and_multi_select_and_keeps_untouched_fields() {
+    let worker = catalog_opening();
+    let mut offer = OutcomeOffer {
+        confirmable: Some(vec!["create_bot".into()]),
+        draft_choices: DraftChoices::from([(
+            "create_bot".into(),
+            [
+                ("model".into(), vec!["m".into()]),
+                ("tools".into(), vec![]),
+                ("skills".into(), vec!["b".into(), "c".into()]),
+            ]
+            .into(),
+        )]),
+        ..OutcomeOffer::default()
+    };
+    let frozen = worker.freeze(Some(&offer)).unwrap();
+    let envelope = envelope("1", "one");
+    offer.draft_choices.clear();
+    let sent = frozen.offer(&FRESH, &[], None, "", &envelope).unwrap();
+    let document = json!({"confirmable_action":[{
+        "action":"create_bot", "summary":"create",
+        "draft":{"model":"m", "tools":[], "skills":["c","b"], "mode":"auto"}
+    }]});
+    assert!(accepts(&sent, document.clone()));
+    for (pointer, value) in [
+        ("/draft/model", json!("default")),
+        ("/draft/tools", json!(["_"])),
+        ("/draft/skills", json!(["a"])),
+        ("/draft/mode", json!("other")),
+        ("/action", json!("other")),
+    ] {
+        let mut changed = document.clone();
+        *changed["confirmable_action"][0]
+            .pointer_mut(pointer)
+            .unwrap() = value;
+        assert!(!accepts(&sent, changed), "{pointer}");
+    }
+    assert_ne!(
+        frozen.digest(&envelope).unwrap(),
+        worker
+            .freeze(Some(&offer))
+            .unwrap()
+            .digest(&envelope)
+            .unwrap()
+    );
+    offer.confirmable = Some(vec![]);
+    let no_effects = worker
+        .freeze(Some(&offer))
+        .unwrap()
+        .offer(&FRESH, &[], None, "", &envelope)
+        .unwrap();
+    assert!(!accepts(
+        &no_effects,
+        json!({"propose_rule":{"action":"create_bot", "reason":"always"}})
+    ));
+}
+
+#[test]
+fn an_invalid_or_unbounded_catalog_never_produces_an_offer() {
+    let mut worker = catalog_opening();
+    let policy = |action: &str, property: &str, values| OutcomeOffer {
+        draft_choices: DraftChoices::from([(action.into(), [(property.into(), values)].into())]),
+        ..OutcomeOffer::default()
+    };
+    let values = |n| (0..n).map(|i| format!("m{i}")).collect::<Vec<_>>();
+    assert!(
+        worker
+            .freeze(Some(&policy("create_bot", "model", values(16))))
+            .is_ok()
+    );
+    for bad in [
+        policy("absent", "model", values(1)),
+        policy("create_bot", "name", values(1)),
+        policy("create_bot", "model", vec![]),
+        policy("create_bot", "skills", vec![]),
+        policy("create_bot", "model", values(17)),
+        policy("create_bot", "model", vec!["x".into(), "x".into()]),
+        policy("create_bot", "model", vec!["".into()]),
+        policy("create_bot", "model", vec!["😀".repeat(33)]),
+        OutcomeOffer {
+            confirmable: Some(vec!["not-registered".into()]),
+            ..Default::default()
+        },
+        OutcomeOffer {
+            actions: Some(vec!["unknown".into()]),
+            ..Default::default()
+        },
+        OutcomeOffer {
+            actions: Some(vec!["ask_user".into(); 2]),
+            ..Default::default()
+        },
+    ] {
+        assert!(worker.freeze(Some(&bad)).is_err(), "{bad:?}");
+    }
+    let branch = worker.actions[0].clone();
+    worker.actions = (0..16)
+        .map(|i| Proposable {
+            name: format!("choice-{i}"),
+            ..branch.clone()
+        })
+        .collect();
+    assert!(worker.freeze(Some(&OutcomeOffer::default())).is_ok());
+    worker.actions.push(branch);
+    assert!(worker.freeze(Some(&OutcomeOffer::default())).is_err());
+    worker.actions.truncate(1);
+    for max in [None, Some(3000)] {
+        let mut schema = json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string"}}});
+        if let Some(max) = max {
+            schema["properties"]["text"]["maxLength"] = json!(max);
+        }
+        worker.actions[0].input_schema = schema.to_string();
+        assert!(worker.freeze(Some(&OutcomeOffer::default())).is_err());
+    }
+}
+
+#[test]
+fn the_outcome_intersects_the_role_and_the_routine_calendar() {
+    let owner = opening(Role::Main);
+    let policy = OutcomeOffer {
+        actions: Some(vec![
+            "create_routine".into(),
+            "update_routine".into(),
+            "continue_thread".into(),
+        ]),
+        time_zones: vec!["Asia/Hong_Kong".into()],
+        ..Default::default()
+    };
+    let schedule = |zone| json!({"minute":0,"hour":9,"tz":zone});
+    let envelope = envelope("1", "one");
+    for role in [Role::Main, Role::Worker] {
+        let opening = opening(role);
+        let offer = opening
+            .freeze(Some(&policy))
+            .unwrap()
+            .offer(&FRESH, &[], None, "", &envelope)
+            .unwrap();
+        for tz in ["Asia/Hong_Kong", "UTC"] {
+            let expected = role == Role::Main && tz == "Asia/Hong_Kong";
+            let create = json!({"create_routine":[{"localId":"r", "prompt":"run", "schedule":schedule(tz)}]});
+            let update = json!({"update_routine":[{"routineId":"r", "schedule":schedule(tz)}]});
+            assert_eq!(accepts(&offer, create), expected);
+            assert_eq!(accepts(&offer, update), expected);
+        }
+        assert_eq!(
+            accepts(&offer, json!({"continue_thread":{"request":"again"}})),
+            role == Role::Worker
+        );
+        assert!(!accepts(
+            &offer,
+            json!({"ask_user":{"question":"ok?", "answerKind":"text"}})
+        ));
+        assert!(accepts(&offer, json!({"status_note":"busy"})));
+    }
+    for time_zones in [
+        vec![],
+        vec!["bad/zone".into()],
+        vec!["UTC".into(); 2],
+        [
+            "UTC",
+            "Asia/Hong_Kong",
+            "Asia/Shanghai",
+            "Asia/Tokyo",
+            "Asia/Singapore",
+            "Europe/London",
+            "Europe/Paris",
+            "Europe/Berlin",
+            "America/New_York",
+        ]
+        .map(String::from)
+        .into(),
+    ] {
+        assert!(
+            owner
+                .freeze(Some(&OutcomeOffer {
+                    time_zones,
+                    ..Default::default()
+                }))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_main_turn_does_not_consume_an_executors_empty_model_list() {
+    let mut opening = catalog_opening();
+    let policy = OutcomeOffer {
+        draft_choices: DraftChoices::from([(
+            "create_bot".into(),
+            [("model".into(), vec![])].into(),
+        )]),
+        ..Default::default()
+    };
+    assert!(opening.freeze(Some(&policy)).is_err());
+    opening.role = Role::Main;
+    let offer = opening
+        .freeze(Some(&policy))
+        .unwrap()
+        .offer(&FRESH, &[], None, "", &envelope("1", "one"))
+        .unwrap();
+    assert!(accepts(&offer, json!({"status_note":"working"})));
+    assert!(!accepts(
+        &offer,
+        json!({"confirmable_action":[{"action":"create_bot","summary":"x","draft":{}}]})
+    ));
+}
+
+#[test]
+fn a_rule_only_turn_does_not_offer_or_size_action_drafts() {
+    let mut opening = catalog_opening();
+    opening.actions[0].input_schema = r#"{"type":"object"}"#.into();
+    opening.actions[0].is_repeatable = true;
+    let name = &opening.actions[0].name;
+    let policy = OutcomeOffer {
+        actions: Some(vec!["propose_rule".into()]),
+        confirmable: Some(vec![name.clone()]),
+        ..Default::default()
+    };
+    let offer = opening
+        .freeze(Some(&policy))
+        .unwrap()
+        .offer(&FRESH, &[], None, "", &envelope("1", "one"))
+        .unwrap();
+    assert!(accepts(
+        &offer,
+        json!({"propose_rule":{"action":name,"reason":"always"}})
+    ));
+    assert!(!accepts(
+        &offer,
+        json!({"confirmable_action":[{"action":name,"summary":"x","draft":{}}]})
+    ));
+}
