@@ -7,7 +7,7 @@ use crate::support::{self, NoBlobs, offer};
 use async_trait::async_trait;
 use byok_bot_collaboration::channel::{Channel, Channels, Found, Outgoing, Sent, send_action};
 use byok_bot_collaboration::content::Model;
-use byok_bot_collaboration::dream::Dreaming;
+use byok_bot_collaboration::dream::{DreamPlacement, Dreaming};
 use byok_bot_collaboration::routine::Routines;
 use byok_bot_collaboration::rules::{
     Account, Coalesce, Ending, Limits, Message, Reply, Thread, Title, Turn,
@@ -54,10 +54,22 @@ fn device() -> InstallationId {
 }
 
 type LeadPolicy = Arc<dyn Fn(&Turn) -> LeadAnswer + Send + Sync>;
-struct Fixed(LeadPolicy);
+type DreamPolicy = Arc<dyn Fn(&mut DreamPlacement, Option<&TurnId>) + Send + Sync>;
+struct Fixed(LeadPolicy, DreamPolicy);
 
 #[async_trait]
 impl Product for Fixed {
+    async fn dream_placement(
+        &self,
+        tenant: &TenantId,
+        thread: &Thread,
+        after: Option<&TurnId>,
+    ) -> Result<DreamPlacement, StoreError> {
+        let mut place = DreamPlacement::from(self.place(tenant, thread).await?);
+        (self.1)(&mut place, after);
+        Ok(place)
+    }
+
     async fn lead_answer(
         &self,
         ended: Ended<'_>,
@@ -136,6 +148,7 @@ impl Environment for Clock {
 
 pub struct Stage {
     pub lead_policy: LeadPolicy,
+    pub dream_policy: DreamPolicy,
     dir: PathBuf,
     /// Until the end of the test, in the process that made it.
     _made: Option<TempDir>,
@@ -181,6 +194,7 @@ impl Stage {
     /// What another process made here.
     pub fn at(dir: &Path, channel: Arc<dyn Channel>, now: u64) -> Self {
         Self {
+            dream_policy: Arc::new(|_, _| {}),
             lead_policy: Arc::new(|_| LeadAnswer::Publish(Vec::new())),
             dir: dir.into(),
             _made: None,
@@ -233,7 +247,7 @@ impl Stage {
             blobs: Arc::new(NoBlobs),
             registry: Arc::new(registry),
             environment: Arc::new(self.clock.clone()),
-            product: Arc::new(Fixed(self.lead_policy.clone())),
+            product: Arc::new(Fixed(self.lead_policy.clone(), self.dream_policy.clone())),
             keep: Keep::DEFAULT,
         })
     }
@@ -345,6 +359,23 @@ impl Stage {
             executor: Executor::new("codex").unwrap(),
         };
         self.report(of, command, None).await;
+    }
+
+    pub async fn fail(&self, of: &Work) {
+        let said = json!({
+            "executor": {"id": "codex"}, "reason": "limit", "retryable": false,
+            "failure": {"class": "unknown"},
+        });
+        let command = Command::Settle {
+            by: device(),
+            executor: Some(Executor::new("codex").unwrap()),
+            report: Report::Failed {
+                reason: "limit".into(),
+                retryable: false,
+            },
+        };
+        let payload = Payload::decode(MessageType::TaskFail, &said.to_string()).unwrap();
+        self.report(of, command, Some(payload)).await;
     }
 
     /// Ends a run that was claimed.
