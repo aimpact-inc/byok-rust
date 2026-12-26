@@ -759,15 +759,7 @@ impl Runs {
         let next = ended.last().filter(|_| is_full).cloned();
         let mut failed = Vec::new();
         for due in ended {
-            let done = runs::forget_with_attempt_rows(
-                &*self.store,
-                &due.tenant,
-                &due.run,
-                keep,
-                now,
-                &[messages::AREA],
-            )
-            .await;
+            let done = runs::forget(&*self.store, &due.tenant, &due.run, keep, now).await;
             if let Err(error) = done {
                 failed.push((due, error));
             }

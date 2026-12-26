@@ -1102,7 +1102,12 @@ mod agent_messages {
 
     #[tokio::test]
     async fn one_frozen_publish_and_one_durable_disposition() {
-        for (text, outcome) in [("你好", "accepted"), ("wait", "held"), ("no", "refused")] {
+        for (text, outcome) in [
+            ("你好", "accepted"),
+            ("direct", "accepted"),
+            ("wait", "held"),
+            ("no", "refused"),
+        ] {
             let consumer = Arc::new(Consumer(AtomicUsize::new(0)));
             let (host, device) = open(consumer.clone()).await;
             let owner = tenant("a");
@@ -1187,11 +1192,23 @@ mod agent_messages {
             assert_eq!(host.poll(&device, "cursor=1").await.1, page);
             assert_eq!(consumer.0.load(SeqCst), 1);
             if outcome == "accepted" {
-                let cleaned = runs
-                    .clean(Keep::DEFAULT, Keep::DEFAULT.after(START), None, 8)
+                if text == "direct" {
+                    byok_store::runs::forget(
+                        runs.store(),
+                        &owner,
+                        &run_id("chat"),
+                        Keep::DEFAULT,
+                        Keep::DEFAULT.after(START),
+                    )
                     .await
                     .unwrap();
-                assert!(cleaned.failed.is_empty());
+                } else {
+                    let cleaned = runs
+                        .clean(Keep::DEFAULT, Keep::DEFAULT.after(START), None, 8)
+                        .await
+                        .unwrap();
+                    assert!(cleaned.failed.is_empty());
+                }
                 assert!(
                     runs.agent_message(&owner, &by, &id, &agent)
                         .await
@@ -1340,6 +1357,18 @@ mod agent_messages {
             host.outcome_of(&device, publish("changed")).await,
             "rejected state_conflict"
         );
+        assert_eq!(
+            host.outcome_of(&device, hello(6, &device)).await,
+            "accepted -"
+        );
+        assert_eq!(
+            host.outcome_of(&device, publish("exit")).await,
+            "rejected not_permitted"
+        );
+        assert_eq!(consumer.0.load(SeqCst), 0);
+        let mut restored = hello(7, &device);
+        restored["payload"]["capabilities"] = json!(["agent-message-egress"]);
+        assert_eq!(host.outcome_of(&device, restored).await, "accepted -");
         assert_eq!(
             host.outcome_of(&device, publish("exit")).await,
             "accepted -"

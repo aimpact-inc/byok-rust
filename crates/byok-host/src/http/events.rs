@@ -2,7 +2,7 @@
 
 use super::answer::{Answer, Stop, internal, json, refuse};
 use super::{App, secret};
-use crate::runs::{ApprovalVerdict, approvals, homes, messages, preparations};
+use crate::runs::{ApprovalVerdict, approvals, homes, preparations};
 use byok_kernel::AttemptId;
 use byok_kernel::attempt::{Message, Outcome};
 use byok_store::devices::Device;
@@ -122,7 +122,7 @@ impl App {
         let tenant = &device.tenant;
         let message = match &delivery.mail {
             Mail::Attempt(message) => message,
-            Mail::Row { area, key, version } if area == messages::AREA => {
+            Mail::Row { area, key, version } if area == byok_store::runs::AGENT_MESSAGES => {
                 let attempt = AttemptId::new(key).map_err(internal)?;
                 let Some((reply, at)) = self
                     .runs

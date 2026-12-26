@@ -6,7 +6,7 @@ use crate::http::secret;
 use async_trait::async_trait;
 use byok_kernel::attempt::Attempt;
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
-use byok_store::runs::{RowChange, tell, write_rows};
+use byok_store::runs::{AGENT_MESSAGES, RowChange, tell, write_rows};
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::agent::{
     Disposition, MessageDigest, MessageDisposition, MessagePublish, PlainMessage, ReasonCode,
@@ -17,7 +17,6 @@ use byok_wire::v9::{Checked, MessageType, Payload};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub(crate) const AREA: &str = "agent-messages";
 const MAX_CONFLICTS: usize = 32;
 
 /// Authenticated binding plus untrusted device content. Only the run, never
@@ -98,7 +97,7 @@ fn corrupt() -> StoreError {
 
 fn row(key: &str, expected: Option<u64>, body: String) -> RowChange {
     RowChange {
-        area: AREA.into(),
+        area: AGENT_MESSAGES.into(),
         key: key.into(),
         expected,
         body,
@@ -209,7 +208,11 @@ impl Runs {
         attempt: &AttemptId,
         offer: &Offer,
     ) -> Result<Option<(TaskAgentMessage, u64)>, StoreError> {
-        let Some(stored) = self.store.load_row(tenant, AREA, attempt.as_str()).await? else {
+        let Some(stored) = self
+            .store
+            .load_row(tenant, AGENT_MESSAGES, attempt.as_str())
+            .await?
+        else {
             return Ok(None);
         };
         if stored.value.is_empty() {
@@ -288,7 +291,7 @@ impl Runs {
         let key = attempt.id().as_str();
         Ok(self
             .store
-            .load_row(tenant, AREA, key)
+            .load_row(tenant, AGENT_MESSAGES, key)
             .await?
             .is_none()
             .then(|| row(key, None, String::new())))
@@ -308,6 +311,13 @@ impl Runs {
             .await?
             .ok_or(NotPublished::NotPermitted)?;
         validate(&offer, payload)?;
+        if !self
+            .greeting(tenant, by)
+            .await?
+            .is_some_and(|g| g.value.messages)
+        {
+            return Err(NotPublished::NotPermitted);
+        }
         let key = attempt.id().as_str();
         let text = Payload::from(MessagePublish::Plain(payload.clone())).encode();
         let mut record = Record {
@@ -316,7 +326,7 @@ impl Runs {
             at: now,
         };
         for _ in 0..MAX_CONFLICTS {
-            let current = self.store.load_row(tenant, AREA, key).await?;
+            let current = self.store.load_row(tenant, AGENT_MESSAGES, key).await?;
             let revision = if let Some(current) = current {
                 if current.value.is_empty() {
                     return Err(NotPublished::Conflict);
@@ -333,13 +343,6 @@ impl Runs {
                 attempt
                     .admits_calls(by)
                     .map_err(|_| NotPublished::NotPermitted)?;
-                if !self
-                    .greeting(tenant, by)
-                    .await?
-                    .is_some_and(|g| g.value.messages)
-                {
-                    return Err(NotPublished::NotPermitted);
-                }
                 let pending = row(key, None, record.encode()?);
                 match write_rows(self.store(), tenant, vec![], vec![pending]).await {
                     Err(StoreError::Conflict) => continue,
