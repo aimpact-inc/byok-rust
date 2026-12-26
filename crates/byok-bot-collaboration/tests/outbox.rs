@@ -931,6 +931,13 @@ async fn approve_card_with_delivery(send_before_approval: bool) {
     assert_eq!(delta.items.len(), 1);
     assert_eq!(delta.items[0].state, OutboxState::Resolved);
     assert_eq!(delta.items[0].change_seq, 2);
+    // The archive must preserve a pending platform retraction as well as a cancelled send.
+    let due_at = byok_kernel::retention::Keep::DEFAULT.after(NOW + 50);
+    assert!(outbox.advance(due_at).await.unwrap().is_empty());
+    assert_eq!(
+        outbox.sync(&tenant(), &owner(), 1, 10).await.unwrap(),
+        delta
+    );
     let stored_delivery = store
         .load_row(&tenant(), DELIVERY_AREA, "d-card")
         .await

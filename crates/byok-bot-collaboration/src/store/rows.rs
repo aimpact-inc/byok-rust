@@ -4,9 +4,9 @@ use super::Error;
 use crate::outbox::{ATTEMPT_ACTIVE, OWNER_OPEN, OWNER_SEQ, THREAD_ACTIVE};
 use crate::rules::{
     ACTIVE_THREADS_MAX, About, ActionOutcome, Ask, Block, Bot, Card, CardEnd, CardEnding, Effect,
-    Full, Lane, Later, Live, OutboxHead, OutboxItem, Plan, Question, QuestionEnd, Reactions,
-    Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Status, Step, Subject, Thread, Turn, TurnEnd,
-    WhyNot, WorkingStateRow,
+    Full, Lane, Later, Live, OutboxItem, Plan, Question, QuestionEnd, Reactions, Receipt, Root,
+    Row, Rule, Scope, Slots, SlotsOf, Status, Step, Subject, Thread, Turn, TurnEnd, WhyNot,
+    WorkingStateRow,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::runs::{Added, UnknownBlob};
@@ -507,14 +507,6 @@ impl Record for Outgoing {
 
     fn wake(&self) -> Option<u64> {
         self.waits_since
-    }
-}
-
-impl Record for OutboxHead {
-    const AREA: &'static str = "bot.outbox_head";
-
-    fn key(&self) -> String {
-        self.owner.to_string()
     }
 }
 

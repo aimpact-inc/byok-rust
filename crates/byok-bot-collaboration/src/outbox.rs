@@ -8,11 +8,13 @@
 //!   `owner_seq` index entry so `seq > cursor` never misses `Open -> Seen | Deferred | Resolved |
 //!   Superseded`.
 
+mod retention;
+
+use self::retention::Head;
 use crate::channel::{self, Content, Waits};
 use crate::rules::channel::{Attention, Audience, BlockKind, OutputKind, attention};
 use crate::rules::outbox::{
-    OpenItem, OutboxEvent, OutboxHead, OutboxItem, OutboxPage, Subject, next_state, open_item,
-    transition,
+    OpenItem, OutboxEvent, OutboxItem, OutboxPage, Subject, next_state, open_item, transition,
 };
 use crate::rules::{
     ActionOutcome, Ask, CardEnding, Choice, Ending, Limits, Live, NotRun, QuestionEnding, Root,
@@ -24,6 +26,7 @@ use crate::table;
 use crate::views::PAGE_MAX;
 use crate::{PersonId, ThreadId, TurnId};
 use byok_host::runs::{Added, ApprovalEvent};
+use byok_kernel::retention::Keep;
 use byok_kernel::{AttemptId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{RowChange, RunStore, WakingRow};
@@ -68,8 +71,8 @@ impl Outbox {
         tenant: &TenantId,
         owner: &PersonId,
     ) -> Result<u64, StoreError> {
-        let (head, _) = load::<OutboxHead>(&*self.store, tenant, owner.as_str()).await?;
-        Ok(head.map_or(0, |head| head.highest_seq()))
+        let (head, _) = load::<Head>(&*self.store, tenant, owner.as_str()).await?;
+        Ok(head.map_or(0, |head| head.counter.highest_seq()))
     }
 
     /// Reads items whose `change_seq > cursor` in ascending `change_seq` order.
@@ -143,7 +146,7 @@ impl Outbox {
         read: impl AsyncFn() -> Result<OutboxPage, StoreError>,
     ) -> Result<OutboxPage, StoreError> {
         let revision = async || {
-            let (_, revision) = load::<OutboxHead>(&*self.store, tenant, owner.as_str()).await?;
+            let (_, revision) = load::<Head>(&*self.store, tenant, owner.as_str()).await?;
             Ok::<_, StoreError>(revision)
         };
         let mut before = revision().await?;
@@ -246,14 +249,15 @@ impl Outbox {
     }
 
     /// Wakes every `Deferred { until }` Outbox entry whose timer is due, moving it back to `Open`
-    /// with a new `change_seq`.
+    /// with a new `change_seq`. Also compacts a bounded batch of terminal history.
     pub async fn advance(&self, now: u64) -> Result<Vec<(WakingRow, StoreError)>, StoreError> {
-        advance_store(&*self.store, now).await
+        advance_store(&*self.store, Keep::DEFAULT, now).await
     }
 }
 
 pub(crate) async fn advance_store(
     store: &dyn RunStore,
+    keep: Keep,
     now: u64,
 ) -> Result<Vec<(WakingRow, StoreError)>, StoreError> {
     let mut failed = Vec::new();
@@ -262,7 +266,16 @@ pub(crate) async fn advance_store(
             failed.push((row, error));
         }
     }
+    retention::advance(store, keep, now, &mut failed).await?;
     Ok(failed)
+}
+
+pub(crate) async fn next_archive(store: &dyn RunStore) -> Result<Option<u64>, StoreError> {
+    Ok(store
+        .waking_rows(Head::AREA, u64::MAX, None, 1)
+        .await?
+        .first()
+        .map(|row| row.at))
 }
 
 async fn wake_one(
@@ -289,7 +302,7 @@ pub(crate) struct OutboxBatch<'a> {
     store: &'a dyn RunStore,
     tenant: &'a TenantId,
     now: u64,
-    heads: BTreeMap<PersonId, (OutboxHead, Option<u64>, bool)>,
+    heads: BTreeMap<PersonId, (Head, Option<u64>)>,
     items: BTreeMap<String, (OutboxItem, Option<u64>, bool)>,
     written_deliveries: BTreeSet<String>,
     extra_rows: Vec<RowChange>,
@@ -310,14 +323,12 @@ impl<'a> OutboxBatch<'a> {
 
     async fn allocate_seq(&mut self, owner: &PersonId) -> Result<u64, StoreError> {
         if !self.heads.contains_key(owner) {
-            let (head, revision) =
-                load::<OutboxHead>(self.store, self.tenant, owner.as_str()).await?;
-            let head = head.unwrap_or_else(|| OutboxHead::new(owner.clone()));
-            self.heads.insert(owner.clone(), (head, revision, false));
+            let (head, revision) = load::<Head>(self.store, self.tenant, owner.as_str()).await?;
+            let head = head.unwrap_or_else(|| Head::new(owner.clone()));
+            self.heads.insert(owner.clone(), (head, revision));
         }
-        let (head, _, dirty) = self.heads.get_mut(owner).expect("inserted above");
-        *dirty = true;
-        Ok(head.allocate())
+        let (head, _) = self.heads.get_mut(owner).expect("inserted above");
+        Ok(head.allocate(self.now))
     }
 
     async fn load_item(
@@ -475,10 +486,8 @@ impl<'a> OutboxBatch<'a> {
     /// Deterministic order (`heads` sorted by `PersonId`, then `items` sorted by `Subject::key`).
     pub fn finish(self) -> Result<Vec<RowChange>, StoreError> {
         let mut rows = Vec::new();
-        for (head, revision, dirty) in self.heads.into_values() {
-            if dirty {
-                rows.push(change(&head, revision)?);
-            }
+        for (head, revision) in self.heads.into_values() {
+            rows.push(change(&head, revision)?);
         }
         for (item, revision, dirty) in self.items.into_values() {
             if dirty {

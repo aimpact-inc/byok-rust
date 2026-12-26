@@ -552,6 +552,7 @@ impl Turns {
                     .waking_rows(crate::rules::OutboxItem::AREA, u64::MAX, None, 1)
                     .await?,
             ),
+            crate::outbox::next_archive(self.runs.store()).await?,
             Some(self.clean_at.load(Relaxed)),
         ];
         Ok(times.into_iter().flatten().min())
@@ -574,7 +575,7 @@ impl Turns {
         self.report(now, &mut failed).await?;
         self.fill_rooms(now, &mut failed).await?;
         self.wake_threads(now, &mut failed, &mut approved).await?;
-        for (row, error) in crate::outbox::advance_store(self.runs.store(), now).await? {
+        for (row, error) in crate::outbox::advance_store(self.runs.store(), self.keep, now).await? {
             failed.push(Trouble {
                 tenant: row.tenant,
                 what: format!("outbox item {}", row.key),
