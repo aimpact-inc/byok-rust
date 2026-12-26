@@ -1226,3 +1226,35 @@ fn delayed_sample_taken_in_flight_must_not_clear_implicit_unknown() {
         router.try_acquire(&req, NOW + 8).unwrap().abort_unsent();
     }
 }
+
+#[test]
+fn an_existing_in_flight_hold_survives_the_removal_of_spending_caps() {
+    let defaults: ClassPacePolicy = serde_json::from_value(serde_json::json!({
+        "minPaceRatio": 0.0, "safetyMargin": 0
+    }))
+    .unwrap();
+    assert!(!defaults.allow_overage);
+    assert!(!defaults.overage_covers_unknown_billing);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pace.json");
+    let state = serde_json::json!({
+        "version": 1, "nextId": 2,
+        "holds": [{"id": 1, "account": key("a"), "entry": {
+            "amount": 100, "class": "required", "usesOverageBudget": true,
+            "state": {"kind": "active", "reserved_at": NOW}
+        }}]
+    });
+    std::fs::write(&file, state.to_string()).unwrap();
+    let router = PaceRouter::open(base_config(), &file, NOW + 1).unwrap();
+    assert_eq!(router.reserved_for(&key("a")), 100);
+    router.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 900, WEEK_MS, NOW),
+        NOW + 2,
+    );
+    assert_eq!(router.reserved_for(&key("a")), 100);
+    router.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 900, WEEK_MS, NOW + 3),
+        NOW + 3,
+    );
+    assert_eq!(router.reserved_for(&key("a")), 0);
+}
