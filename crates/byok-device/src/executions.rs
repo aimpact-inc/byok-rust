@@ -233,7 +233,7 @@ pub struct Turn {
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
     /// See [`Workspaces::memory_evidence`]. Empty too when a cancellation or the limit of time ended
-    /// the turn, because that report does not wait for the end of the agent.
+    /// the turn, because that report does not require proof of the end of the agent.
     pub memory: MemoryEvidence,
     /// A completed execution has it when [`Work::result`] asks for one.
     pub document: Option<ResultDocument>,
@@ -541,6 +541,8 @@ struct Given {
     steer: Option<Steer>,
     /// With [`Input::Admitted`], and how long that took.
     work: Option<(Work, Duration)>,
+    /// Only the time limit asks the event reader for final accounting before encoding.
+    drain: Option<watch::Sender<bool>>,
     /// With an [`Input::Fail`] before the first turn.
     no_turn: Option<NoTurn>,
     /// With [`Input::Cancel`].
@@ -558,6 +560,7 @@ impl From<Input> for Given {
             content: String::new(),
             steer: None,
             work: None,
+            drain: None,
             no_turn: None,
             cancel_reason: None,
             body: None,
@@ -847,6 +850,7 @@ struct Reins {
     accepted: watch::Receiver<bool>,
     started: watch::Sender<Option<Started>>,
     steers: mpsc::UnboundedReceiver<Waiting>,
+    draining: watch::Receiver<bool>,
 }
 
 /// A steer, and how to acknowledge it.
@@ -880,6 +884,23 @@ enum Started {
 }
 
 impl Worker {
+    /// The time limit won the input queue. The event reader can still account for usage
+    /// flushed on shutdown. A timeout here is never proof of cleanup for StopWorker.
+    async fn drain_usage(&self, drain: watch::Sender<bool>) {
+        let Some(Started::Open(control, _, _)) = self.started.borrow().clone() else {
+            return;
+        };
+        if drain.send(true).is_err() {
+            return;
+        }
+        let _ = tokio::time::timeout(byok_runtime::pipe::CLOSE_WITHIN, async {
+            let _ = control.interrupt().await;
+            let _ = control.close().await;
+            drain.closed().await;
+        })
+        .await;
+    }
+
     fn turn(&self) -> Option<Arc<Mutex<Turn>>> {
         match &*self.started.borrow() {
             Some(Started::Open(_, turn, _)) => Some(turn.clone()),
@@ -895,6 +916,7 @@ impl Task {
             content,
             mut steer,
             mut work,
+            drain,
             no_turn,
             cancel_reason,
             body,
@@ -907,8 +929,15 @@ impl Task {
             },
             _ => None,
         };
-        let (decision, report) =
-            self.decide(input, &content, no_turn.as_ref(), cancel_reason.as_deref());
+        let (decision, report) = self
+            .decide(
+                input,
+                &content,
+                no_turn.as_ref(),
+                cancel_reason.as_deref(),
+                drain,
+            )
+            .await;
         let effects = match decision {
             Decision::Commit { next, effects } => {
                 let pinned = if matches!(next.phase(), Phase::Claiming { .. }) {
@@ -999,10 +1028,12 @@ impl Task {
                     let (ended, end) = watch::channel(false);
                     let (accepted, acceptance) = watch::channel(false);
                     let tools_of = tools.clone();
+                    let (drain, draining) = watch::channel(false);
                     if let Some(limit) = work.time_limit {
-                        at.spawn(end_after(at.clone(), limit, end.clone()));
+                        at.spawn(end_after(at.clone(), limit, end.clone(), drain));
                     }
                     let reins = Reins {
+                        draining,
                         ended: end,
                         accepted: acceptance,
                         started: sender,
@@ -1090,17 +1121,25 @@ impl Task {
 
     /// Decides, with the bytes of the report that the decision fixes. When it has none, the input has
     /// not happened, and the device gives a failure in its place.
-    fn decide(
+    async fn decide(
         &self,
         input: Input,
         content: &str,
         no_turn: Option<&NoTurn>,
         cancel_reason: Option<&str>,
+        drain: Option<watch::Sender<bool>>,
     ) -> (Decision, Option<String>) {
         let current = self.entry.as_ref().map(|entry| &entry.execution);
         let offer = self.entry.as_ref().map_or(content, |entry| &entry.offer);
         let outbox = &self.at.shared.outbox;
         let is_fixed = current.is_some_and(|current| current.report().is_some());
+        let decision = decide(current, input);
+        if let Some(drain) = drain
+            && fixed(&decision).is_some()
+            && let Some(worker) = &self.worker
+        {
+            worker.drain_usage(drain).await;
+        }
         let turn = self.worker.as_ref().and_then(Worker::turn);
         let encode = |decision: &Decision, no_turn| match fixed(decision).filter(|_| !is_fixed) {
             Some((next, ending)) if next.offer().seals_output && !ending.is_sealed() => {
@@ -1114,7 +1153,6 @@ impl Task {
             }
             None => Ok(None),
         };
-        let decision = decide(current, input);
         let (reason, has_key) = match encode(&decision, no_turn) {
             Ok(report) => return (decision, report),
             Err(Unsealable::TooLong) => (REPORT_TOO_LONG, true),
@@ -1268,19 +1306,25 @@ async fn admit(at: At, offer: Offer, content: String) {
     });
 }
 
-async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
+async fn end_after(
+    at: At,
+    limit: Duration,
+    mut ended: watch::Receiver<bool>,
+    drain: watch::Sender<bool>,
+) {
     tokio::select! {
         () = until(&mut ended) => {}
-        () = sleep(limit) => at.give(fail(
-            format!("resource limit exceeded: maxDurationMs of {}", limit.as_millis()),
-            false,
-        )),
+        () = sleep(limit) => at.give(Given {
+            drain: Some(drain),
+            ..fail(format!("resource limit exceeded: maxDurationMs of {}", limit.as_millis()), false)
+        }),
     }
 }
 
 /// Opens the session, runs its one turn and reports the end. [`stop_worker`] closes it.
 async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, reins: Reins) {
     let Reins {
+        draining,
         mut ended,
         mut accepted,
         started,
@@ -1438,6 +1482,9 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
             }
         }
     }
+    if *draining.borrow() {
+        return;
+    }
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
@@ -1461,6 +1508,15 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         let Some(event) = events.recv().await else {
             break None;
         };
+        if *draining.borrow() {
+            match event {
+                Event::TurnEnded(_) => return,
+                Event::Usage { .. } | Event::RateLimits(_) => {}
+                Event::Text { .. } | Event::ToolStarted { .. } | Event::ToolEnded { .. } => {
+                    continue;
+                }
+            }
+        }
         output += weight(&event);
         if output > MOST_OUTPUT_BYTES {
             let reason =
@@ -1518,13 +1574,17 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
             | Event::RateLimits(_) => None,
         };
         // After the report the Host has no use for it.
-        if !*ended.borrow() {
+        if !*ended.borrow() && !*draining.borrow() {
             at.shared.outbox.send(&at.attempt, Outgoing::Event(event));
         }
         if end.is_some() {
             break end;
         }
     };
+    if *draining.borrow() {
+        return;
+    }
+    drop(draining);
     opened_servers.close_all().await;
     if is_prepared {
         match &end {

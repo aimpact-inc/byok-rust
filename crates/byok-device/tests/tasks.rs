@@ -61,6 +61,8 @@ const KEY: &str = "sk-\"1";
 const MEMORY: &str = "memory ";
 /// A prompt that never ends.
 const WAIT: &str = "wait";
+const FINAL_USAGE: &str = "final usage at close";
+const STALLED_INTERRUPT: &str = "stalled interrupt";
 /// A prompt for an agent that is not installed.
 const ABSENT: &str = "absent";
 /// A prompt that changes the memory of the agent, from the directory of a reader.
@@ -208,6 +210,11 @@ impl Runtime for Agent {
 }
 
 impl Playing {
+    fn prompted(&self, text: &str) -> bool {
+        let seen = self.agent.seen.lock().unwrap();
+        seen.prompts.last().is_some_and(|prompt| prompt == text)
+    }
+
     /// The answer of a server of the device to this request.
     async fn ask(&self, server: &McpServer, method: &str, params: &str) -> String {
         let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
@@ -337,11 +344,20 @@ impl Control for Playing {
     }
 
     async fn interrupt(&self) -> Result<(), ControlError> {
+        if self.prompted(STALLED_INTERRUPT) {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 
     async fn close(&self) -> Result<(), StillRunning> {
-        self.events.lock().unwrap().take();
+        let sender = self.events.lock().unwrap().take();
+        if let Some(sender) = sender
+            && self.prompted(FINAL_USAGE)
+        {
+            sender.send(usage(42)).await.unwrap();
+            sender.send(end()).await.unwrap();
+        }
         // The last thing that a process of the agent does.
         if std::mem::take(&mut *self.remembers.lock().unwrap()) {
             fs::write(self.cwd.join("../../../MEMORY.md"), "new").unwrap();
@@ -1261,6 +1277,45 @@ async fn a_result_that_no_request_can_hold_becomes_a_failure() {
     assert_eq!(fail["reason"], "terminal_result_too_large");
     assert_eq!(fail["retryable"], false);
     assert!(device.host.received("task.complete").is_empty());
+}
+
+fn usage(tokens: u64) -> Event {
+    Event::Usage {
+        input_tokens: Some(tokens),
+        output_tokens: Some(9),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_time_limit_keeps_usage_at_close_without_accepting_late_success() {
+    let device = Device::start(vec![usage(7)]).await;
+    let mut task = offer(FINAL_USAGE);
+    task["limits"] = json!({"maxDurationMs": 3000});
+    device.host.send("task.offer", &task);
+    let fail = device.host.until("task.fail", 1).await.remove(0);
+    assert_eq!(fail["failure"]["class"], "unknown");
+    assert_eq!(fail["retryable"], false);
+    assert_eq!(fail["usage"]["promptTokens"], 42);
+    assert_eq!(fail["usage"]["steps"][0]["inputTokens"], 7);
+    assert_eq!(fail["usage"]["steps"][1]["inputTokens"], 42);
+    assert!(device.host.received("task.complete").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unresponsive_interrupt_cannot_hold_the_timeout_report() {
+    let device = Device::start(vec![usage(7)]).await;
+    let mut task = offer(STALLED_INTERRUPT);
+    task["limits"] = json!({"maxDurationMs": 3000});
+    device.host.send("task.offer", &task);
+    let fail = device.host.until("task.fail", 1).await.remove(0);
+    assert_eq!(fail["usage"]["promptTokens"], 7);
+    let took = Duration::from_millis(fail["usage"]["durationMs"].as_u64().unwrap());
+    assert_eq!(
+        took,
+        Duration::from_secs(3) + byok_runtime::pipe::CLOSE_WITHIN
+    );
 }
 
 #[tokio::test(start_paused = true)]
