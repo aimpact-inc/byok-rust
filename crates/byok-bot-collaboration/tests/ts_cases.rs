@@ -1537,6 +1537,7 @@ fn cancel_batch(case: &Value) -> (String, String) {
     let left = open_batches(before).into_iter().filter(|batch| {
         let row = thread_with(before, text(&batch["threadId"]), true);
         let command = Command::CancelTurn {
+            end: None,
             roots: &[],
             thread: &row,
             turn: turn_id(turn),
@@ -1560,6 +1561,7 @@ fn command(case: &Value) -> Result<(String, String), &'static str> {
             let row = text(&state["turns"][id]["threadId"]);
             let row = thread(state, row, &Value::Null);
             let command = Command::CancelTurn {
+                end: None,
                 roots: &[],
                 thread: &row,
                 turn: turn_id(id),

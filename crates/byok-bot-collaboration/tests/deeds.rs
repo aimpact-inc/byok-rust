@@ -360,6 +360,7 @@ impl World {
                 return decide(command, NOW);
             }
             Step::Cancel(id, turn) => Command::CancelTurn {
+                end: None,
                 thread: &self.threads[id],
                 roots: &self.roots_of(id),
                 turn: turn.clone(),
@@ -1076,6 +1077,7 @@ fn stand(world: &World, standing: Standing, now: u64) -> World {
 /// The stop of a turn, as the owner sees it in its conversation.
 fn cancel(world: &World, of: &ThreadId, id: &TurnId) -> World {
     let command = Command::CancelTurn {
+        end: None,
         thread: &world.threads[of],
         roots: &world.roots_of(of),
         turn: id.clone(),

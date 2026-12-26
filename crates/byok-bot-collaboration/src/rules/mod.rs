@@ -277,6 +277,8 @@ pub enum Command<'a> {
         thread: &'a Thread,
         roots: &'a [Root],
         turn: TurnId,
+        /// The immutable end of the target, when it has already settled.
+        end: Option<&'a TurnEnd>,
     },
     CloseThread {
         thread: &'a Thread,
@@ -435,11 +437,54 @@ pub enum Decision {
     Unchanged(Reply),
 }
 
+/// A cancellation names the turn the owner saw, even if its continuation was stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnCancelResult {
+    pub turn_id: TurnId,
+    #[serde(flatten)]
+    pub result: CancelOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum CancelOutcome {
+    /// The cancellation committed. The device may still be stopping.
+    Cancelled,
+    CancelPending,
+    AlreadySettled {
+        conclusion: String,
+    },
+}
+
+impl CancelOutcome {
+    fn settled(ending: &Ending) -> Self {
+        let conclusion = match ending {
+            Ending::Succeeded { .. } => "succeeded",
+            Ending::Failed {
+                failure: Failure::Declined,
+            } => "declined",
+            Ending::Failed {
+                failure: Failure::Expired,
+            } => "expired",
+            Ending::Failed {
+                failure: Failure::Quota(_) | Failure::Run { .. } | Failure::NoResult,
+            } => "failed",
+            Ending::Cancelled => "cancelled",
+            Ending::Superseded => "superseded",
+        };
+        Self::AlreadySettled {
+            conclusion: conclusion.into(),
+        }
+    }
+}
+
 /// What the caller learns. A repeated request gets the same.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "reply", content = "id", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    Cancel(TurnCancelResult),
     Thread(ThreadId),
     /// The turn that answers the message. Several messages can get the same.
     Turn(TurnId),
@@ -555,7 +600,7 @@ pub fn decide_once(
     let again = match &reply {
         // A repeated request must not carry out the action again.
         Reply::Act { .. } => Reply::Done,
-        Reply::Done | Reply::Thread(_) | Reply::Turn(_) => reply.clone(),
+        Reply::Done | Reply::Thread(_) | Reply::Turn(_) | Reply::Cancel(_) => reply.clone(),
     };
     let receipt = Receipt::new(request.key, request.digest, again, now);
     rows.push(Row::Receipt(receipt));
@@ -928,22 +973,36 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             thread,
             roots,
             turn,
+            end,
         } => {
+            let target = thread.cancel_target(&turn);
+            let reply = |result| {
+                Reply::Cancel(TurnCancelResult {
+                    turn_id: turn.clone(),
+                    result,
+                })
+            };
             let mut next = thread.clone();
-            // The turn can end while the owner stops it. Then its continuation is what he means.
-            let ended = thread.last().filter(|last| last.turn == turn);
-            let turn = ended.and_then(|last| last.next.clone()).unwrap_or(turn);
-            let mut rows: Vec<Row> = next.cancel_queued(&turn, now).into_iter().collect();
-            let effects: Vec<Effect> = next.cancel_running(&turn).into_iter().collect();
+            let mut rows: Vec<Row> = next.cancel_queued(target, now).into_iter().collect();
+            let effects: Vec<Effect> = next.cancel_running(target).into_iter().collect();
             if rows.is_empty() && effects.is_empty() {
-                return Ok(Decision::Unchanged(Reply::Done));
+                let result = if thread
+                    .running()
+                    .is_some_and(|r| r.turn == *target && r.cancelling)
+                {
+                    CancelOutcome::CancelPending
+                } else {
+                    let known = end.filter(|e| e.turn == *target).ok_or(Refusal::WrongRow)?;
+                    CancelOutcome::settled(&known.ending)
+                };
+                return Ok(Decision::Unchanged(reply(result)));
             }
             rows.extend(report::tell(&mut next, roots, now)?);
             rows.push(Row::Thread(next));
             Ok(Decision::Commit {
                 rows,
                 effects,
-                reply: Reply::Done,
+                reply: reply(CancelOutcome::Cancelled),
             })
         }
         Command::CloseThread {

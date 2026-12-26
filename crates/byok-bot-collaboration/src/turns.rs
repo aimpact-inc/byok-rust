@@ -361,6 +361,26 @@ impl Turns {
         self.command(tenant, by, &call, now).await
     }
 
+    /// Cancels the turn returned by [`Self::say`]. Coalesced messages share one turn.
+    /// A new call observes progress since the last one without repeating the stop.
+    pub async fn cancel_turn(
+        &self,
+        tenant: &TenantId,
+        by: &PersonId,
+        turn: &TurnId,
+        now: u64,
+    ) -> Result<crate::rules::TurnCancelResult, Error> {
+        let known = self.bots.turn(tenant, turn).await?.ok_or(Error::NotFound)?;
+        let call = Call::of_host(Intent::CancelTurn {
+            thread: known.thread,
+            turn: turn.clone(),
+        });
+        let Reply::Cancel(receipt) = self.command(tenant, by, &call, now).await? else {
+            unreachable!("a keyless cancel always returns its cancellation receipt")
+        };
+        Ok(receipt)
+    }
+
     /// Carries out a command of `by`, whom the Host has verified. Only the owner of a Bot has a say
     /// in it, and what belongs to the Host is refused for everybody. The key of a [`Request`] is his:
     /// the same key of another person is another request.

@@ -934,6 +934,14 @@ impl Thread {
         }
     }
 
+    // The turn can end while the owner stops it. Then the stop follows its continuation.
+    pub(crate) fn cancel_target<'a>(&'a self, turn: &'a TurnId) -> &'a TurnId {
+        self.last()
+            .filter(|last| last.turn == *turn)
+            .and_then(|last| last.next.as_ref())
+            .unwrap_or(turn)
+    }
+
     /// Ends one turn that waits, and leaves the last result as it is. `None` when it does not
     /// wait here.
     pub(super) fn cancel_queued(&mut self, turn: &TurnId, now: u64) -> Option<Row> {

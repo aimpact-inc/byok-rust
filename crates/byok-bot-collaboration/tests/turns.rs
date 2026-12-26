@@ -1123,17 +1123,70 @@ async fn a_turn_ends_whoever_ends_its_run() {
 }
 
 #[tokio::test]
+async fn a_cancel_uses_the_shared_turn_and_its_own_history() {
+    let mut stage = Stage::new().await;
+    let first = stage.say("one").await;
+    let offered = stage.offer().await;
+    let batch = stage.say("two").await;
+    assert_eq!(stage.say("three").await, batch);
+    let cancel = |id: TurnId, stage: &Stage| {
+        let (host, now) = (stage.host(), stage.now);
+        async move { host.cancel_turn(&tenant(), &owner(), &id, now).await }
+    };
+    assert_eq!(
+        cancel(batch.clone(), &stage).await.unwrap().result,
+        CancelOutcome::Cancelled
+    );
+    stage.complete(&offered, "answer", "s", None).await;
+    let path = stage.dir.path().join("byok.sqlite");
+    let before = testing::dump(&path);
+    for (id, conclusion) in [(batch, "cancelled"), (first, "succeeded")] {
+        let result = cancel(id.clone(), &stage).await.unwrap();
+        assert_eq!(
+            json!(result),
+            json!({"turnId": id, "result":"already_settled", "conclusion": conclusion})
+        );
+    }
+    assert!(matches!(
+        cancel(TurnId::new("missing").unwrap(), &stage).await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(testing::dump(&path), before);
+}
+
+#[tokio::test]
 async fn a_turn_that_was_cancelled_pays_for_every_request_it_made() {
     let mut stage = Stage::new().await;
     let turn = stage.say("one").await;
     let offer = stage.offer().await;
     stage.claim(&offer).await;
-    let thread = main_thread();
-    let cancel = Intent::CancelTurn {
-        thread,
-        turn: turn.clone(),
+    let cancel = |stage: &Stage| {
+        let (host, now, turn) = (stage.host(), stage.now, turn.clone());
+        async move {
+            host.cancel_turn(&tenant(), &owner(), &turn, now)
+                .await
+                .unwrap()
+        }
     };
-    stage.command(&owner(), cancel).await.unwrap();
+    let outsider = PersonId::new("other").unwrap();
+    assert!(matches!(
+        stage
+            .host()
+            .cancel_turn(&tenant(), &outsider, &turn, stage.now)
+            .await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        json!(cancel(&stage).await),
+        json!({"turnId": turn, "result": "cancelled"})
+    );
+    let path = stage.dir.path().join("byok.sqlite");
+    let before = testing::dump(&path);
+    assert_eq!(
+        json!(cancel(&stage).await),
+        json!({"turnId": turn, "result": "cancel_pending"})
+    );
+    assert_eq!(testing::dump(&path), before);
     assert_eq!(stage.advance().await, []);
     assert_eq!(stage.ending(&turn).await, None);
     let request = json!({"scope": "root", "inputTokens": 10, "outputTokens": 1});
@@ -1144,6 +1197,12 @@ async fn a_turn_that_was_cancelled_pays_for_every_request_it_made() {
     let kind = MessageType::TaskCancelled;
     stage.settle(&offer, Report::Cancelled, kind, said).await;
     assert_eq!(stage.ending(&turn).await, Some(Ending::Cancelled));
+    let before = testing::dump(&path);
+    assert_eq!(
+        json!(cancel(&stage).await),
+        json!({"turnId": turn, "result": "already_settled", "conclusion": "cancelled"})
+    );
+    assert_eq!(testing::dump(&path), before);
     let root = stage.host().bots().root(&tenant(), &turn).await;
     assert_eq!(root.unwrap().unwrap().spent(stage.now).tokens, 22);
 }
