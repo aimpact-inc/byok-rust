@@ -1137,6 +1137,10 @@ impl PaceRouter {
                     }
                     next_meta.last_quota_observed_at = Some(observed_at);
                     let exhausted_until = merged_exhausted.filter(|&until| observed_at < until);
+                    let cycle = state
+                        .config
+                        .account(&account)
+                        .map(|cfg| cfg.cycle_duration_ms);
                     let RouterState {
                         holds,
                         spent_overage,
@@ -1153,12 +1157,8 @@ impl PaceRouter {
                                 return true;
                             }
                             if let Some(reset_at) = entry.overage_cycle_reset_at {
-                                // A call that outlived its cycle may have been billed to the next.
-                                let reset_at = if ended_at < reset_at {
-                                    reset_at
-                                } else {
-                                    cycle_reset_at
-                                };
+                                let reset_at =
+                                    reset_after(ended_at, reset_at, cycle_reset_at, cycle);
                                 let spent =
                                     spent_overage.entry((entry.class, reset_at)).or_default();
                                 *spent = spent.saturating_add(entry.amount);
@@ -1793,6 +1793,26 @@ fn reserved_sum(
             .values()
             .fold(0u64, |acc, entry| acc.saturating_add(entry.amount))
     })
+}
+
+/// When the cycle ends that a call was billed to. Usually it ended before the reset that was known
+/// when it began. One that outlived it belongs to a later cycle, which may be over too by the time
+/// that the account is seen again: the resets between the two known ones are spread evenly.
+fn reset_after(ended_at: u64, first_reset: u64, last_reset: u64, cycle: Option<u64>) -> u64 {
+    if ended_at < first_reset {
+        return first_reset;
+    }
+    let span = last_reset.saturating_sub(first_reset);
+    let cycles = cycle.map_or(1, |cycle| {
+        (span.saturating_add(cycle / 2) / cycle.max(1)).max(1)
+    });
+    let step = (span / cycles).max(1);
+    let passed = (ended_at - first_reset) / step + 1;
+    if passed >= cycles {
+        last_reset
+    } else {
+        first_reset + step * passed
+    }
 }
 
 fn overage_committed_sum(state: &RouterState, class: PaceClass, now: u64) -> u64 {

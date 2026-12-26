@@ -1361,3 +1361,29 @@ fn overage_charge_that_outlives_its_cycle_counts_against_the_next() {
         CostGateReason::OverageBudgetExceeded
     );
 }
+
+#[test]
+fn overage_charge_is_forgiven_when_its_own_cycle_ended_unseen() {
+    let request = overage_request(PaceClass::Required);
+    // The call ends in the week after the first reset. The account is seen again weeks later.
+    for (weeks_later, is_free) in [(0, false), (1, true), (2, true)] {
+        for ended_in_week in [5, WEEK_MS - 5] {
+            let router = PaceRouter::new(overage_budget_config(150)).unwrap();
+            let reset = NOW + DAY_MS;
+            router.update_snapshot(
+                snapshot("a", OverageBilling::Enabled, 900, DAY_MS, reset - 10),
+                reset - 10,
+            );
+            let hold = router.try_acquire(&request, reset - 5).unwrap();
+            hold.settle(100, reset + ended_in_week);
+            let seen = reset + weeks_later * WEEK_MS + WEEK_MS - 2;
+            let next_reset = DAY_MS + (weeks_later + 1) * WEEK_MS;
+            router.update_snapshot(
+                snapshot("a", OverageBilling::Enabled, 900, next_reset, seen),
+                seen,
+            );
+            let next = router.try_acquire(&request, seen + 1);
+            assert_eq!(next.is_ok(), is_free, "{weeks_later} {ended_in_week}");
+        }
+    }
+}
