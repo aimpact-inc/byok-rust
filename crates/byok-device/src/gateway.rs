@@ -7,6 +7,7 @@
 //! What a model reads about the tools is taken once, when the session opens (I12). A session that is
 //! opened again must have the same words, see [`Gateway::serve`].
 
+mod discovery;
 mod listed;
 mod mcp;
 mod observations;
@@ -317,7 +318,14 @@ impl Gateway {
             approver,
             open.clone(),
         ));
-        match self.serve_with(remote.clone(), permission, read_only, session, open, None) {
+        match self.serve_with(
+            remote.clone(),
+            permission,
+            read_only,
+            (session, open),
+            None,
+            false,
+        ) {
             Ok(serving) => Ok(serving),
             Err(error) => {
                 remote.close().await;
@@ -336,7 +344,7 @@ impl Gateway {
         permission: Arc<dyn Permission>,
         read_only: bool,
     ) -> Result<Serving, OpenError> {
-        self.serve_tracked(tools, permission, read_only, None)
+        self.serve_tracked(tools, permission, read_only, None, false)
     }
 
     pub(crate) fn serve_tracked(
@@ -345,9 +353,16 @@ impl Gateway {
         permission: Arc<dyn Permission>,
         read_only: bool,
         recorder: Option<Recorder>,
+        fold_mcp: bool,
     ) -> Result<Serving, OpenError> {
-        let (session, open) = Grant::new();
-        self.serve_with(tools, permission, read_only, session, open, recorder)
+        self.serve_with(
+            tools,
+            permission,
+            read_only,
+            Grant::new(),
+            recorder,
+            fold_mcp,
+        )
     }
 
     fn serve_with(
@@ -355,12 +370,20 @@ impl Gateway {
         tools: Arc<dyn Tools>,
         permission: Arc<dyn Permission>,
         read_only: bool,
-        session: GrantHolder,
-        open: Grant,
+        (session, open): (GrantHolder, Grant),
         recorder: Option<Recorder>,
+        fold_mcp: bool,
     ) -> Result<Serving, OpenError> {
-        let listed = listed(&*tools, read_only)?;
-        let server = Server::new(&listed, tools, permission, self.limits, open, recorder)?;
+        let mut listed = listed(&*tools, read_only)?;
+        let server = Server::new(
+            &mut listed,
+            tools,
+            permission,
+            self.limits,
+            open,
+            recorder,
+            fold_mcp,
+        )?;
         let Listed {
             server: name,
             digest,

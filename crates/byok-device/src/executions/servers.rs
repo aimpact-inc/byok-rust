@@ -103,6 +103,7 @@ impl Servers {
                 permission.clone(),
                 self.read_only,
                 recorder.clone(),
+                false,
             )
         };
         self.all.iter().map(open).collect()
@@ -239,3 +240,6 @@ impl Tools for Discreet {
         self.tools.close().await;
     }
 }
+
+#[cfg(test)]
+mod discovery;

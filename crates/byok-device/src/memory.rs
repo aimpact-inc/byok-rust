@@ -921,7 +921,7 @@ fn tokenize(text: &str, include_cjk_unigrams: bool) -> Vec<String> {
     out
 }
 
-fn tokenize_query(query: &str) -> Vec<String> {
+pub(crate) fn tokenize_query(query: &str) -> Vec<String> {
     let mut terms = BTreeSet::new();
     let tokens = tokenize(query, false);
     for token in tokens {
@@ -930,7 +930,7 @@ fn tokenize_query(query: &str) -> Vec<String> {
     terms.into_iter().collect()
 }
 
-fn term_counts(path: &str, text: &str) -> (BTreeMap<String, u32>, usize) {
+pub(crate) fn term_counts(path: &str, text: &str) -> (BTreeMap<String, u32>, usize) {
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut total = 0usize;
     for segment in path.split('/') {
