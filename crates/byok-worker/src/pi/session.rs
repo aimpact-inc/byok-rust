@@ -743,15 +743,11 @@ impl Link {
     }
 
     fn call(self: &Arc<Self>, state: &mut State, request: String, name: String, arguments: &Value) {
-        let call = ToolCall {
-            name,
-            arguments: arguments.to_string(),
-        };
         let (stop, stopped) = watch::channel(false);
         state.calls.insert(request.clone(), stop);
         let (link, arguments) = (self.clone(), arguments.clone());
         tokio::spawn(async move {
-            link.run(&request, &call, arguments, stopped).await;
+            link.run(&request, name, arguments, stopped).await;
             link.state().calls.remove(&request);
             link.changed.notify_waiters();
         });
@@ -761,7 +757,7 @@ impl Link {
     async fn run(
         &self,
         request: &str,
-        call: &ToolCall,
+        name: String,
         arguments: Value,
         stopped: watch::Receiver<bool>,
     ) {
@@ -771,21 +767,25 @@ impl Link {
                 let _ = stopped.wait_for(|stopped| *stopped).await;
             }
         };
-        let verdict = async {
-            match &self.gate {
-                Some(gate) => gate.authorize(call).await,
-                None => Verdict::Allow,
+        let invoke = async {
+            let arguments = self.tools.checked_arguments(&name, arguments)?;
+            if let Some(gate) = &self.gate {
+                let call = ToolCall {
+                    name: name.clone(),
+                    arguments: arguments.to_string(),
+                };
+                let verdict = tokio::select! {
+                    biased;
+                    () = cancelled() => return Err("the call was cancelled".into()),
+                    verdict = gate.authorize(&call) => verdict,
+                };
+                if let Verdict::Deny { reason } = verdict {
+                    return Err(reason);
+                }
             }
+            self.tools.call(&name, arguments, cancelled()).await
         };
-        let verdict = tokio::select! {
-            biased;
-            () = cancelled() => return,
-            verdict = verdict => verdict,
-        };
-        let result = match verdict {
-            Verdict::Allow => self.tools.call(&call.name, arguments, cancelled()).await,
-            Verdict::Deny { reason } => Err(reason),
-        };
+        let result = invoke.await;
         // pi waits for no answer to a call that had to stop.
         tokio::select! {
             biased;

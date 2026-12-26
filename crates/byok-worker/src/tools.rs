@@ -184,15 +184,18 @@ impl Prepared {
     }
 }
 
-fn prepare(name: &str, arguments: Value) -> Result<Prepared, String> {
-    let not_found = || format!("Tool {name} not found");
-    let tool = definitions().iter().find(|tool| tool.name == name);
-    let schema = &tool.ok_or_else(not_found)?.input_schema;
-    if name == "todo" {
-        return todo::parse(arguments).map(Prepared::Blocking);
+impl Definition {
+    pub(crate) fn checked_arguments(&self, arguments: Value) -> Result<Value, String> {
+        if self.name == "todo" {
+            return Ok(arguments);
+        }
+        arguments::checked(&self.name, &self.input_schema, arguments)
     }
-    let arguments = arguments::checked(name, schema, arguments)?;
+}
+
+fn prepare(name: &str, arguments: Value) -> Result<Prepared, String> {
     match name {
+        "todo" => todo::parse(arguments).map(Prepared::Blocking),
         "read" => parse::<read::Read>(arguments).map(Prepared::Blocking),
         "bash" => parse::<bash::Bash>(arguments).map(Prepared::Blocking),
         "edit" => parse::<edit::Edit>(arguments).map(Prepared::Blocking),
@@ -203,7 +206,7 @@ fn prepare(name: &str, arguments: Value) -> Result<Prepared, String> {
             fetch.check()?;
             Ok(Prepared::WebFetch(fetch))
         }
-        _ => Err(not_found()),
+        _ => Err(format!("Tool {name} not found")),
     }
 }
 
@@ -405,6 +408,22 @@ impl Tools {
     /// Runs a tool to its end. As soon as `cancelled` is ready, or when the returned future is
     /// dropped, the call stops, with everything that a command has started.
     pub async fn call(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancelled: impl Future<Output = ()>,
+    ) -> Answer {
+        let Some(tool) = definitions().iter().find(|tool| tool.name == name) else {
+            return Err(format!("Tool {name} not found")).into();
+        };
+        match tool.checked_arguments(arguments) {
+            Ok(arguments) => self.call_checked(name, arguments, cancelled).await,
+            Err(error) => Err(error).into(),
+        }
+    }
+
+    /// The Pi gate has already seen these arguments. Never repair them again after approval.
+    pub(crate) async fn call_checked(
         &self,
         name: &str,
         arguments: Value,

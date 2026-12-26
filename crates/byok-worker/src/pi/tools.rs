@@ -152,8 +152,13 @@ impl PiTools {
     /// What the model reads about them, always in the same order.
     pub(super) fn definitions(&self) -> Value {
         let built_in = self.definitions_of_built_in().map(|tool| {
-            json!({"name": tool.name, "description": tool.description,
-                "inputSchema": tool.input_schema})
+            let mut definition = json!({"name": tool.name, "description": tool.description,
+                "inputSchema": tool.input_schema});
+            // These Pi tools repair common model mistakes before asking the gate.
+            if matches!(tool.name.as_str(), "read" | "write" | "edit" | "bash") {
+                definition["hostValidates"] = true.into();
+            }
+            definition
         });
         let subagent = self.exposes_subagent().then(subagent::definition);
         built_in
@@ -177,6 +182,16 @@ impl PiTools {
     /// Whether `pi-runtime` may execute multiple calls to this tool concurrently in one batch.
     pub(super) fn can_run_in_parallel(&self, name: &str) -> bool {
         (name == SUBAGENT_TOOL && self.exposes_subagent()) || self.only_reads(name)
+    }
+
+    pub(super) fn checked_arguments(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        match self
+            .definitions_of_built_in()
+            .find(|tool| tool.name == name)
+        {
+            Some(tool) => tool.checked_arguments(arguments),
+            None => Ok(arguments),
+        }
     }
 
     /// Ask the gate first. A cancelled command has ended when this returns, with everything that it
@@ -243,7 +258,9 @@ impl PiTools {
             }));
         }
         if self.definitions_of_built_in().any(|tool| tool.name == name) {
-            return Ok(result(self.built_in.call(name, arguments, cancelled).await));
+            return Ok(result(
+                self.built_in.call_checked(name, arguments, cancelled).await,
+            ));
         }
         tokio::select! {
             biased;
