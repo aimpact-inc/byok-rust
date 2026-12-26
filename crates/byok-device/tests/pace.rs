@@ -507,7 +507,7 @@ fn reservation_abort_settle_and_drop_unknown_reconcile_without_double_deduction(
     // Settle replaces reserved 120 with actual 70, stays held for observed_at <= settled_at,
     // and clears automatically when observed_at > settled_at.
     let settled = router.try_acquire(&req, NOW).unwrap();
-    settled.settle(70);
+    settled.settle(70, NOW);
     assert_eq!(router.reserved_for(&key("a")), 70);
     router.update_snapshot(
         snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW),
@@ -544,7 +544,7 @@ fn reservation_abort_settle_and_drop_unknown_reconcile_without_double_deduction(
         NOW + 5,
     );
     assert_eq!(router.reserved_for(&key("a")), 120);
-    inflight.settle(40);
+    inflight.settle(40, NOW + 5);
     assert_eq!(router.reserved_for(&key("a")), 40);
     router.update_snapshot(
         snapshot("a", OverageBilling::Enabled, 310, 3 * DAY_MS, NOW + 5),
@@ -652,7 +652,7 @@ fn pace_drain_prefers_higher_pace_and_short_window_throttle_does_not_alter_cycle
     assert_eq!(picked.bucket(), PaceBucket::Surplus);
     picked.abort_unsent();
 
-    router.observe_throttle(&key("soon"), NOW + 10_000);
+    router.observe_throttle(&key("soon"), NOW + 10_000, NOW);
     assert_eq!(router.bucket_of(&key("soon")), Some(PaceBucket::Blocked));
     let refused = router.try_acquire(&req, NOW + 1_000).unwrap_err();
     assert_eq!(refused.reason, CostGateReason::NoEligibleZeroFeeAccount);
@@ -732,7 +732,7 @@ fn bucketed_stickiness_and_hysteresis_preserve_previous_account_for_i12() {
     assert_eq!(router.bucket_of(&key("sticky")), Some(PaceBucket::Normal));
 
     // Overage stop-loss immediately blocks `sticky` and switches to `richer`.
-    router.observe_overage_signal(&key("sticky"), Some(NOW + DAY_MS));
+    router.observe_overage_signal(&key("sticky"), Some(NOW + DAY_MS), NOW);
     let switched = router.try_acquire(&req, NOW).unwrap();
     assert_eq!(switched.account(), &key("richer"));
     assert!(!switched.kept_previous());
@@ -901,7 +901,7 @@ fn rate_limits_never_populate_cycle_quota_and_allow_zero_first_requests() {
     admitted.abort_unsent();
 
     // A future `exhausted_until` is also preserved across rate-limit updates.
-    router.observe_overage_signal(&key("a"), Some(NOW + DAY_MS));
+    router.observe_overage_signal(&key("a"), Some(NOW + DAY_MS), NOW + 200);
     let healthy = RateLimits {
         tokens: Some(RateLimitWindow {
             limit: Some(1_000),
@@ -917,4 +917,274 @@ fn rate_limits_never_populate_cycle_quota_and_allow_zero_first_requests() {
         err.rejected.get(&key("a")),
         Some(&CostGateReason::Exhausted)
     );
+}
+
+#[test]
+fn stale_out_of_order_and_cross_stop_loss_snapshots_preserve_settlement_and_unknown_holds() {
+    let mut cfg = base_config();
+    cfg.set_account(key("a"), account_cfg());
+    let router = PaceRouter::new(cfg.clone()).unwrap();
+    let req = RouteRequest {
+        class: PaceClass::Required,
+        allowed_accounts: vec![key("a")],
+        previous_account: None,
+        retarget: false,
+        allow_overage: Some(false),
+        estimated_cost: None,
+        hard_cap: Some(HardCapProof {
+            maximum_charge: 120,
+            shared_pool_atomic: true,
+        }),
+    };
+
+    // Reproduce #352: snapshot collected at NOW+1 before settle/stop-loss at NOW+2 arrives late at NOW+3.
+    router.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW),
+        NOW,
+    );
+    let res = router.try_acquire(&req, NOW).unwrap();
+    let stale = snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW + 1);
+    res.settle(70, NOW + 2);
+    router.observe_overage_signal(&key("a"), Some(NOW + 10_000), NOW + 2);
+    assert_eq!(
+        router
+            .try_acquire(&req, NOW + 2)
+            .unwrap_err()
+            .rejected
+            .get(&key("a")),
+        Some(&CostGateReason::Exhausted)
+    );
+
+    router.update_snapshot(stale, NOW + 3);
+    assert_eq!(router.reserved_for(&key("a")), 70);
+    assert_eq!(
+        router
+            .try_acquire(&req, NOW + 4)
+            .unwrap_err()
+            .rejected
+            .get(&key("a")),
+        Some(&CostGateReason::Exhausted)
+    );
+
+    // After exhausted_until expires without a post-reset probe, pre-reset quota stays invalidated.
+    assert_eq!(router.reserved_for(&key("a")), 70);
+    assert_eq!(
+        router
+            .try_acquire(&req, NOW + 10_001)
+            .unwrap_err()
+            .rejected
+            .get(&key("a")),
+        Some(&CostGateReason::QuotaUnknown)
+    );
+    // A fresh post-reset snapshot reconciles the settled hold and admits again.
+    router.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW + 10_001),
+        NOW + 10_001,
+    );
+    assert_eq!(router.reserved_for(&key("a")), 0);
+    let post_reset = router.try_acquire(&req, NOW + 10_001).unwrap();
+    post_reset.abort_unsent();
+
+    // Stop-loss without reset_at also rejects pre-signal snapshots and accepts strictly newer ones.
+    let router2 = PaceRouter::new(cfg.clone()).unwrap();
+    router2.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW),
+        NOW,
+    );
+    let r2 = router2.try_acquire(&req, NOW).unwrap();
+    r2.settle(70, NOW + 2);
+    router2.observe_overage_signal(&key("a"), None, NOW + 2);
+    router2.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW + 1),
+        NOW + 3,
+    );
+    assert_eq!(router2.reserved_for(&key("a")), 70);
+    assert_eq!(
+        router2
+            .try_acquire(&req, NOW + 4)
+            .unwrap_err()
+            .rejected
+            .get(&key("a")),
+        Some(&CostGateReason::QuotaUnknown)
+    );
+    router2.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 430, 3 * DAY_MS, NOW + 5),
+        NOW + 5,
+    );
+    assert_eq!(router2.reserved_for(&key("a")), 0);
+
+    // Out-of-order and duplicate same-millisecond snapshots never inflate remaining balance.
+    router2.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW + 1),
+        NOW + 6,
+    );
+    router2.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW + 5),
+        NOW + 6,
+    );
+    // Remaining stays 430 (not 500): holding 270 leaves 160 < 120 + 50.
+    let tight_req = RouteRequest {
+        hard_cap: Some(HardCapProof {
+            maximum_charge: 270,
+            shared_pool_atomic: true,
+        }),
+        ..req.clone()
+    };
+    let held_270 = router2.try_acquire(&tight_req, NOW + 6).unwrap();
+    assert_eq!(
+        router2
+            .try_acquire(&req, NOW + 6)
+            .unwrap_err()
+            .rejected
+            .get(&key("a")),
+        Some(&CostGateReason::BelowMargin)
+    );
+    held_270.abort_unsent();
+
+    // retain_unknown survives pre-completion snapshots and rate-limit updates at full 120 (not estimate 100).
+    let unknown_res = router2.try_acquire(&req, NOW + 6).unwrap();
+    unknown_res.retain_unknown(NOW + 8);
+    assert_eq!(router2.reserved_for(&key("a")), 120);
+    router2.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 430, 3 * DAY_MS, NOW + 7),
+        NOW + 9,
+    );
+    let healthy_limits = RateLimits {
+        tokens: Some(RateLimitWindow {
+            limit: Some(1_000),
+            remaining: Some(900),
+            reset_at: None,
+            reset_after_seconds: Some(3600.0),
+        }),
+        ..RateLimits::default()
+    };
+    router2.observe_rate_limits(&key("a"), &healthy_limits, NOW + 10);
+    assert_eq!(router2.reserved_for(&key("a")), 120);
+    router2.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 310, 3 * DAY_MS, NOW + 11),
+        NOW + 11,
+    );
+    assert_eq!(router2.reserved_for(&key("a")), 0);
+}
+
+#[test]
+fn restart_preserves_unconfirmed_and_settled_holds_until_authoritative_reconciliation() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("pace-state.json");
+    let crashed_path = dir.path().join("pace-state-crashed.json");
+    let mut cfg = base_config();
+    cfg.set_account(key("a"), account_cfg());
+    let req = RouteRequest {
+        class: PaceClass::Required,
+        allowed_accounts: vec![key("a")],
+        previous_account: None,
+        retarget: false,
+        allow_overage: Some(false),
+        estimated_cost: None,
+        hard_cap: Some(HardCapProof {
+            maximum_charge: 120,
+            shared_pool_atomic: true,
+        }),
+    };
+
+    let router1 = PaceRouter::open(cfg.clone(), &state_path, NOW).unwrap();
+    router1.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 260, 3 * DAY_MS, NOW),
+        NOW,
+    );
+    let res1 = router1.try_acquire(&req, NOW).unwrap();
+    assert_eq!(res1.reserved_cost(), 120);
+    // Simulate SIGKILL while res1 is Active in-flight before Drop or settle runs.
+    std::fs::copy(&state_path, &crashed_path).unwrap();
+    // Normal drop converts to RetainedUnknown at reserved_at = NOW.
+    drop(res1);
+    drop(router1);
+
+    let crashed = PaceRouter::open(cfg.clone(), &crashed_path, NOW + 5).unwrap();
+    let dropped = PaceRouter::open(cfg.clone(), &state_path, NOW + 5).unwrap();
+    for router in [&crashed, &dropped] {
+        assert_eq!(router.reserved_for(&key("a")), 120);
+        assert_eq!(
+            router
+                .try_acquire(&req, NOW + 5)
+                .unwrap_err()
+                .rejected
+                .get(&key("a")),
+            Some(&CostGateReason::BelowMargin)
+        );
+    }
+
+    // Stale pre-restart snapshot and healthy RPM/TPM headers never clear the recovered hold.
+    crashed.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 260, 3 * DAY_MS, NOW + 4),
+        NOW + 6,
+    );
+    let healthy_limits = RateLimits {
+        requests: Some(RateLimitWindow {
+            limit: Some(100),
+            remaining: Some(99),
+            reset_at: None,
+            reset_after_seconds: Some(60.0),
+        }),
+        ..RateLimits::default()
+    };
+    crashed.observe_rate_limits(&key("a"), &healthy_limits, NOW + 6);
+    assert_eq!(crashed.reserved_for(&key("a")), 120);
+    assert_eq!(
+        crashed
+            .try_acquire(&req, NOW + 6)
+            .unwrap_err()
+            .rejected
+            .get(&key("a")),
+        Some(&CostGateReason::BelowMargin)
+    );
+
+    // Same-timestamp snapshot on dropped router keeps 120; post-restart authoritative snapshot clears both.
+    dropped.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 260, 3 * DAY_MS, NOW),
+        NOW + 6,
+    );
+    dropped.observe_rate_limits(&key("a"), &healthy_limits, NOW + 6);
+    assert_eq!(dropped.reserved_for(&key("a")), 120);
+    for router in [&crashed, &dropped] {
+        router.update_snapshot(
+            snapshot("a", OverageBilling::Enabled, 200, 3 * DAY_MS, NOW + 7),
+            NOW + 7,
+        );
+        assert_eq!(router.reserved_for(&key("a")), 0);
+        let ok = router.try_acquire(&req, NOW + 7).unwrap();
+        ok.abort_unsent();
+    }
+
+    // Settled hold and stop-loss deadline persist across restart.
+    let settled_path = dir.path().join("pace-state-settled.json");
+    let before = PaceRouter::open(cfg.clone(), &settled_path, NOW).unwrap();
+    before.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW),
+        NOW,
+    );
+    let r = before.try_acquire(&req, NOW).unwrap();
+    r.settle(70, NOW + 2);
+    before.observe_overage_signal(&key("a"), Some(NOW + 20_000), NOW + 2);
+    drop(before);
+
+    let after = PaceRouter::open(cfg.clone(), &settled_path, NOW + 3).unwrap();
+    after.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 500, 3 * DAY_MS, NOW + 1),
+        NOW + 3,
+    );
+    assert_eq!(after.reserved_for(&key("a")), 70);
+    assert_eq!(
+        after
+            .try_acquire(&req, NOW + 4)
+            .unwrap_err()
+            .rejected
+            .get(&key("a")),
+        Some(&CostGateReason::Exhausted)
+    );
+
+    // Corrupted state file fails closed.
+    let bad_path = dir.path().join("pace-state-bad.json");
+    std::fs::write(&bad_path, "{ not json").unwrap();
+    assert!(PaceRouter::open(cfg, &bad_path, NOW).is_err());
 }

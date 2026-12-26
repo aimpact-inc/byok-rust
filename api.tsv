@@ -3243,9 +3243,10 @@ byok-device	byok_device::pace::PaceConfigError::Json	variant	Json	pub byok_devic
 byok-device	byok_device::pace::PaceRouter	struct	PaceRouter	pub struct byok_device::pace::PaceRouter	all	-
 byok-device	byok_device::pace::PaceRouter::bucket_of	method	bucket_of	pub fn byok_device::pace::PaceRouter::bucket_of(&self, &byok_device::pace::AccountKey) -> core::option::Option<byok_device::pace::PaceBucket>	all	-
 byok-device	byok_device::pace::PaceRouter::new	method	new	pub fn byok_device::pace::PaceRouter::new(byok_device::pace::PaceConfig) -> core::result::Result<Self, byok_device::pace::PaceConfigError>	all	-
-byok-device	byok_device::pace::PaceRouter::observe_overage_signal	method	observe_overage_signal	pub fn byok_device::pace::PaceRouter::observe_overage_signal(&self, &byok_device::pace::AccountKey, core::option::Option<u64>)	all	-
+byok-device	byok_device::pace::PaceRouter::observe_overage_signal	method	observe_overage_signal	pub fn byok_device::pace::PaceRouter::observe_overage_signal(&self, &byok_device::pace::AccountKey, core::option::Option<u64>, u64)	all	-
 byok-device	byok_device::pace::PaceRouter::observe_rate_limits	method	observe_rate_limits	pub fn byok_device::pace::PaceRouter::observe_rate_limits(&self, &byok_device::pace::AccountKey, &byok_runtime::RateLimits, u64)	all	-
-byok-device	byok_device::pace::PaceRouter::observe_throttle	method	observe_throttle	pub fn byok_device::pace::PaceRouter::observe_throttle(&self, &byok_device::pace::AccountKey, u64)	all	-
+byok-device	byok_device::pace::PaceRouter::observe_throttle	method	observe_throttle	pub fn byok_device::pace::PaceRouter::observe_throttle(&self, &byok_device::pace::AccountKey, u64, u64)	all	-
+byok-device	byok_device::pace::PaceRouter::open	method	open	pub fn byok_device::pace::PaceRouter::open(byok_device::pace::PaceConfig, impl core::convert::AsRef<std::path::Path>, u64) -> core::result::Result<Self, byok_device::pace::PaceConfigError>	all	-
 byok-device	byok_device::pace::PaceRouter::reserved_for	method	reserved_for	pub fn byok_device::pace::PaceRouter::reserved_for(&self, &byok_device::pace::AccountKey) -> u64	all	-
 byok-device	byok_device::pace::PaceRouter::try_acquire	method	try_acquire	pub fn byok_device::pace::PaceRouter::try_acquire(&self, &byok_device::pace::RouteRequest, u64) -> core::result::Result<byok_device::pace::Reservation, byok_device::pace::SelectionRefusal>	all	-
 byok-device	byok_device::pace::PaceRouter::update_snapshot	method	update_snapshot	pub fn byok_device::pace::PaceRouter::update_snapshot(&self, byok_device::pace::AccountCapacitySnapshot, u64)	all	-
@@ -3262,7 +3263,8 @@ byok-device	byok_device::pace::Reservation::account	method	account	pub fn byok_d
 byok-device	byok_device::pace::Reservation::bucket	method	bucket	pub fn byok_device::pace::Reservation::bucket(&self) -> byok_device::pace::PaceBucket	all	-
 byok-device	byok_device::pace::Reservation::kept_previous	method	kept_previous	pub fn byok_device::pace::Reservation::kept_previous(&self) -> bool	all	-
 byok-device	byok_device::pace::Reservation::reserved_cost	method	reserved_cost	pub fn byok_device::pace::Reservation::reserved_cost(&self) -> u64	all	-
-byok-device	byok_device::pace::Reservation::settle	method	settle	pub fn byok_device::pace::Reservation::settle(self, u64)	all	-
+byok-device	byok_device::pace::Reservation::retain_unknown	method	retain_unknown	pub fn byok_device::pace::Reservation::retain_unknown(self, u64)	all	-
+byok-device	byok_device::pace::Reservation::settle	method	settle	pub fn byok_device::pace::Reservation::settle(self, u64, u64)	all	-
 byok-device	byok_device::pace::RouteRequest	struct	RouteRequest	pub struct byok_device::pace::RouteRequest	all	-
 byok-device	byok_device::pace::RouteRequest::allow_overage	field	allow_overage	pub byok_device::pace::RouteRequest::allow_overage: core::option::Option<bool>	all	-
 byok-device	byok_device::pace::RouteRequest::allowed_accounts	field	allowed_accounts	pub byok_device::pace::RouteRequest::allowed_accounts: alloc::vec::Vec<byok_device::pace::AccountKey>	all	-

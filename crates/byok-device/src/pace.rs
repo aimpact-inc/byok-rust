@@ -6,13 +6,16 @@
 //! overage billing status must come from authoritative provider evidence on
 //! [`AccountCapacitySnapshot`]. Missing configuration or unknown/stale quota always fails closed.
 
+use byok_platform::directory::{Directory, FileVersion, ReplaceError};
 use byok_runtime::{AccountUsage, AccountUsageWindow, RateLimitWindow, RateLimits};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::io::{self, ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+const STATE_FILE_VERSION: u32 = 1;
 
 /// Orthogonal elasticity class mirroring `WorkClass` in `byok-bot-collaboration`.
 ///
@@ -522,10 +525,10 @@ pub struct SelectionRefusal {
 
 /// Held in-flight quota reservation.
 ///
-/// Call [`Self::abort_unsent`] when the request was definitively never sent, or [`Self::settle`]
-/// once with the actual charge after response. Dropping an unsettled reservation retains the hold
-/// until an authoritative snapshot with `observed_at` strictly after reservation time reconciles
-/// it (`ADR-0023` §4.3).
+/// Call [`Self::abort_unsent`] when the request was definitively never sent, [`Self::settle`]
+/// once with the actual charge after response, or [`Self::retain_unknown`] when the outcome is
+/// unknown. Dropping an unsettled reservation retains the hold until an authoritative snapshot
+/// with `observed_at` strictly after its anchor reconciles it (`ADR-0023` §4.3).
 #[derive(Debug)]
 pub struct Reservation {
     state: Arc<Mutex<RouterState>>,
@@ -556,36 +559,115 @@ impl Reservation {
     }
 
     /// Releases the full reserved amount when the request was definitively never sent.
+    ///
+    /// If persisting the release fails on a durable router, keeps the hold as `RetainedUnknown` so
+    /// memory never under-counts disk.
     pub fn abort_unsent(mut self) {
         self.finalized = true;
         let mut state = lock(&self.state);
-        if let Some(entries) = state.holds.get_mut(&self.account) {
-            entries.remove(&self.id);
-            if entries.is_empty() {
-                state.holds.remove(&self.account);
-            }
+        let (removed, empty) = match state.holds.get_mut(&self.account) {
+            Some(entries) => (entries.remove(&self.id), entries.is_empty()),
+            None => (None, false),
+        };
+        if empty {
+            state.holds.remove(&self.account);
         }
-        let at = snapshot_observed_at(state.snapshots.get(&self.account))
-            .map_or(self.reserved_at, |obs| obs.max(self.reserved_at));
+        let current_obs = snapshot_observed_at(state.snapshots.get(&self.account));
+        if let Some(mut entry) = removed
+            && state.persist().is_err()
+        {
+            let prev_last = state
+                .meta
+                .get(&self.account)
+                .map_or(0, |meta| meta.last_event_at);
+            let anchor = self
+                .reserved_at
+                .max(current_obs.unwrap_or(0))
+                .max(prev_last);
+            entry.state = HoldState::RetainedUnknown {
+                unknown_since: anchor,
+            };
+            state
+                .meta
+                .entry(self.account.clone())
+                .or_default()
+                .last_event_at = prev_last.max(anchor);
+            state
+                .holds
+                .entry(self.account.clone())
+                .or_default()
+                .insert(self.id, entry);
+        }
+        let at = current_obs.map_or(self.reserved_at, |obs| obs.max(self.reserved_at));
         recompute_bucket(&mut state, &self.account, at);
     }
 
-    /// Settles once with `actual_charge` against the current snapshot generation.
+    /// Settles once with `actual_charge` anchored to `settled_at`.
     ///
-    /// Cleared automatically when a newer authoritative [`PaceRouter::update_snapshot`] arrives
-    /// with `observed_at` strictly greater than the settlement anchor, preventing double deduction.
-    pub fn settle(mut self, actual_charge: u64) {
+    /// Cleared only when a later authoritative [`PaceRouter::update_snapshot`] arrives with
+    /// `observed_at` strictly greater than the settlement anchor, preventing double deduction and
+    /// blocking late pre-settlement samples.
+    pub fn settle(mut self, actual_charge: u64, settled_at: u64) {
         self.finalized = true;
         let mut state = lock(&self.state);
         let current_obs = snapshot_observed_at(state.snapshots.get(&self.account));
-        let settled_at = current_obs.map_or(self.reserved_at, |obs| obs.max(self.reserved_at));
+        let anchor = settled_at
+            .max(self.reserved_at)
+            .max(current_obs.unwrap_or(0));
+        let prev_last = state
+            .meta
+            .get(&self.account)
+            .map_or(0, |meta| meta.last_event_at);
+        state
+            .meta
+            .entry(self.account.clone())
+            .or_default()
+            .last_event_at = prev_last.max(anchor);
         if let Some(entries) = state.holds.get_mut(&self.account)
             && let Some(entry) = entries.get_mut(&self.id)
         {
             entry.amount = actual_charge;
-            entry.state = HoldState::Settled { settled_at };
+            entry.state = HoldState::Settled { settled_at: anchor };
         }
-        recompute_bucket(&mut state, &self.account, settled_at);
+        if state.persist().is_err()
+            && actual_charge < self.reserved_cost
+            && let Some(entries) = state.holds.get_mut(&self.account)
+            && let Some(entry) = entries.get_mut(&self.id)
+        {
+            entry.amount = self.reserved_cost;
+            entry.state = HoldState::RetainedUnknown {
+                unknown_since: anchor,
+            };
+        }
+        recompute_bucket(&mut state, &self.account, anchor);
+    }
+
+    /// Retains the full reserved amount when the provider outcome could not be confirmed.
+    pub fn retain_unknown(mut self, unknown_at: u64) {
+        self.finalized = true;
+        let mut state = lock(&self.state);
+        let current_obs = snapshot_observed_at(state.snapshots.get(&self.account));
+        let anchor = unknown_at
+            .max(self.reserved_at)
+            .max(current_obs.unwrap_or(0));
+        let prev_last = state
+            .meta
+            .get(&self.account)
+            .map_or(0, |meta| meta.last_event_at);
+        state
+            .meta
+            .entry(self.account.clone())
+            .or_default()
+            .last_event_at = prev_last.max(anchor);
+        if let Some(entries) = state.holds.get_mut(&self.account)
+            && let Some(entry) = entries.get_mut(&self.id)
+        {
+            entry.state = HoldState::RetainedUnknown {
+                unknown_since: anchor,
+            };
+        }
+        let _ = state.persist();
+        recompute_bucket(&mut state, &self.account, anchor);
     }
 }
 
@@ -595,27 +677,55 @@ impl Drop for Reservation {
             return;
         }
         let mut state = lock(&self.state);
+        let current_obs = snapshot_observed_at(state.snapshots.get(&self.account));
+        let prev_last = state
+            .meta
+            .get(&self.account)
+            .map_or(0, |meta| meta.last_event_at);
+        let anchor = self
+            .reserved_at
+            .max(current_obs.unwrap_or(0))
+            .max(prev_last);
+        state
+            .meta
+            .entry(self.account.clone())
+            .or_default()
+            .last_event_at = prev_last.max(anchor);
         if let Some(entries) = state.holds.get_mut(&self.account)
             && let Some(entry) = entries.get_mut(&self.id)
         {
             entry.state = HoldState::RetainedUnknown {
-                reserved_at: self.reserved_at,
+                unknown_since: anchor,
             };
         }
-        let at = snapshot_observed_at(state.snapshots.get(&self.account))
-            .map_or(self.reserved_at, |obs| obs.max(self.reserved_at));
-        recompute_bucket(&mut state, &self.account, at);
+        let _ = state.persist();
+        recompute_bucket(&mut state, &self.account, anchor);
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HoldState {
-    Active,
-    Settled { settled_at: u64 },
-    RetainedUnknown { reserved_at: u64 },
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AccountMeta {
+    #[serde(default)]
+    last_quota_observed_at: Option<u64>,
+    #[serde(default)]
+    stop_loss_at: Option<u64>,
+    #[serde(default)]
+    throttle_at: Option<u64>,
+    #[serde(default)]
+    last_event_at: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum HoldState {
+    Active { reserved_at: u64 },
+    Settled { settled_at: u64 },
+    RetainedUnknown { unknown_since: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct HoldEntry {
     amount: u64,
     class: PaceClass,
@@ -623,13 +733,183 @@ struct HoldEntry {
     state: HoldState,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct StoredAccountMeta {
+    account: AccountKey,
+    #[serde(flatten)]
+    meta: AccountMeta,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct StoredHold {
+    id: u64,
+    account: AccountKey,
+    entry: HoldEntry,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct StoredPaceState {
+    version: u32,
+    next_id: u64,
+    #[serde(default)]
+    snapshots: Vec<AccountCapacitySnapshot>,
+    #[serde(default)]
+    meta: Vec<StoredAccountMeta>,
+    #[serde(default)]
+    holds: Vec<StoredHold>,
+}
+
+#[derive(Debug)]
+struct StateStore {
+    directory: Directory,
+    file_name: PathBuf,
+    version: Option<FileVersion>,
+}
+
+impl StateStore {
+    fn open(path: &Path) -> Result<(Option<StoredPaceState>, Self), PaceConfigError> {
+        let file_name = path
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .ok_or(PaceConfigError::Invalid("invalid pace state path"))?;
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => std::env::current_dir()?,
+        };
+        let parent = if parent.is_absolute() {
+            parent
+        } else {
+            std::env::current_dir()?.join(parent)
+        };
+        fs::create_dir_all(&parent)?;
+        let directory = Directory::follow(&parent)?;
+        let file_name = PathBuf::from(file_name);
+        let mut file = match directory.open_file(&file_name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok((
+                    None,
+                    Self {
+                        directory,
+                        file_name,
+                        version: None,
+                    },
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let version = FileVersion::of(&file)?;
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)?;
+        let parsed: StoredPaceState = serde_json::from_str(&raw)?;
+        validate_stored_state(&parsed)?;
+        Ok((
+            Some(parsed),
+            Self {
+                directory,
+                file_name,
+                version: Some(version),
+            },
+        ))
+    }
+
+    fn save(&mut self, stored: &StoredPaceState) -> Result<(), PaceConfigError> {
+        let mut bytes = serde_json::to_vec_pretty(stored)?;
+        bytes.push(b'\n');
+        self.directory
+            .replace_file(&self.file_name, &bytes, self.version)
+            .map_err(|error| match error {
+                ReplaceError::Changed => {
+                    PaceConfigError::Io(io::Error::other("pace state file changed concurrently"))
+                }
+                ReplaceError::Io(error) => PaceConfigError::Io(error),
+            })?;
+        let updated = self.directory.open_file(&self.file_name)?;
+        self.version = Some(FileVersion::of(&updated)?);
+        Ok(())
+    }
+}
+
+fn validate_stored_state(parsed: &StoredPaceState) -> Result<(), PaceConfigError> {
+    if parsed.version != STATE_FILE_VERSION || parsed.next_id == 0 {
+        return Err(PaceConfigError::Invalid("invalid pace state file"));
+    }
+    let mut snapshot_keys = BTreeSet::new();
+    for snapshot in &parsed.snapshots {
+        if !snapshot_keys.insert(&snapshot.account) {
+            return Err(PaceConfigError::Invalid("invalid pace state file"));
+        }
+    }
+    let mut meta_keys = BTreeSet::new();
+    for item in &parsed.meta {
+        if !meta_keys.insert(&item.account) {
+            return Err(PaceConfigError::Invalid("invalid pace state file"));
+        }
+    }
+    let mut hold_ids = BTreeSet::new();
+    for hold in &parsed.holds {
+        if hold.id >= parsed.next_id || !hold_ids.insert(hold.id) {
+            return Err(PaceConfigError::Invalid("invalid pace state file"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct RouterState {
     config: PaceConfig,
     snapshots: BTreeMap<AccountKey, AccountCapacitySnapshot>,
+    meta: BTreeMap<AccountKey, AccountMeta>,
     buckets: BTreeMap<AccountKey, PaceBucket>,
     holds: BTreeMap<AccountKey, BTreeMap<u64, HoldEntry>>,
     next_id: u64,
+    store: Option<StateStore>,
+}
+
+impl RouterState {
+    fn to_stored(&self) -> StoredPaceState {
+        let snapshots = self.snapshots.values().cloned().collect();
+        let meta = self
+            .meta
+            .iter()
+            .map(|(account, &meta)| StoredAccountMeta {
+                account: account.clone(),
+                meta,
+            })
+            .collect();
+        let holds = self
+            .holds
+            .iter()
+            .flat_map(|(account, entries)| {
+                entries.iter().map(|(&id, &entry)| StoredHold {
+                    id,
+                    account: account.clone(),
+                    entry,
+                })
+            })
+            .collect();
+        StoredPaceState {
+            version: STATE_FILE_VERSION,
+            next_id: self.next_id,
+            snapshots,
+            meta,
+            holds,
+        }
+    }
+
+    fn persist(&mut self) -> Result<(), PaceConfigError> {
+        if self.store.is_none() {
+            return Ok(());
+        }
+        let stored = self.to_stored();
+        if let Some(store) = self.store.as_mut() {
+            store.save(&stored)?;
+        }
+        Ok(())
+    }
 }
 
 /// Thread-safe zero-extra-fee pre-call gate and `PaceDrain` selector with integer reservations.
@@ -645,66 +925,247 @@ impl PaceRouter {
             state: Arc::new(Mutex::new(RouterState {
                 config,
                 snapshots: BTreeMap::new(),
+                meta: BTreeMap::new(),
                 buckets: BTreeMap::new(),
                 holds: BTreeMap::new(),
                 next_id: 1,
+                store: None,
             })),
         })
     }
 
-    /// Replaces the authoritative capacity snapshot for `snapshot.account` and reconciles
-    /// settled or unknown-dropped holds whose anchor timestamp is strictly older than the new
-    /// snapshot's `observed_at`.
+    /// Opens a durable [`PaceRouter`] backed by `state_path`, converting any persisted in-flight
+    /// `Active` holds into `RetainedUnknown` so unconfirmed charges never become available after
+    /// restart.
+    pub fn open(
+        config: PaceConfig,
+        state_path: impl AsRef<Path>,
+        now: u64,
+    ) -> Result<Self, PaceConfigError> {
+        config.validate()?;
+        let (stored, store) = StateStore::open(state_path.as_ref())?;
+        let mut snapshots = BTreeMap::new();
+        let mut meta = BTreeMap::new();
+        let mut holds: BTreeMap<AccountKey, BTreeMap<u64, HoldEntry>> = BTreeMap::new();
+        let mut next_id = 1;
+        let mut recovered_active = false;
+        let has_stored = stored.is_some();
+
+        if let Some(stored) = stored {
+            next_id = stored.next_id;
+            for snapshot in stored.snapshots {
+                snapshots.insert(snapshot.account.clone(), snapshot);
+            }
+            for item in stored.meta {
+                meta.insert(item.account, item.meta);
+            }
+            for hold in stored.holds {
+                let mut entry = hold.entry;
+                if let HoldState::Active { reserved_at } = entry.state {
+                    let current_obs = snapshot_observed_at(snapshots.get(&hold.account));
+                    let account_meta = meta.entry(hold.account.clone()).or_default();
+                    let unknown_since = now
+                        .max(reserved_at)
+                        .max(current_obs.unwrap_or(0))
+                        .max(account_meta.last_event_at);
+                    account_meta.last_event_at = account_meta.last_event_at.max(unknown_since);
+                    entry.state = HoldState::RetainedUnknown { unknown_since };
+                    recovered_active = true;
+                }
+                holds
+                    .entry(hold.account)
+                    .or_default()
+                    .insert(hold.id, entry);
+            }
+        }
+
+        let mut router_state = RouterState {
+            config,
+            snapshots,
+            meta,
+            buckets: BTreeMap::new(),
+            holds,
+            next_id,
+            store: Some(store),
+        };
+        let accounts: BTreeSet<AccountKey> = router_state
+            .snapshots
+            .keys()
+            .chain(router_state.holds.keys())
+            .cloned()
+            .collect();
+        for account in accounts {
+            recompute_bucket(&mut router_state, &account, now);
+        }
+        if has_stored && recovered_active {
+            router_state.persist()?;
+        }
+        Ok(Self {
+            state: Arc::new(Mutex::new(router_state)),
+        })
+    }
+
+    /// Replaces the authoritative capacity snapshot for `snapshot.account` only when it satisfies
+    /// monotonic observation, post-stop-loss, and post-exhaustion causal barriers, and reconciles
+    /// settled or unknown-dropped holds whose anchor timestamp is strictly older than `observed_at`.
     ///
     /// Settled overage-budgeted holds clear on the same reconciliation boundary so they are not
     /// double-counted against the newer snapshot.
-    pub fn update_snapshot(&self, snapshot: AccountCapacitySnapshot, now: u64) {
+    pub fn update_snapshot(&self, mut snapshot: AccountCapacitySnapshot, now: u64) {
         let mut state = lock(&self.state);
         let account = snapshot.account.clone();
-        if let QuotaKnowledge::Known { observed_at, .. } = snapshot.quota
-            && let Some(entries) = state.holds.get_mut(&account)
-        {
-            entries.retain(|_, entry| match entry.state {
-                HoldState::Active => true,
-                HoldState::Settled { settled_at } => observed_at <= settled_at,
-                HoldState::RetainedUnknown { reserved_at } => observed_at <= reserved_at,
-            });
-            if entries.is_empty() {
-                state.holds.remove(&account);
+        let prev_snapshot = state.snapshots.get(&account).cloned();
+        let prev_meta = state.meta.get(&account).copied().unwrap_or_default();
+        let mut next_meta = prev_meta;
+        next_meta.last_event_at = next_meta.last_event_at.max(now);
+
+        match snapshot.quota {
+            QuotaKnowledge::Unknown => {
+                let merged_exhausted = max_opt(
+                    prev_snapshot.as_ref().and_then(|s| s.exhausted_until),
+                    snapshot.exhausted_until,
+                );
+                let prev_short = prev_snapshot
+                    .as_ref()
+                    .map_or(ShortWindowState::Clear, |s| s.short_window);
+                snapshot.exhausted_until = merged_exhausted;
+                snapshot.short_window = merge_short_window(
+                    prev_short,
+                    snapshot.short_window,
+                    None,
+                    prev_meta.throttle_at,
+                );
+                state.meta.insert(account.clone(), next_meta);
+                state.snapshots.insert(account.clone(), snapshot);
+            }
+            QuotaKnowledge::Known {
+                mut cycle_remaining,
+                cycle_reset_at,
+                observed_at,
+                max_age_ms,
+            } => {
+                next_meta.last_event_at = next_meta.last_event_at.max(observed_at);
+                let merged_exhausted = max_opt(
+                    prev_snapshot.as_ref().and_then(|s| s.exhausted_until),
+                    snapshot.exhausted_until,
+                );
+                let prev_short = prev_snapshot
+                    .as_ref()
+                    .map_or(ShortWindowState::Clear, |s| s.short_window);
+                let merged_short = merge_short_window(
+                    prev_short,
+                    snapshot.short_window,
+                    Some(observed_at),
+                    prev_meta.throttle_at,
+                );
+                if matches!(snapshot.short_window, ShortWindowState::Throttled { .. }) {
+                    next_meta.throttle_at = max_opt(next_meta.throttle_at, Some(observed_at));
+                }
+
+                let not_out_of_order = next_meta
+                    .last_quota_observed_at
+                    .is_none_or(|prev| observed_at >= prev);
+                let past_stop_loss = next_meta.stop_loss_at.is_none_or(|stop| observed_at > stop);
+                let past_exhaustion = merged_exhausted.is_none_or(|until| observed_at >= until);
+
+                if !(not_out_of_order && past_stop_loss && past_exhaustion) {
+                    let mut kept = prev_snapshot
+                        .unwrap_or_else(|| AccountCapacitySnapshot::unknown(account.clone()));
+                    kept.unavailable = kept.unavailable || snapshot.unavailable;
+                    kept.exhausted_until = merged_exhausted;
+                    kept.short_window = merged_short;
+                    state.meta.insert(account.clone(), next_meta);
+                    state.snapshots.insert(account.clone(), kept);
+                } else {
+                    if next_meta.last_quota_observed_at == Some(observed_at)
+                        && let Some(QuotaKnowledge::Known {
+                            cycle_remaining: prev_rem,
+                            cycle_reset_at: prev_reset,
+                            ..
+                        }) = prev_snapshot.as_ref().map(|s| s.quota)
+                        && prev_reset == cycle_reset_at
+                    {
+                        cycle_remaining = cycle_remaining.min(prev_rem);
+                    }
+                    next_meta.last_quota_observed_at = Some(observed_at);
+                    let exhausted_until = merged_exhausted.filter(|&until| observed_at < until);
+                    if let Some(entries) = state.holds.get_mut(&account) {
+                        entries.retain(|_, entry| match entry.state {
+                            HoldState::Active { .. } => true,
+                            HoldState::Settled { settled_at } => observed_at <= settled_at,
+                            HoldState::RetainedUnknown { unknown_since } => {
+                                observed_at <= unknown_since
+                            }
+                        });
+                        if entries.is_empty() {
+                            state.holds.remove(&account);
+                        }
+                    }
+                    snapshot.quota = QuotaKnowledge::Known {
+                        cycle_remaining,
+                        cycle_reset_at,
+                        observed_at,
+                        max_age_ms,
+                    };
+                    snapshot.exhausted_until = exhausted_until;
+                    snapshot.short_window = merged_short;
+                    state.meta.insert(account.clone(), next_meta);
+                    state.snapshots.insert(account.clone(), snapshot);
+                }
             }
         }
-        state.snapshots.insert(account.clone(), snapshot);
         recompute_bucket(&mut state, &account, now);
+        let _ = state.persist();
     }
 
-    /// Post-response stop-loss signal: immediately halts further admissions for `account`.
-    pub fn observe_overage_signal(&self, account: &AccountKey, reset_at: Option<u64>) {
+    /// Post-response stop-loss signal: immediately invalidates quota and halts further admissions
+    /// for `account` until a strictly newer snapshot after `observed_at` (and after `reset_at` if
+    /// provided) arrives.
+    pub fn observe_overage_signal(
+        &self,
+        account: &AccountKey,
+        reset_at: Option<u64>,
+        observed_at: u64,
+    ) {
         let mut state = lock(&self.state);
+        let account_meta = state.meta.entry(account.clone()).or_default();
+        account_meta.stop_loss_at = max_opt(account_meta.stop_loss_at, Some(observed_at));
+        account_meta.last_event_at = account_meta.last_event_at.max(observed_at);
         let snapshot = state
             .snapshots
             .entry(account.clone())
             .or_insert_with(|| AccountCapacitySnapshot::unknown(account.clone()));
-        if reset_at.is_some() {
-            snapshot.exhausted_until = reset_at;
-        } else {
-            snapshot.quota = QuotaKnowledge::Unknown;
+        snapshot.quota = QuotaKnowledge::Unknown;
+        if let Some(until) = reset_at {
+            snapshot.exhausted_until = max_opt(snapshot.exhausted_until, Some(until));
         }
         state.buckets.insert(account.clone(), PaceBucket::Blocked);
+        let _ = state.persist();
     }
 
-    pub fn observe_throttle(&self, account: &AccountKey, until: u64) {
+    pub fn observe_throttle(&self, account: &AccountKey, until: u64, observed_at: u64) {
         let mut state = lock(&self.state);
+        let prev_throttle_at = state.meta.get(account).and_then(|meta| meta.throttle_at);
         let snapshot = state
             .snapshots
             .entry(account.clone())
             .or_insert_with(|| AccountCapacitySnapshot::unknown(account.clone()));
-        snapshot.short_window = ShortWindowState::Throttled { until };
+        snapshot.short_window = merge_short_window(
+            snapshot.short_window,
+            ShortWindowState::Throttled { until },
+            Some(observed_at),
+            prev_throttle_at,
+        );
+        let account_meta = state.meta.entry(account.clone()).or_default();
+        account_meta.last_event_at = account_meta.last_event_at.max(observed_at);
+        account_meta.throttle_at = max_opt(account_meta.throttle_at, Some(observed_at));
         state.buckets.insert(account.clone(), PaceBucket::Blocked);
+        let _ = state.persist();
     }
 
     /// Updates only `short_window` from non-secret response rate-limit headers (`ADR-0023` §4.5,
-    /// §6.2), preserving prior authoritative `quota`, `overage_billing`, `exhausted_until`, and
-    /// `unavailable` state.
+    /// §6.2), preserving prior authoritative `quota`, `overage_billing`, `exhausted_until`,
+    /// `unavailable`, and held reservations.
     pub fn observe_rate_limits(&self, account: &AccountKey, limits: &RateLimits, observed_at: u64) {
         let mut state = lock(&self.state);
         let incoming = AccountCapacitySnapshot::from_rate_limits(
@@ -713,12 +1174,25 @@ impl PaceRouter {
             state.config.account(account),
             observed_at,
         );
+        let is_throttled = matches!(incoming.short_window, ShortWindowState::Throttled { .. });
+        let prev_throttle_at = state.meta.get(account).and_then(|meta| meta.throttle_at);
         if let Some(existing) = state.snapshots.get_mut(account) {
-            existing.short_window = incoming.short_window;
+            existing.short_window = merge_short_window(
+                existing.short_window,
+                incoming.short_window,
+                Some(observed_at),
+                prev_throttle_at,
+            );
         } else {
             state.snapshots.insert(account.clone(), incoming);
         }
+        let account_meta = state.meta.entry(account.clone()).or_default();
+        account_meta.last_event_at = account_meta.last_event_at.max(observed_at);
+        if is_throttled {
+            account_meta.throttle_at = max_opt(account_meta.throttle_at, Some(observed_at));
+        }
         recompute_bucket(&mut state, account, observed_at);
+        let _ = state.persist();
     }
 
     pub fn bucket_of(&self, account: &AccountKey) -> Option<PaceBucket> {
@@ -872,18 +1346,52 @@ impl PaceRouter {
 
         let (account, bucket, _, _, reserved_cost, uses_overage_budget) =
             eligible[chosen_index.0].clone();
-        state.buckets.insert(account.clone(), bucket);
+        let prev_bucket = state.buckets.insert(account.clone(), bucket);
+        let prev_next_id = state.next_id;
+        let prev_meta = state.meta.get(&account).copied();
         let id = state.next_id;
         state.next_id += 1;
+        state.meta.entry(account.clone()).or_default().last_event_at =
+            prev_meta.map_or(now, |meta| meta.last_event_at.max(now));
         state.holds.entry(account.clone()).or_default().insert(
             id,
             HoldEntry {
                 amount: reserved_cost,
                 class: request.class,
                 uses_overage_budget,
-                state: HoldState::Active,
+                state: HoldState::Active { reserved_at: now },
             },
         );
+        if state.persist().is_err() {
+            if let Some(entries) = state.holds.get_mut(&account) {
+                entries.remove(&id);
+                if entries.is_empty() {
+                    state.holds.remove(&account);
+                }
+            }
+            state.next_id = prev_next_id;
+            match prev_meta {
+                Some(meta) => {
+                    state.meta.insert(account.clone(), meta);
+                }
+                None => {
+                    state.meta.remove(&account);
+                }
+            }
+            match prev_bucket {
+                Some(bucket) => {
+                    state.buckets.insert(account.clone(), bucket);
+                }
+                None => {
+                    state.buckets.remove(&account);
+                }
+            }
+            rejected.insert(account, CostGateReason::Unavailable);
+            return Err(SelectionRefusal {
+                reason: CostGateReason::Unavailable,
+                rejected,
+            });
+        }
 
         Ok(Reservation {
             state: Arc::clone(&self.state),
@@ -1016,6 +1524,48 @@ fn check_overage_budget(
         return Err(CostGateReason::OverageBudgetExceeded);
     }
     Ok(())
+}
+
+fn max_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn merge_short_window(
+    existing: ShortWindowState,
+    incoming: ShortWindowState,
+    observed_at: Option<u64>,
+    throttle_at: Option<u64>,
+) -> ShortWindowState {
+    let can_replace = |prev_until| {
+        observed_at.is_some_and(|obs| obs >= prev_until && throttle_at.is_none_or(|at| obs > at))
+    };
+    match (existing, incoming) {
+        (ShortWindowState::Clear, incoming) => incoming,
+        (ShortWindowState::Throttled { until: prev_until }, ShortWindowState::Clear) => {
+            if can_replace(prev_until) {
+                ShortWindowState::Clear
+            } else {
+                ShortWindowState::Throttled { until: prev_until }
+            }
+        }
+        (
+            ShortWindowState::Throttled { until: prev_until },
+            ShortWindowState::Throttled { until: next_until },
+        ) => {
+            if can_replace(prev_until) {
+                ShortWindowState::Throttled { until: next_until }
+            } else {
+                ShortWindowState::Throttled {
+                    until: prev_until.max(next_until),
+                }
+            }
+        }
+    }
 }
 
 fn snapshot_observed_at(snapshot: Option<&AccountCapacitySnapshot>) -> Option<u64> {
