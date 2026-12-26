@@ -45,7 +45,6 @@ fn base_config() -> PaceConfig {
             safety_margin: 50,
             allow_overage: false,
             overage_covers_unknown_billing: false,
-            authorized_overage_budget: None,
         },
     );
     cfg.classes.insert(
@@ -55,7 +54,6 @@ fn base_config() -> PaceConfig {
             safety_margin: 100,
             allow_overage: false,
             overage_covers_unknown_billing: false,
-            authorized_overage_budget: None,
         },
     );
     cfg.classes.insert(
@@ -65,7 +63,6 @@ fn base_config() -> PaceConfig {
             safety_margin: 150,
             allow_overage: false,
             overage_covers_unknown_billing: false,
-            authorized_overage_budget: None,
         },
     );
     cfg.classes.insert(
@@ -75,7 +72,6 @@ fn base_config() -> PaceConfig {
             safety_margin: 200,
             allow_overage: false,
             overage_covers_unknown_billing: false,
-            authorized_overage_budget: None,
         },
     );
     cfg
@@ -169,99 +165,88 @@ fn zero_fee_gate_cartesian_matrix_covers_all_four_rows() {
         for (quota_name, quota) in quotas {
             for allow_overage in [false, true] {
                 for covers_unknown in [false, true] {
-                    for budget in [None, Some(100), Some(500)] {
-                        for hard_cap in hard_caps {
-                            let snap = AccountCapacitySnapshot {
-                                account: key("a"),
-                                overage_billing: overage,
-                                quota,
-                                short_window: ShortWindowState::Clear,
-                                exhausted_until: None,
-                                unavailable: false,
-                            };
-                            let result = gate_account(
-                                &snap,
-                                GateInput {
-                                    reserved: 0,
-                                    estimated_cost: 100,
-                                    safety_margin: 50,
-                                    allow_overage,
-                                    overage_covers_unknown_billing: covers_unknown,
-                                    authorized_overage_budget: budget,
-                                    overage_committed: 0,
-                                    hard_cap,
-                                    now: NOW,
-                                },
-                            );
-                            let expected = match quota_name {
-                                "unknown" => Err(CostGateReason::QuotaUnknown),
-                                "stale" | "reset_due" => Err(CostGateReason::QuotaStale),
-                                "fresh_below" | "fresh_above" => {
-                                    let remaining = if quota_name == "fresh_above" {
-                                        500u64
-                                    } else {
-                                        140u64
-                                    };
-                                    match (overage, allow_overage) {
-                                        (OverageBilling::ConfirmedDisabled, _) => {
-                                            if remaining >= 150 {
-                                                Ok(100)
+                    for hard_cap in hard_caps {
+                        let snap = AccountCapacitySnapshot {
+                            account: key("a"),
+                            overage_billing: overage,
+                            quota,
+                            short_window: ShortWindowState::Clear,
+                            exhausted_until: None,
+                            unavailable: false,
+                        };
+                        let result = gate_account(
+                            &snap,
+                            GateInput {
+                                reserved: 0,
+                                estimated_cost: 100,
+                                safety_margin: 50,
+                                allow_overage,
+                                overage_covers_unknown_billing: covers_unknown,
+                                hard_cap,
+                                now: NOW,
+                            },
+                        );
+                        let expected = match quota_name {
+                            "unknown" => Err(CostGateReason::QuotaUnknown),
+                            "stale" | "reset_due" => Err(CostGateReason::QuotaStale),
+                            "fresh_below" | "fresh_above" => {
+                                let remaining = if quota_name == "fresh_above" {
+                                    500u64
+                                } else {
+                                    140u64
+                                };
+                                match (overage, allow_overage) {
+                                    (OverageBilling::ConfirmedDisabled, _) => {
+                                        if remaining >= 150 {
+                                            Ok(100)
+                                        } else {
+                                            Err(CostGateReason::BelowMargin)
+                                        }
+                                    }
+                                    (OverageBilling::Enabled, false) => match hard_cap {
+                                        Some(cap) if cap.shared_pool_atomic => {
+                                            if remaining >= cap.maximum_charge + 50 {
+                                                Ok(cap.maximum_charge)
                                             } else {
                                                 Err(CostGateReason::BelowMargin)
                                             }
                                         }
-                                        (OverageBilling::Enabled, false) => match hard_cap {
-                                            Some(cap) if cap.shared_pool_atomic => {
-                                                if remaining >= cap.maximum_charge + 50 {
-                                                    Ok(cap.maximum_charge)
-                                                } else {
-                                                    Err(CostGateReason::BelowMargin)
-                                                }
-                                            }
-                                            Some(_) | None => {
-                                                Err(CostGateReason::OverageEnabledWithoutHardCap)
-                                            }
-                                        },
-                                        (OverageBilling::Enabled, true) => {
+                                        Some(_) | None => {
+                                            Err(CostGateReason::OverageEnabledWithoutHardCap)
+                                        }
+                                    },
+                                    (OverageBilling::Enabled, true) => {
+                                        let charge = hard_cap.map_or(100, |cap| cap.maximum_charge);
+                                        if remaining < charge + 50 {
+                                            Err(CostGateReason::BelowMargin)
+                                        } else {
+                                            Ok(charge)
+                                        }
+                                    }
+                                    (OverageBilling::Unknown, false) => {
+                                        Err(CostGateReason::OverageUnknown)
+                                    }
+                                    (OverageBilling::Unknown, true) => {
+                                        if !covers_unknown {
+                                            Err(CostGateReason::OverageUnknown)
+                                        } else {
                                             let charge =
                                                 hard_cap.map_or(100, |cap| cap.maximum_charge);
                                             if remaining < charge + 50 {
                                                 Err(CostGateReason::BelowMargin)
-                                            } else if budget.is_some_and(|limit| charge <= limit) {
+                                            } else {
                                                 Ok(charge)
-                                            } else {
-                                                Err(CostGateReason::OverageBudgetExceeded)
-                                            }
-                                        }
-                                        (OverageBilling::Unknown, false) => {
-                                            Err(CostGateReason::OverageUnknown)
-                                        }
-                                        (OverageBilling::Unknown, true) => {
-                                            if !covers_unknown {
-                                                Err(CostGateReason::OverageUnknown)
-                                            } else {
-                                                let charge =
-                                                    hard_cap.map_or(100, |cap| cap.maximum_charge);
-                                                if remaining < charge + 50 {
-                                                    Err(CostGateReason::BelowMargin)
-                                                } else if budget
-                                                    .is_some_and(|limit| charge <= limit)
-                                                {
-                                                    Ok(charge)
-                                                } else {
-                                                    Err(CostGateReason::OverageBudgetExceeded)
-                                                }
                                             }
                                         }
                                     }
                                 }
-                                _ => unreachable!(),
-                            };
-                            assert_eq!(
-                                result, expected,
-                                "overage={overage:?} quota={quota_name} allow={allow_overage} covers={covers_unknown} budget={budget:?} cap={hard_cap:?}"
-                            );
-                        }
+                            }
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(
+                            result, expected,
+                            "overage={overage:?} quota={quota_name} allow={allow_overage} covers={covers_unknown} cap={hard_cap:?}"
+                        );
                     }
                 }
             }
@@ -279,8 +264,6 @@ fn ten_eight_two_case_rejects_without_atomic_hard_cap_proof() {
         safety_margin: 2,
         allow_overage: false,
         overage_covers_unknown_billing: false,
-        authorized_overage_budget: None,
-        overage_committed: 0,
         hard_cap: None,
         now: NOW,
     };
@@ -386,8 +369,6 @@ fn row_one_capacity_preconditions_block_even_with_allow_overage_and_confirmed_di
                     safety_margin: 50,
                     allow_overage: true,
                     overage_covers_unknown_billing: true,
-                    authorized_overage_budget: Some(10_000),
-                    overage_committed: 0,
                     hard_cap: Some(HardCapProof {
                         maximum_charge: 100,
                         shared_pool_atomic: true,
@@ -430,8 +411,6 @@ fn missing_account_config_fails_closed_on_usage_projection() {
                 safety_margin: 50,
                 allow_overage: false,
                 overage_covers_unknown_billing: false,
-                authorized_overage_budget: None,
-                overage_committed: 0,
                 hard_cap: None,
                 now: NOW,
             },
@@ -559,7 +538,7 @@ fn reservation_abort_settle_and_drop_unknown_reconcile_without_double_deduction(
 }
 
 #[test]
-fn overage_budget_is_enforced_across_concurrent_reservations() {
+fn authorized_overage_is_limited_only_by_the_quota() {
     let mut cfg = base_config();
     cfg.set_account(key("a"), account_cfg());
     cfg.classes.insert(
@@ -569,14 +548,9 @@ fn overage_budget_is_enforced_across_concurrent_reservations() {
             safety_margin: 50,
             allow_overage: true,
             overage_covers_unknown_billing: false,
-            authorized_overage_budget: Some(150),
         },
     );
     let router = PaceRouter::new(cfg).unwrap();
-    router.update_snapshot(
-        snapshot("a", OverageBilling::Enabled, 900, 3 * DAY_MS, NOW),
-        NOW,
-    );
     let req = RouteRequest {
         class: PaceClass::Required,
         allowed_accounts: vec![key("a")],
@@ -586,14 +560,22 @@ fn overage_budget_is_enforced_across_concurrent_reservations() {
         estimated_cost: Some(100),
         hard_cap: None,
     };
-    let first = router.try_acquire(&req, NOW).unwrap();
-    let second = router.try_acquire(&req, NOW).unwrap_err();
-    assert_eq!(
-        second.rejected.get(&key("a")),
-        Some(&CostGateReason::OverageBudgetExceeded)
-    );
-    first.abort_unsent();
-    assert!(router.try_acquire(&req, NOW).is_ok());
+    // Each new snapshot frees what is settled, however much was spent before.
+    for at in [NOW, NOW + 10, NOW + 20] {
+        router.update_snapshot(
+            snapshot("a", OverageBilling::Enabled, 250, 3 * DAY_MS, at),
+            at,
+        );
+        let first = router.try_acquire(&req, at + 1).unwrap();
+        let second = router.try_acquire(&req, at + 1).unwrap();
+        let third = router.try_acquire(&req, at + 1).unwrap_err();
+        assert_eq!(
+            third.rejected.get(&key("a")),
+            Some(&CostGateReason::BelowMargin)
+        );
+        first.settle(100, at + 2);
+        second.settle(100, at + 2);
+    }
 }
 
 #[test]
@@ -1242,148 +1224,5 @@ fn delayed_sample_taken_in_flight_must_not_clear_implicit_unknown() {
         );
         assert_eq!(router.reserved_for(&key("a")), 0);
         router.try_acquire(&req, NOW + 8).unwrap().abort_unsent();
-    }
-}
-
-fn overage_budget_config(budget: u64) -> PaceConfig {
-    let mut cfg = base_config();
-    cfg.set_account(key("a"), account_cfg());
-    for class in [PaceClass::Required, PaceClass::Backlog] {
-        cfg.classes.insert(
-            class,
-            ClassPacePolicy {
-                min_pace_ratio: 0.0,
-                safety_margin: 50,
-                allow_overage: true,
-                overage_covers_unknown_billing: false,
-                authorized_overage_budget: Some(budget),
-            },
-        );
-    }
-    cfg
-}
-
-fn overage_request(class: PaceClass) -> RouteRequest {
-    RouteRequest {
-        class,
-        allowed_accounts: vec![key("a")],
-        previous_account: None,
-        retarget: false,
-        allow_overage: None,
-        estimated_cost: Some(100),
-        hard_cap: None,
-    }
-}
-
-/// Every way a hold can end, crossed with a restart before and after reconciliation.
-#[test]
-fn spent_overage_budget_survives_snapshots_and_restarts_until_the_cycle_resets() {
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum End {
-        Settle,
-        Unknown,
-        Drop,
-        Abort,
-    }
-    let reset = NOW + 3 * DAY_MS;
-    let fresh = |at| snapshot("a", OverageBilling::Enabled, 900, 3 * DAY_MS, at);
-    let request = overage_request(PaceClass::Required);
-    for end in [End::Settle, End::Unknown, End::Drop, End::Abort] {
-        for restart_before in [false, true] {
-            for restart_after in [false, true] {
-                let case = format!("{end:?} {restart_before} {restart_after}");
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("pace.json");
-                let open = |at| PaceRouter::open(overage_budget_config(150), &path, at).unwrap();
-                let mut router = open(NOW);
-                router.update_snapshot(fresh(NOW), NOW);
-                let hold = router.try_acquire(&request, NOW + 1).unwrap();
-                match end {
-                    End::Settle => hold.settle(100, NOW + 2),
-                    End::Unknown => hold.retain_unknown(NOW + 2),
-                    End::Drop => drop(hold),
-                    End::Abort => hold.abort_unsent(),
-                }
-                if restart_before {
-                    router = open(NOW + 3);
-                }
-                // The first delivery anchors a dropped hold, the second reconciles it.
-                router.update_snapshot(fresh(NOW + 5), NOW + 5);
-                router.update_snapshot(fresh(NOW + 10), NOW + 10);
-                assert_eq!(router.reserved_for(&key("a")), 0, "{case}");
-                if restart_after {
-                    router = open(NOW + 11);
-                }
-
-                let next = router.try_acquire(&request, NOW + 12);
-                if end == End::Abort {
-                    next.unwrap().abort_unsent();
-                    continue;
-                }
-                assert_eq!(
-                    next.unwrap_err().reason,
-                    CostGateReason::OverageBudgetExceeded,
-                    "{case}"
-                );
-                router
-                    .try_acquire(&overage_request(PaceClass::Backlog), NOW + 12)
-                    .unwrap()
-                    .abort_unsent();
-
-                let next_cycle = snapshot("a", OverageBilling::Enabled, 900, 10 * DAY_MS, reset);
-                router.update_snapshot(next_cycle, reset);
-                router
-                    .try_acquire(&request, reset + 1)
-                    .unwrap()
-                    .abort_unsent();
-            }
-        }
-    }
-}
-
-#[test]
-fn overage_charge_that_outlives_its_cycle_counts_against_the_next() {
-    let reset = NOW + DAY_MS;
-    let request = overage_request(PaceClass::Required);
-    let router = PaceRouter::new(overage_budget_config(150)).unwrap();
-    router.update_snapshot(
-        snapshot("a", OverageBilling::Enabled, 900, DAY_MS, reset - 10),
-        reset - 10,
-    );
-    let hold = router.try_acquire(&request, reset - 5).unwrap();
-    hold.settle(100, reset + 5);
-    router.update_snapshot(
-        snapshot("a", OverageBilling::Enabled, 900, 8 * DAY_MS, reset + 10),
-        reset + 10,
-    );
-    assert_eq!(
-        router.try_acquire(&request, reset + 11).unwrap_err().reason,
-        CostGateReason::OverageBudgetExceeded
-    );
-}
-
-#[test]
-fn overage_charge_is_forgiven_when_its_own_cycle_ended_unseen() {
-    let request = overage_request(PaceClass::Required);
-    // The call ends in the week after the first reset. The account is seen again weeks later.
-    for (weeks_later, is_free) in [(0, false), (1, true), (2, true)] {
-        for ended_in_week in [5, WEEK_MS - 5] {
-            let router = PaceRouter::new(overage_budget_config(150)).unwrap();
-            let reset = NOW + DAY_MS;
-            router.update_snapshot(
-                snapshot("a", OverageBilling::Enabled, 900, DAY_MS, reset - 10),
-                reset - 10,
-            );
-            let hold = router.try_acquire(&request, reset - 5).unwrap();
-            hold.settle(100, reset + ended_in_week);
-            let seen = reset + weeks_later * WEEK_MS + WEEK_MS - 2;
-            let next_reset = DAY_MS + (weeks_later + 1) * WEEK_MS;
-            router.update_snapshot(
-                snapshot("a", OverageBilling::Enabled, 900, next_reset, seen),
-                seen,
-            );
-            let next = router.try_acquire(&request, seen + 1);
-            assert_eq!(next.is_ok(), is_free, "{weeks_later} {ended_in_week}");
-        }
     }
 }

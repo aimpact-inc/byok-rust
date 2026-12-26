@@ -118,7 +118,8 @@ pub struct SearchProvenance {
 2. 由 `byok-device` 本地网关挂载只读工具（`only_reads: true`、`is_harmless: true`，遵循 `web_fetch.rs:43` 避开 `web_read` / `web_search` 保留名，如 `byok_web_search`），使 `descriptor.mcp_servers == true` 但无原生检索的非 `pi` runtime 同样可使用搜索池，且 Key 字节不出设备网关进程（`I9`）。
 3. **与 `host_approves` / `ToolGate` 协同**：现有 `runtimes.rs:210-213` 在 `host_approves == true` 时跳过 `resolve_search`；改为允许只读搜索池挂载到网关并受 `ToolGate`（`ADR-0019`）正常策略控制，不再因 `host_approves == true` 悄悄剥夺搜索能力。若某 runtime 自身不支持工具也不支持原生检索，按 `I11` 明确拒绝 `SearchRoute::Tool`。
 4. 现有 `SearchFallback::Magpie`（`byok-runtime/src/lib.rs:599-603`、`search.rs:592-615`）保持可选本机 loopback（`127.0.0.1`）附加回退，不构成第 5 条 OAuth 通道。
-5. 每家服务商的请求字段、认证头和返回结构按其文档分别适配（`crates/byok-device/src/search/adapter.rs`）。无法保留的过滤条件在发送前拒绝，由池中下一家继续。返回后再按域名核对一次。结构不符是错误，不当作零条结果。SearXNG 的时效只接受 1、30 和 365 天，且只对支持它的引擎有效。
+5. 搜索 API 的 key 由用户自己提供，余额和花费上限由用户在供应商后台管理，SDK 不设预算。用户填了某家的 key，就是允许调用它：产品接线时向 `search_tool` 传 `allow_extra_fee = true`，不再另问一次。这不改变 §3.3：订阅通道（①、②）仍不得静默改走 ③/④。
+6. 每家服务商的请求字段、认证头和返回结构按其文档分别适配（`crates/byok-device/src/search/adapter.rs`）。无法保留的过滤条件在发送前拒绝，由池中下一家继续。返回后再按域名核对一次。结构不符是错误，不当作零条结果。SearXNG 的时效只接受 1、30 和 365 天，且只对支持它的引擎有效。
 
 #### 通道 ④ 细则：`pi-runtime` 显式 API-Key 小模型代搜
 

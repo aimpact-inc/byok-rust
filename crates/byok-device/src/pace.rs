@@ -107,7 +107,6 @@ pub enum CostGateReason {
     Throttled,
     OverageUnknown,
     OverageEnabledWithoutHardCap,
-    OverageBudgetExceeded,
     QuotaUnknown,
     QuotaStale,
     BelowMargin,
@@ -140,10 +139,6 @@ pub struct ClassPacePolicy {
     pub allow_overage: bool,
     #[serde(default)]
     pub overage_covers_unknown_billing: bool,
-    /// Most this class may spend on overage-capable accounts per quota cycle, across accounts.
-    /// Each charge counts until the cycle it was spent in resets.
-    #[serde(default)]
-    pub authorized_overage_budget: Option<u64>,
 }
 
 /// Bucket boundaries and hysteresis dead-band for [`PaceDrain`] stickiness.
@@ -512,8 +507,6 @@ pub struct GateInput {
     pub safety_margin: u64,
     pub allow_overage: bool,
     pub overage_covers_unknown_billing: bool,
-    pub authorized_overage_budget: Option<u64>,
-    pub overage_committed: u64,
     pub hard_cap: Option<HardCapProof>,
     pub now: u64,
 }
@@ -726,14 +719,8 @@ enum HoldState {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct HoldEntry {
     amount: u64,
-    class: PaceClass,
-    /// Set when the hold draws on the class overage budget: when the account's cycle resets.
-    overage_cycle_reset_at: Option<u64>,
     state: HoldState,
 }
-
-/// Overage charges already reconciled out of the holds, by the cycle reset that forgives them.
-type SpentOverage = BTreeMap<(PaceClass, u64), u64>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -753,14 +740,6 @@ struct StoredHold {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct StoredSpentOverage {
-    class: PaceClass,
-    cycle_reset_at: u64,
-    amount: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct StoredPaceState {
     version: u32,
     next_id: u64,
@@ -770,7 +749,6 @@ struct StoredPaceState {
     meta: Vec<StoredAccountMeta>,
     #[serde(default)]
     holds: Vec<StoredHold>,
-    spent_overage: Vec<StoredSpentOverage>,
 }
 
 #[derive(Debug)]
@@ -866,12 +844,6 @@ fn validate_stored_state(parsed: &StoredPaceState) -> Result<(), PaceConfigError
             return Err(PaceConfigError::Invalid("invalid pace state file"));
         }
     }
-    let mut spent_keys = BTreeSet::new();
-    for spent in &parsed.spent_overage {
-        if !spent_keys.insert((spent.class, spent.cycle_reset_at)) {
-            return Err(PaceConfigError::Invalid("invalid pace state file"));
-        }
-    }
     Ok(())
 }
 
@@ -882,7 +854,6 @@ struct RouterState {
     meta: BTreeMap<AccountKey, AccountMeta>,
     buckets: BTreeMap<AccountKey, PaceBucket>,
     holds: BTreeMap<AccountKey, BTreeMap<u64, HoldEntry>>,
-    spent_overage: SpentOverage,
     next_id: u64,
     store: Option<StateStore>,
 }
@@ -909,22 +880,12 @@ impl RouterState {
                 })
             })
             .collect();
-        let spent_overage = self
-            .spent_overage
-            .iter()
-            .map(|(&(class, cycle_reset_at), &amount)| StoredSpentOverage {
-                class,
-                cycle_reset_at,
-                amount,
-            })
-            .collect();
         StoredPaceState {
             version: STATE_FILE_VERSION,
             next_id: self.next_id,
             snapshots,
             meta,
             holds,
-            spent_overage,
         }
     }
 
@@ -956,7 +917,6 @@ impl PaceRouter {
                 meta: BTreeMap::new(),
                 buckets: BTreeMap::new(),
                 holds: BTreeMap::new(),
-                spent_overage: SpentOverage::new(),
                 next_id: 1,
                 store: None,
             })),
@@ -976,16 +936,12 @@ impl PaceRouter {
         let mut snapshots = BTreeMap::new();
         let mut meta = BTreeMap::new();
         let mut holds: BTreeMap<AccountKey, BTreeMap<u64, HoldEntry>> = BTreeMap::new();
-        let mut spent_overage = SpentOverage::new();
         let mut next_id = 1;
         let mut recovered_active = false;
         let has_stored = stored.is_some();
 
         if let Some(stored) = stored {
             next_id = stored.next_id;
-            for spent in stored.spent_overage {
-                spent_overage.insert((spent.class, spent.cycle_reset_at), spent.amount);
-            }
             for snapshot in stored.snapshots {
                 snapshots.insert(snapshot.account.clone(), snapshot);
             }
@@ -1018,7 +974,6 @@ impl PaceRouter {
             meta,
             buckets: BTreeMap::new(),
             holds,
-            spent_overage,
             next_id,
             store: Some(store),
         };
@@ -1042,9 +997,6 @@ impl PaceRouter {
     /// Replaces the authoritative capacity snapshot for `snapshot.account` only when it satisfies
     /// monotonic observation, post-stop-loss, and post-exhaustion causal barriers, and reconciles
     /// settled or unknown-dropped holds whose anchor timestamp is strictly older than `observed_at`.
-    ///
-    /// Reconciled holds stop reducing the account's quota, which the newer snapshot already
-    /// reflects. Those that drew on an overage budget stay charged to it until their cycle resets.
     pub fn update_snapshot(&self, mut snapshot: AccountCapacitySnapshot, now: u64) {
         let mut state = lock(&self.state);
         let account = snapshot.account.clone();
@@ -1137,39 +1089,18 @@ impl PaceRouter {
                     }
                     next_meta.last_quota_observed_at = Some(observed_at);
                     let exhausted_until = merged_exhausted.filter(|&until| observed_at < until);
-                    let cycle = state
-                        .config
-                        .account(&account)
-                        .map(|cfg| cfg.cycle_duration_ms);
-                    let RouterState {
-                        holds,
-                        spent_overage,
-                        ..
-                    } = &mut *state;
-                    if let Some(entries) = holds.get_mut(&account) {
-                        entries.retain(|_, entry| {
-                            let ended_at = match entry.state {
-                                HoldState::Active { .. } => return true,
-                                HoldState::Settled { settled_at } => settled_at,
-                                HoldState::RetainedUnknown { unknown_since } => unknown_since,
-                            };
-                            if observed_at <= ended_at {
-                                return true;
+                    if let Some(entries) = state.holds.get_mut(&account) {
+                        entries.retain(|_, entry| match entry.state {
+                            HoldState::Active { .. } => true,
+                            HoldState::Settled { settled_at } => observed_at <= settled_at,
+                            HoldState::RetainedUnknown { unknown_since } => {
+                                observed_at <= unknown_since
                             }
-                            if let Some(reset_at) = entry.overage_cycle_reset_at {
-                                let reset_at =
-                                    reset_after(ended_at, reset_at, cycle_reset_at, cycle);
-                                let spent =
-                                    spent_overage.entry((entry.class, reset_at)).or_default();
-                                *spent = spent.saturating_add(entry.amount);
-                            }
-                            false
                         });
                         if entries.is_empty() {
-                            holds.remove(&account);
+                            state.holds.remove(&account);
                         }
                     }
-                    spent_overage.retain(|&(_, reset_at), _| now < reset_at);
                     snapshot.quota = QuotaKnowledge::Known {
                         cycle_remaining,
                         cycle_reset_at,
@@ -1293,7 +1224,6 @@ impl PaceRouter {
             });
         };
         let allow_overage = request.allow_overage.unwrap_or(policy.allow_overage);
-        let overage_committed = overage_committed_sum(&state, request.class, now);
         let mut rejected = BTreeMap::new();
         let mut eligible = Vec::new();
 
@@ -1320,8 +1250,6 @@ impl PaceRouter {
                     safety_margin: policy.safety_margin,
                     allow_overage,
                     overage_covers_unknown_billing: policy.overage_covers_unknown_billing,
-                    authorized_overage_budget: policy.authorized_overage_budget,
-                    overage_committed,
                     hard_cap: request.hard_cap,
                     now,
                 },
@@ -1363,17 +1291,7 @@ impl PaceRouter {
                     }
                 }
             }
-            let overage_cycle_reset_at = (allow_overage
-                && snapshot.overage_billing != OverageBilling::ConfirmedDisabled)
-                .then(|| reset_at.unwrap_or(u64::MAX));
-            eligible.push((
-                account.clone(),
-                bucket,
-                pace_ratio,
-                reset_at,
-                charge,
-                overage_cycle_reset_at,
-            ));
+            eligible.push((account.clone(), bucket, pace_ratio, reset_at, charge));
         }
 
         if eligible.is_empty() {
@@ -1414,8 +1332,7 @@ impl PaceRouter {
             (0, false)
         };
 
-        let (account, bucket, _, _, reserved_cost, overage_cycle_reset_at) =
-            eligible[chosen_index.0].clone();
+        let (account, bucket, _, _, reserved_cost) = eligible[chosen_index.0].clone();
         let prev_bucket = state.buckets.insert(account.clone(), bucket);
         let prev_next_id = state.next_id;
         let prev_meta = state.meta.get(&account).copied();
@@ -1427,8 +1344,6 @@ impl PaceRouter {
             id,
             HoldEntry {
                 amount: reserved_cost,
-                class: request.class,
-                overage_cycle_reset_at,
                 state: HoldState::Active {
                     reserved_at: now,
                     dropped: false,
@@ -1538,22 +1453,18 @@ pub fn gate_account(
             check_margin(effective, cap.maximum_charge, input.safety_margin)?;
             Ok(cap.maximum_charge)
         }
-        // Row 3 (overage authorized): requires valid capacity plus executable budget room.
+        // Row 3 (overage authorized): only the quota limits it. What the provider may charge
+        // beyond the plan is for the user to cap there.
         (OverageBilling::Enabled, true) => {
             let charge = input
                 .hard_cap
                 .map_or(input.estimated_cost, |cap| cap.maximum_charge);
             check_margin(effective, charge, input.safety_margin)?;
-            check_overage_budget(
-                input.authorized_overage_budget,
-                input.overage_committed,
-                charge,
-            )?;
             Ok(charge)
         }
         // Row 4 (no extra fee): unknown billing fails closed.
         (OverageBilling::Unknown, false) => Err(CostGateReason::OverageUnknown),
-        // Row 4 (overage authorized): must explicitly cover unknown billing and stay in budget.
+        // Row 4 (overage authorized): must explicitly cover unknown billing.
         (OverageBilling::Unknown, true) => {
             if !input.overage_covers_unknown_billing {
                 return Err(CostGateReason::OverageUnknown);
@@ -1562,11 +1473,6 @@ pub fn gate_account(
                 .hard_cap
                 .map_or(input.estimated_cost, |cap| cap.maximum_charge);
             check_margin(effective, charge, input.safety_margin)?;
-            check_overage_budget(
-                input.authorized_overage_budget,
-                input.overage_committed,
-                charge,
-            )?;
             Ok(charge)
         }
     }
@@ -1578,23 +1484,6 @@ fn check_margin(effective: u64, charge: u64, safety_margin: u64) -> Result<(), C
         .ok_or(CostGateReason::BelowMargin)?;
     if effective < needed {
         return Err(CostGateReason::BelowMargin);
-    }
-    Ok(())
-}
-
-fn check_overage_budget(
-    authorized_budget: Option<u64>,
-    committed: u64,
-    charge: u64,
-) -> Result<(), CostGateReason> {
-    let Some(budget) = authorized_budget else {
-        return Err(CostGateReason::OverageBudgetExceeded);
-    };
-    let next = committed
-        .checked_add(charge)
-        .ok_or(CostGateReason::OverageBudgetExceeded)?;
-    if next > budget {
-        return Err(CostGateReason::OverageBudgetExceeded);
     }
     Ok(())
 }
@@ -1793,41 +1682,6 @@ fn reserved_sum(
             .values()
             .fold(0u64, |acc, entry| acc.saturating_add(entry.amount))
     })
-}
-
-/// When the cycle ends that a call was billed to. Usually it ended before the reset that was known
-/// when it began. One that outlived it belongs to a later cycle, which may be over too by the time
-/// that the account is seen again: the resets between the two known ones are spread evenly.
-fn reset_after(ended_at: u64, first_reset: u64, last_reset: u64, cycle: Option<u64>) -> u64 {
-    if ended_at < first_reset {
-        return first_reset;
-    }
-    let span = last_reset.saturating_sub(first_reset);
-    let cycles = cycle.map_or(1, |cycle| {
-        (span.saturating_add(cycle / 2) / cycle.max(1)).max(1)
-    });
-    let step = (span / cycles).max(1);
-    let passed = (ended_at - first_reset) / step + 1;
-    if passed >= cycles {
-        last_reset
-    } else {
-        first_reset + step * passed
-    }
-}
-
-fn overage_committed_sum(state: &RouterState, class: PaceClass, now: u64) -> u64 {
-    let held = state
-        .holds
-        .values()
-        .flat_map(BTreeMap::values)
-        .filter(|entry| entry.class == class && entry.overage_cycle_reset_at.is_some())
-        .map(|entry| entry.amount);
-    let spent = state
-        .spent_overage
-        .iter()
-        .filter(|&(&(spent_class, reset_at), _)| spent_class == class && now < reset_at)
-        .map(|(_, &amount)| amount);
-    held.chain(spent).fold(0, u64::saturating_add)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
