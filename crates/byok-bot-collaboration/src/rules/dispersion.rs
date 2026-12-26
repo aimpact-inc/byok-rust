@@ -56,6 +56,11 @@ pub struct RankedCandidate<'a> {
 
 /// Rank a single partition's review queue, retaining input order for ties and unsupported
 /// candidates. Each revision identifies one immutable statement in this partition.
+///
+/// Supply `evidence` as a trusted append-only log in observation order. The first verified
+/// affirmative observation of each digest per revision fixes its turn, thread and UTC day.
+/// Appending copies, even older backfills, cannot change that support. Results are deterministic
+/// for a given log. Resorting its history by message timestamp can change which copy wins.
 pub fn rank_candidates<'a>(
     partition: &'a MemoryPartition,
     candidates: &'a [ReviewCandidate],
@@ -81,14 +86,11 @@ pub fn rank_candidates<'a>(
         {
             continue;
         }
-        // A repeated body in another thread must not manufacture dispersion. Take the
-        // earliest occurrence, with stable identity tie-breakers independent of input order.
-        let occurrence = (anchor.recorded_at, &anchor.turn_id, &anchor.thread_id);
-        let messages = observations
+        observations
             .entry(entry.revision.as_str())
-            .or_insert_with(BTreeMap::new);
-        let first = messages.entry(anchor.message_sha256).or_insert(occurrence);
-        *first = (*first).min(occurrence);
+            .or_insert_with(BTreeMap::new)
+            .entry(anchor.message_sha256)
+            .or_insert((anchor.recorded_at, &anchor.turn_id, &anchor.thread_id));
     }
     let scores: BTreeMap<_, _> = observations
         .into_iter()

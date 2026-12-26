@@ -82,6 +82,7 @@ fn distinct_support_ranks_and_only_proposes_across_midnight() {
         observation("a", "main", 86_399_999, "Use pnpm"),
         observation("b", "second", 86_400_000, "Use pnpm please"),
         observation("c", "third", 172_800_000, "Use pnpm"),
+        observation("backfill", "main", 86_399_998, "Use pnpm please"),
         observation("d", "main", 86_399_999, "Use pnpm again"),
     ];
     let mut votes: Vec<_> = observations
@@ -99,6 +100,7 @@ fn distinct_support_ranks_and_only_proposes_across_midnight() {
     let two = rank(&votes[..2]);
     assert!(two[0].dispersion > one[0].dispersion);
     assert_eq!(two, rank(&votes[..3]));
+    assert_eq!(two, rank(&votes[..4]));
     assert_eq!(
         two[0].proposals,
         [PromotionProposal::AwaitingOwnerConfirmation {
@@ -123,7 +125,8 @@ fn distinct_support_ranks_and_only_proposes_across_midnight() {
             .proposals
             .is_empty()
     );
-    votes.reverse();
+    let replay = votes.iter().rev().copied().collect::<Vec<_>>();
+    votes.extend(replay);
     assert_eq!(rank(&votes), all);
 }
 
