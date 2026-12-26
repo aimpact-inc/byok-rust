@@ -9,6 +9,9 @@
 
 mod listed;
 mod mcp;
+mod observations;
+pub(crate) use observations::{Index, Recorder};
+pub use observations::{McpObservation, McpObservations};
 mod remote;
 mod server;
 mod stdio;
@@ -74,6 +77,28 @@ pub struct Listed {
     pub digest: Digest,
 }
 
+/// A successful tools/call result. Only an explicit object is structured evidence.
+#[derive(Clone)]
+pub struct ToolAnswer {
+    pub text: String,
+    pub structured_content: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl fmt::Debug for ToolAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolAnswer").finish_non_exhaustive()
+    }
+}
+
+impl From<String> for ToolAnswer {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            structured_content: None,
+        }
+    }
+}
+
 /// The tools of one MCP server. A device or a product implements it.
 #[async_trait]
 pub trait Tools: Send + Sync {
@@ -110,6 +135,12 @@ pub trait Tools: Send + Sync {
     /// The future is dropped when the grant or the session ends, the agent gives the call up, or the
     /// time is over. What must not stop half-way belongs into a task of its own.
     async fn call(&self, tool: &str, arguments: &str) -> Result<String, String>;
+
+    /// The gateway calls this once per granted request. Text-only tools need only implement
+    /// [`Tools::call`]. An MCP transport projects both views from the same reply.
+    async fn call_result(&self, tool: &str, arguments: &str) -> Result<ToolAnswer, String> {
+        self.call(tool, arguments).await.map(Into::into)
+    }
 
     /// Called by [`Serving::close`] after every in-flight call has stopped. Implementations that
     /// own external resources (such as a stdio MCP process tree) terminate them here and wait until
@@ -286,7 +317,7 @@ impl Gateway {
             approver,
             open.clone(),
         ));
-        match self.serve_with(remote.clone(), permission, read_only, session, open) {
+        match self.serve_with(remote.clone(), permission, read_only, session, open, None) {
             Ok(serving) => Ok(serving),
             Err(error) => {
                 remote.close().await;
@@ -305,8 +336,18 @@ impl Gateway {
         permission: Arc<dyn Permission>,
         read_only: bool,
     ) -> Result<Serving, OpenError> {
+        self.serve_tracked(tools, permission, read_only, None)
+    }
+
+    pub(crate) fn serve_tracked(
+        &self,
+        tools: Arc<dyn Tools>,
+        permission: Arc<dyn Permission>,
+        read_only: bool,
+        recorder: Option<Recorder>,
+    ) -> Result<Serving, OpenError> {
         let (session, open) = Grant::new();
-        self.serve_with(tools, permission, read_only, session, open)
+        self.serve_with(tools, permission, read_only, session, open, recorder)
     }
 
     fn serve_with(
@@ -316,9 +357,10 @@ impl Gateway {
         read_only: bool,
         session: GrantHolder,
         open: Grant,
+        recorder: Option<Recorder>,
     ) -> Result<Serving, OpenError> {
         let listed = listed(&*tools, read_only)?;
-        let server = Server::new(&listed, tools, permission, self.limits, open)?;
+        let server = Server::new(&listed, tools, permission, self.limits, open, recorder)?;
         let Listed {
             server: name,
             digest,

@@ -836,7 +836,7 @@ pub struct TaskRight {
 
 /// One local stdio MCP server bound to one task.
 pub struct StdioTaskTools {
-    id: ToolsetId,
+    pub(crate) id: ToolsetId,
     server: Arc<StdioServer>,
     grant: Grant,
     gate: Option<Arc<dyn ToolGate>>,
@@ -868,6 +868,14 @@ impl Tools for StdioTaskTools {
         self.server.call(tool, arguments).await
     }
 
+    async fn call_result(
+        &self,
+        tool: &str,
+        arguments: &str,
+    ) -> Result<crate::gateway::ToolAnswer, String> {
+        self.server.call_result(tool, arguments).await
+    }
+
     async fn close(&self) {
         self.server.close().await;
     }
@@ -889,7 +897,7 @@ impl Permission for StdioTaskTools {
 
 /// One remote `streamable-http` MCP server bound to one task.
 pub struct RemoteTaskTools {
-    id: ToolsetId,
+    pub(crate) id: ToolsetId,
     server: Arc<RemoteServer>,
     permission: RemotePermission,
     gate: Option<Arc<dyn ToolGate>>,
@@ -928,6 +936,14 @@ impl Tools for RemoteTaskTools {
         self.server.call(tool, arguments).await
     }
 
+    async fn call_result(
+        &self,
+        tool: &str,
+        arguments: &str,
+    ) -> Result<crate::gateway::ToolAnswer, String> {
+        self.server.call_result(tool, arguments).await
+    }
+
     async fn close(&self) {
         self.server.close().await;
     }
@@ -956,7 +972,7 @@ impl Permission for RemoteTaskTools {
 
 /// One toolset, for one task.
 pub struct HostTools {
-    toolset: Arc<Toolset>,
+    pub(crate) toolset: Arc<Toolset>,
     assertions: ToolAssertions,
     device: Assertions,
     grant: Grant,
@@ -982,7 +998,7 @@ struct Call<'a> {
 
 enum Sent {
     /// The tool ran, or the service decided about the call for good.
-    Answered(Result<String, String>),
+    Answered(Result<crate::gateway::ToolAnswer, String>),
     NotRun(String),
     /// The tool may have run.
     Lost,
@@ -1043,7 +1059,7 @@ fn unreadable(why: impl fmt::Display) -> String {
 }
 
 /// `{"result": …}` or `{"error": "…"}`.
-fn read(body: &str) -> Option<Result<String, String>> {
+fn read(body: &str) -> Option<Result<crate::gateway::ToolAnswer, String>> {
     let answer: BTreeMap<String, Box<RawValue>> = serde_json::from_str(body).ok()?;
     let [(name, value)] = &answer.iter().collect::<Vec<_>>()[..] else {
         return None;
@@ -1051,7 +1067,19 @@ fn read(body: &str) -> Option<Result<String, String>> {
     let text = serde_json::from_str::<String>(value.get()).ok();
     match name.as_str() {
         // A model reads a text better without its quotes.
-        "result" => Some(Ok(text.unwrap_or_else(|| value.get().to_owned()))),
+        "result" => {
+            let structured_content = if value.get().starts_with('{') {
+                // RawValue already validated the JSON. A deeply nested object can exceed
+                // Value's recursion limit while its original text is still usable.
+                serde_json::from_str(value.get()).ok()
+            } else {
+                None
+            };
+            Some(Ok(crate::gateway::ToolAnswer {
+                text: text.unwrap_or_else(|| value.get().to_owned()),
+                structured_content,
+            }))
+        }
         "error" => text.map(Err),
         _ => None,
     }
@@ -1064,6 +1092,16 @@ impl Tools for HostTools {
     }
 
     async fn call(&self, tool: &str, arguments: &str) -> Result<String, String> {
+        self.call_result(tool, arguments)
+            .await
+            .map(|answer| answer.text)
+    }
+
+    async fn call_result(
+        &self,
+        tool: &str,
+        arguments: &str,
+    ) -> Result<crate::gateway::ToolAnswer, String> {
         let request_id = Uuid::new_v4().to_string();
         match self.send(&request_id, tool, arguments).await {
             Sent::Answered(answer) => return answer,

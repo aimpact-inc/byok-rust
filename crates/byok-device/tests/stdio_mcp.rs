@@ -13,7 +13,7 @@ use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{BlobError, Download};
 use byok_device::connection::{Introduction, Speaker};
 use byok_device::executions::{Executions, NoTurn, Outbox, Outgoing, Turn, Unsealable};
-use byok_device::gateway::{GatePermission, Gateway, Limits, Serving, StdioSpec};
+use byok_device::gateway::{GatePermission, Gateway, Limits, McpObservations, Serving, StdioSpec};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::mailbox::Connection;
@@ -324,6 +324,7 @@ fn run_stdio_mcp_server(stage: &Path) -> ExitCode {
                             "id": id,
                             "result": {
                                 "content": [{ "type": "text", "text": args.to_string() }],
+                                "structuredContent": {"rows": [42]},
                                 "isError": false
                             }
                         })
@@ -1113,6 +1114,7 @@ impl Control for McpCallingControl {
                 let result = &parsed["result"];
                 outputs.push(json!({
                     "text": result["content"][0]["text"].as_str().unwrap(),
+                    "structured": result.get("structuredContent"),
                     "isError": result["isError"].as_bool().unwrap()
                 }));
             }
@@ -1461,7 +1463,8 @@ fn test_execution_with_stdio_toolset() {
             .unwrap();
             let prompt3 = json!([
                 { "tool": "a_echo", "arguments": { "msg": "denied-by-host" } },
-                { "tool": "a_echo", "arguments": { "msg": "allowed-by-host" } }
+                { "tool": "a_echo", "arguments": { "msg": "allowed-by-host" } },
+                { "tool": "a_echo", "arguments": { "msg": "waiting" } }
             ])
             .to_string();
             let (offer3, content3) = offer_json("task-3", "fresh", &prompt3);
@@ -1500,6 +1503,37 @@ fn test_execution_with_stdio_toolset() {
                 .await
                 .unwrap();
 
+            // Keep the attempt open at a third approval to read the two completed calls.
+            let (_, last, _) = timeout(SOON, ap_rx3.recv()).await.unwrap().unwrap();
+            let Some(McpObservations::Active(calls)) =
+                executions_host.mcp_observations(&offer3.attempt)
+            else {
+                panic!("missing attempt observations");
+            };
+            assert_eq!(calls.len(), 1);
+            let call = &calls[0];
+            assert_eq!(call.toolset_id.as_str(), "local.mcp");
+            assert_eq!((&*call.server, &*call.tool), ("localmcp", "a_echo"));
+            assert_eq!(call.arguments, r#"{"msg":"allowed-by-host"}"#);
+            assert_eq!(
+                call.answer.structured_content.as_ref().unwrap()["rows"],
+                json!([42])
+            );
+            assert!(
+                executions_host
+                    .mcp_observations(&AttemptId::new("other").unwrap())
+                    .is_none()
+            );
+            executions_host
+                .host_decided(
+                    &offer3.attempt,
+                    last,
+                    KernelVerdict::Deny {
+                        reason: "done".into(),
+                    },
+                )
+                .await
+                .unwrap();
             let report3 = loop {
                 let (_, msg, bytes) = timeout(SOON, ev_rx3.recv()).await.unwrap().unwrap();
                 if let Message::Settle { .. } = msg {
@@ -1510,6 +1544,8 @@ fn test_execution_with_stdio_toolset() {
             assert_eq!(results3[0]["text"], "gate_denied:host said no");
             assert_eq!(results3[1]["text"], r#"{"msg":"allowed-by-host"}"#);
             assert_eq!(results3[1]["isError"], false);
+            assert_eq!(results3[1]["structured"], json!({"rows":[42]}));
+            assert!(executions_host.mcp_observations(&offer3.attempt).is_none());
             assert_eq!(
                 fs::read_to_string(stage_host.join("called.txt"))
                     .unwrap()
