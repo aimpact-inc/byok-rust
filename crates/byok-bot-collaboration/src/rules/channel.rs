@@ -1,6 +1,7 @@
 //! Talks over a channel: who is heard, what the owner is told, and one message on its way out.
 
-use super::{Ending, Proposal, Row, Thread, Turn};
+use super::outbox::Subject;
+use super::{Block, Ending, Proposal, Row, Thread, Turn};
 use crate::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -178,11 +179,140 @@ pub enum Content {
     },
 }
 
+/// Orthogonal coordination context attached to an inbound turn or root.
+///
+/// Direct owner conversations default to [`Self::DirectOwner`]. Coordinated multi-Bot workflows
+/// express whether the Bot is the final delivery owner via `is_lead` without introducing product
+/// group or topic types into the SDK.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "audience", rename_all = "snake_case")]
+pub enum Audience {
+    #[default]
+    DirectOwner,
+    Coordinated {
+        is_lead: bool,
+    },
+}
+
+/// Importance tier of an outbound event, orthogonal to [`Audience`] and [`DeliveryPolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attention {
+    /// Silent record: business row only; never enters Outbox, touches `bot.outbox_head`, or queues
+    /// a `Delivery`.
+    L0,
+    /// Visible but non-urgent.
+    L1,
+    /// Demands owner attention or intervention.
+    L2,
+}
+
+/// Whether and how a visible event leaves over an external channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryPolicy {
+    InSessionReply,
+    ProactivePush,
+    RecordOnly,
+}
+
+/// Class of event being evaluated by [`attention`] and [`decide_output`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    Answer,
+    Dream,
+    NeedsAttention,
+}
+
+/// Result of evaluating the three orthogonal output dimensions for one event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OutputDecision {
+    pub attention: Attention,
+    pub policy: DeliveryPolicy,
+}
+
+/// Determines the [`Attention`] tier for an event without touching I/O.
+pub fn attention(audience: Audience, kind: OutputKind) -> Attention {
+    match kind {
+        OutputKind::Dream => Attention::L0,
+        OutputKind::NeedsAttention => Attention::L2,
+        OutputKind::Answer => match audience {
+            Audience::DirectOwner | Audience::Coordinated { is_lead: true } => Attention::L1,
+            Audience::Coordinated { is_lead: false } => Attention::L0,
+        },
+    }
+}
+
+/// Evaluates [`Audience`] × [`OutputKind`] × route availability per ADR-0021 §2.
+///
+/// `push_direct_answers` records whether the product enabled proactive completion pushes for
+/// `DirectOwner` `L1` answers when no unexpired `Route::Reply` exists.
+pub fn decide_output(
+    audience: Audience,
+    kind: OutputKind,
+    has_reply: bool,
+    has_push: bool,
+    push_direct_answers: bool,
+) -> OutputDecision {
+    let attention = attention(audience, kind);
+    let policy = match (attention, audience) {
+        (Attention::L0, _) => DeliveryPolicy::RecordOnly,
+        (Attention::L2, _) | (Attention::L1, Audience::Coordinated { is_lead: true }) => {
+            if has_reply {
+                DeliveryPolicy::InSessionReply
+            } else if has_push {
+                DeliveryPolicy::ProactivePush
+            } else {
+                DeliveryPolicy::RecordOnly
+            }
+        }
+        (Attention::L1, Audience::DirectOwner) => {
+            if has_reply {
+                DeliveryPolicy::InSessionReply
+            } else if has_push && push_direct_answers {
+                DeliveryPolicy::ProactivePush
+            } else {
+                DeliveryPolicy::RecordOnly
+            }
+        }
+        (Attention::L1, Audience::Coordinated { is_lead: false }) => DeliveryPolicy::RecordOnly,
+    };
+    OutputDecision { attention, policy }
+}
+
+/// Kind of thread block surfaced via [`Waits::Blocked`] and Outbox subjects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockKind {
+    BudgetExhausted,
+    NoOffer,
+}
+
+impl BlockKind {
+    pub fn of(block: &Block) -> Self {
+        match block {
+            Block::BudgetExhausted => Self::BudgetExhausted,
+            Block::NoOffer { .. } => Self::NoOffer,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::NoOffer => "no_offer",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Waits {
     Question,
     Card,
+    ToolApproval,
+    Blocked(BlockKind),
+    Failed,
 }
 
 /// What a turn that ends has for the owner, each with a name. `text` is its answer, and `made` is
@@ -197,12 +327,44 @@ pub fn contents(
         matches!(row, Row::TurnEnd(end)
             if end.turn == turn.id && matches!(end.ending, Ending::Succeeded { .. }))
     });
+    let has_failed = !turn.is_dream()
+        && made.iter().any(|row| {
+            matches!(row, Row::TurnEnd(end)
+                if end.turn == turn.id && matches!(end.ending, Ending::Failed { .. }))
+        });
+    let after_thread = made.iter().find_map(|row| {
+        if let Row::Thread(t) = row
+            && t.id() == thread.id()
+        {
+            Some(t)
+        } else {
+            None
+        }
+    });
     let mut contents = Vec::new();
+    let answer_attention = if turn.is_dream() {
+        attention(turn.audience, OutputKind::Dream)
+    } else {
+        attention(turn.audience, OutputKind::Answer)
+    };
     let text = text.filter(|text| {
-        has_succeeded && thread.is_main() && !turn.is_dream() && !text.trim().is_empty()
+        has_succeeded
+            && thread.is_main()
+            && answer_attention != Attention::L0
+            && !text.trim().is_empty()
     });
     if let Some(text) = text {
         contents.push(("answer".to_owned(), Content::Answer { text: text.into() }));
+    }
+    if has_failed {
+        contents.push((
+            "failed".to_owned(),
+            Content::NeedsYou {
+                thread: thread.id().clone(),
+                title: thread.title().as_str().into(),
+                why: Waits::Failed,
+            },
+        ));
     }
     for row in made {
         let (id, why, content) = match row {
@@ -214,6 +376,13 @@ pub fn contents(
                 (question.id.as_str(), Waits::Question, content)
             }
             Row::Card(card) => {
+                if let Some(after) = after_thread
+                    && after.asks().iter().any(|ask| {
+                        matches!(ask, super::Ask::Card { card: id, .. } if *id == card.id && !ask.is_pending())
+                    })
+                {
+                    continue;
+                }
                 let summary = match &card.proposal {
                     Proposal::Action(action) => &action.summary,
                     Proposal::Rule { reason, .. } => reason,
@@ -236,7 +405,8 @@ pub fn contents(
             | Row::Receipt(_)
             | Row::Reactions(_)
             | Row::Routine(_)
-            | Row::OpenRoutines(_) => continue,
+            | Row::OpenRoutines(_)
+            | Row::WorkingState(_) => continue,
         };
         if thread.is_main() {
             contents.push((id.to_owned(), content));
@@ -270,6 +440,15 @@ pub struct Delivery {
     pub(crate) attempts: u32,
     /// The owner sent it again. What becomes of this one is history.
     pub(crate) is_replaced: bool,
+    /// When the underlying Outbox reminder was cancelled or resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) superseded_at: Option<u64>,
+    /// The host has committed its one best-effort retraction attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retract_started: bool,
+    /// Outbox subject owning this delivery, so resolving it finds the affected reminders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) subject: Option<Subject>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -286,6 +465,11 @@ pub(crate) enum State {
         message: Option<String>,
     },
     Refused(Refused),
+    /// Cancelled before acceptance. A `Waiting` delivery becomes `Superseded` immediately and is
+    /// never sent; an in-flight `Sending` delivery converges here if the attempt fails.
+    Superseded {
+        at: u64,
+    },
 }
 
 /// Why a message certainly did not arrive.
@@ -312,6 +496,7 @@ pub enum Shown<'a> {
     /// Perhaps it did not arrive. The reason stands in the record of its action, because the owner
     /// can do the same in every case: look, and send it again.
     Unknown,
+    Superseded,
 }
 
 /// Why one attempt certainly sent nothing.
@@ -326,6 +511,7 @@ pub enum Failed {
     },
     NotThere,
     NoRoute(NoRoute),
+    Superseded,
 }
 
 /// Why the way of a message is closed.
@@ -354,10 +540,21 @@ impl Delivery {
         (route, channel): (Route, String),
         now: u64,
     ) -> Self {
+        Self::new_for_turn(id, turn.id.clone(), bot, content, (route, channel), now)
+    }
+
+    pub fn new_for_turn(
+        id: String,
+        turn: TurnId,
+        bot: BotId,
+        content: Content,
+        (route, channel): (Route, String),
+        now: u64,
+    ) -> Self {
         Self {
             id,
             bot,
-            turn: turn.id.clone(),
+            turn,
             created_at: now,
             channel,
             content,
@@ -366,7 +563,57 @@ impl Delivery {
             state: State::Waiting { at: now },
             attempts: 0,
             is_replaced: false,
+            superseded_at: None,
+            retract_started: false,
+            subject: None,
         }
+    }
+
+    /// Binds this delivery to its Outbox subject for atomic cancellation lookup.
+    pub fn with_subject(mut self, subject: Subject) -> Self {
+        self.subject = Some(subject);
+        self
+    }
+
+    /// The Outbox subject that owns this delivery, if any.
+    pub fn subject(&self) -> Option<&Subject> {
+        self.subject.as_ref()
+    }
+
+    /// Whether the reminder was superseded, including after the platform took the message.
+    pub fn is_superseded(&self) -> bool {
+        matches!(self.state, State::Superseded { .. }) || self.superseded_at.is_some()
+    }
+
+    pub(crate) fn can_cancel(&self) -> bool {
+        !self.is_superseded() && (self.is_open() || matches!(self.state, State::Arrived { .. }))
+    }
+
+    /// Stops a waiting send, or records the cancellation so an accepted message can be retracted.
+    pub fn cancel(&self, at: u64) -> Option<Self> {
+        if !self.can_cancel() {
+            return None;
+        }
+        let mut cancelled = self.clone();
+        cancelled.superseded_at = Some(at);
+        if matches!(self.state, State::Waiting { .. }) {
+            cancelled.state = State::Superseded { at };
+        }
+        Some(cancelled)
+    }
+
+    pub(crate) fn retracts_at(&self) -> Option<u64> {
+        if self.retract_started || self.message().is_none() {
+            return None;
+        }
+        self.superseded_at
+    }
+
+    pub(crate) fn start_retraction(&self, now: u64) -> Option<Self> {
+        self.retracts_at().filter(|at| *at <= now).map(|_| Self {
+            retract_started: true,
+            ..self.clone()
+        })
     }
 
     /// The same content on another way. For the platform it is a new message.
@@ -378,6 +625,8 @@ impl Delivery {
             route,
             attempts: 0,
             is_replaced: false,
+            superseded_at: None,
+            retract_started: false,
             ..self.with(State::Waiting { at: now })
         }
     }
@@ -412,6 +661,7 @@ impl Delivery {
             State::Sending { .. } => Shown::Unknown,
             State::Arrived { .. } => Shown::Arrived,
             State::Refused(why) => Shown::Refused(why),
+            State::Superseded { .. } => Shown::Superseded,
         }
     }
 
@@ -419,7 +669,10 @@ impl Delivery {
     pub fn message(&self) -> Option<&str> {
         match &self.state {
             State::Arrived { message } => message.as_deref(),
-            State::Waiting { .. } | State::Sending { .. } | State::Refused(_) => None,
+            State::Waiting { .. }
+            | State::Sending { .. }
+            | State::Refused(_)
+            | State::Superseded { .. } => None,
         }
     }
 
@@ -428,7 +681,7 @@ impl Delivery {
         match self.state {
             State::Waiting { .. } => true,
             State::Sending { .. } => !self.is_replaced,
-            State::Arrived { .. } | State::Refused(_) => false,
+            State::Arrived { .. } | State::Refused(_) | State::Superseded { .. } => false,
         }
     }
 
@@ -474,12 +727,21 @@ impl Delivery {
             Ok(message) => return Some(self.with(State::Arrived { message })),
             // The new one is on its way.
             Err(_) if self.is_replaced => return None,
+            // Marked cancelled while in flight: converge directly to Superseded without retrying.
+            Err(_) if self.superseded_at.is_some() => {
+                let at = self.superseded_at.unwrap_or(now);
+                return Some(self.with(State::Superseded { at }));
+            }
             Err(failed) => failed,
         };
         let (again, refused) = match failed {
             Failed::Platform { code, words, again } => (again, Refused::Platform { code, words }),
             Failed::NotThere => (Some(0), Refused::Lost),
             Failed::NoRoute(why) => (None, why.into()),
+            Failed::Superseded => {
+                let at = self.superseded_at.unwrap_or(now);
+                return Some(self.with(State::Superseded { at }));
+            }
         };
         let pause = again.map(|after| after.max(PAUSE_MS << (self.attempts.clamp(1, 8) - 1)));
         let pause = pause.filter(|pause| self.attempts < MAX_ATTEMPTS && *pause <= MAX_PAUSE_MS);
@@ -497,7 +759,7 @@ impl Delivery {
             State::Waiting { .. } => self.attempts > 0,
             State::Sending { .. } => true,
             State::Arrived { message } => message.is_none(),
-            State::Refused(_) => false,
+            State::Refused(_) | State::Superseded { .. } => false,
         };
         let message = Some(message.to_owned());
         can_be_there.then(|| self.with(State::Arrived { message }))
@@ -516,23 +778,187 @@ impl Delivery {
     /// From when [`Self::can_be_replaced`] says so, if nothing changes until then.
     pub(crate) fn can_be_replaced_from(&self) -> Option<u64> {
         match self.state {
-            _ if self.is_replaced => None,
+            _ if self.is_replaced || self.superseded_at.is_some() => None,
             State::Refused(_) => Some(self.created_at),
             State::Sending { until } => Some(until),
-            State::Waiting { .. } | State::Arrived { .. } => None,
+            State::Waiting { .. } | State::Arrived { .. } | State::Superseded { .. } => None,
         }
     }
 
-    /// Nothing can happen to it any more.
+    /// Whether the result of sending this delivery is known.
     pub fn is_settled(&self) -> bool {
-        matches!(self.state, State::Arrived { .. } | State::Refused(_))
+        matches!(
+            self.state,
+            State::Arrived { .. } | State::Refused(_) | State::Superseded { .. }
+        )
     }
 
     /// It waits for its first or next attempt.
     pub fn waits_until(&self) -> Option<u64> {
         match self.state {
             State::Waiting { at } => Some(at),
-            State::Sending { .. } | State::Arrived { .. } | State::Refused(_) => None,
+            State::Sending { .. }
+            | State::Arrived { .. }
+            | State::Refused(_)
+            | State::Superseded { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn base_delivery(state: State) -> Delivery {
+        let mut delivery = Delivery::new_for_turn(
+            "d-1".into(),
+            TurnId::new("t-1").unwrap(),
+            BotId::new("bot").unwrap(),
+            Content::Answer {
+                text: "hello".into(),
+            },
+            (Route::Reply("in".into()), "chat".into()),
+            500,
+        );
+        delivery.state = state;
+        delivery
+    }
+
+    #[test]
+    fn exhaustive_retraction_and_cancellation_transitions() {
+        // State::Sending { until } carries no platform message ID by construction; message() is
+        // Some(_) exclusively on State::Arrived { message: Some(_) }.
+        let states = [
+            State::Waiting { at: 500 },
+            State::Sending { until: 5_000 },
+            State::Arrived { message: None },
+            State::Arrived {
+                message: Some("msg-1".into()),
+            },
+            State::Refused(Refused::Lost),
+            State::Refused(Refused::TooLate),
+            State::Refused(Refused::SwitchedOff),
+            State::Refused(Refused::Platform {
+                code: "err".into(),
+                words: "failed".into(),
+            }),
+            State::Superseded { at: 1_000 },
+        ];
+        let mut saw_claimable = 0usize;
+        let mut saw_waiting_cancel = 0usize;
+        let mut saw_in_flight_cancel = 0usize;
+        let mut saw_arrived_cancel = 0usize;
+
+        for state in &states {
+            for is_replaced in [false, true] {
+                for superseded_at in [None, Some(1_000)] {
+                    for retract_started in [false, true] {
+                        for now in [999, 1_000, 1_001] {
+                            let mut delivery = base_delivery(state.clone());
+                            delivery.is_replaced = is_replaced;
+                            delivery.superseded_at = superseded_at;
+                            delivery.retract_started = retract_started;
+
+                            let expected_superseded = matches!(state, State::Superseded { .. })
+                                || superseded_at.is_some();
+                            let expected_open = match state {
+                                State::Waiting { .. } => true,
+                                State::Sending { .. } => !is_replaced,
+                                State::Arrived { .. }
+                                | State::Refused(_)
+                                | State::Superseded { .. } => false,
+                            };
+                            let expected_can_cancel = !expected_superseded
+                                && (expected_open || matches!(state, State::Arrived { .. }));
+                            let expected_message = match state {
+                                State::Arrived { message } => message.as_deref(),
+                                State::Waiting { .. }
+                                | State::Sending { .. }
+                                | State::Refused(_)
+                                | State::Superseded { .. } => None,
+                            };
+                            let expected_retracts_at =
+                                if retract_started || expected_message.is_none() {
+                                    None
+                                } else {
+                                    superseded_at
+                                };
+
+                            assert_eq!(delivery.is_superseded(), expected_superseded);
+                            assert_eq!(delivery.is_open(), expected_open);
+                            assert_eq!(delivery.can_cancel(), expected_can_cancel);
+                            assert_eq!(delivery.message(), expected_message);
+                            assert_eq!(delivery.retracts_at(), expected_retracts_at);
+
+                            match delivery.cancel(1_200) {
+                                None => assert!(!expected_can_cancel),
+                                Some(cancelled) => {
+                                    assert!(expected_can_cancel);
+                                    assert!(cancelled.is_superseded());
+                                    assert!(!cancelled.can_cancel());
+                                    assert_eq!(cancelled.superseded_at, Some(1_200));
+                                    assert_eq!(cancelled.retract_started, retract_started);
+                                    assert_eq!(cancelled.cancel(1_300), None);
+                                    match state {
+                                        State::Waiting { .. } => {
+                                            saw_waiting_cancel += 1;
+                                            assert_eq!(
+                                                cancelled.state,
+                                                State::Superseded { at: 1_200 }
+                                            );
+                                            assert_eq!(cancelled.retracts_at(), None);
+                                        }
+                                        State::Sending { .. } => {
+                                            saw_in_flight_cancel += 1;
+                                            assert_eq!(cancelled.state, *state);
+                                            assert_eq!(cancelled.retracts_at(), None);
+                                        }
+                                        State::Arrived { message } => {
+                                            saw_arrived_cancel += 1;
+                                            assert_eq!(cancelled.state, *state);
+                                            let expected = if retract_started || message.is_none() {
+                                                None
+                                            } else {
+                                                Some(1_200)
+                                            };
+                                            assert_eq!(cancelled.retracts_at(), expected);
+                                        }
+                                        State::Refused(_) | State::Superseded { .. } => {
+                                            panic!("cannot cancel {state:?}")
+                                        }
+                                    }
+                                }
+                            }
+
+                            let expected_claim = expected_retracts_at.filter(|at| *at <= now);
+                            match delivery.start_retraction(now) {
+                                None => assert_eq!(expected_claim, None),
+                                Some(claimed) => {
+                                    saw_claimable += 1;
+                                    assert_eq!(expected_claim, Some(1_000));
+                                    assert!(claimed.retract_started);
+                                    assert_eq!(claimed.retracts_at(), None);
+                                    assert_eq!(claimed.start_retraction(now), None);
+                                    assert_eq!(claimed.start_retraction(now + 1), None);
+                                    assert_eq!(claimed.start_retraction(u64::MAX), None);
+                                    assert_eq!(claimed.state, delivery.state);
+                                    assert_eq!(claimed.superseded_at, delivery.superseded_at);
+                                    assert_eq!(claimed.is_superseded(), delivery.is_superseded());
+                                    assert_eq!(claimed.can_cancel(), delivery.can_cancel());
+                                    assert_eq!(claimed.message(), delivery.message());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Guard against vacuously skipped branches across the 9 * 2 * 2 * 2 * 3 = 216 cases.
+        assert_eq!(saw_claimable, 4);
+        assert_eq!(saw_waiting_cancel, 12);
+        assert_eq!(saw_in_flight_cancel, 6);
+        assert_eq!(saw_arrived_cancel, 24);
     }
 }

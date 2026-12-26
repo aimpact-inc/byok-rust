@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use tokio::time::sleep;
 use uuid::Uuid;
@@ -126,6 +126,8 @@ pub enum BadToolset {
     Path(String),
     #[error("{0} is not an absolute path")]
     Absolute(String),
+    #[error("stdio toolsets require initializing process supervision via Toolsets::with_stdio")]
+    StdioNotEnabled,
     #[error("remote MCP toolset error: {0}")]
     Remote(String),
 }
@@ -157,8 +159,14 @@ impl fmt::Debug for PluginToolsets {
 }
 
 /// The toolsets of this device.
+///
+/// Cloning shares the same underlying registry so runtime additions and removals of user stdio or
+/// remote MCP toolsets immediately take effect for subsequent task admissions and
+/// [`Introduction::with_toolsets`](crate::connection::Introduction::with_toolsets) refreshes.
 #[derive(Clone)]
-pub struct Toolsets {
+pub struct Toolsets(Arc<RwLock<State>>);
+
+struct State {
     assertions: Option<Assertions>,
     processes: Option<(Arc<ProcessTrees>, Restart)>,
     all: BTreeMap<String, Entry>,
@@ -167,11 +175,20 @@ pub struct Toolsets {
     plugins: Option<PluginToolsets>,
 }
 
+fn read_state(lock: &RwLock<State>) -> RwLockReadGuard<'_, State> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_state(lock: &RwLock<State>) -> RwLockWriteGuard<'_, State> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl fmt::Debug for Toolsets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = read_state(&self.0);
         f.debug_struct("Toolsets")
-            .field("ids", &self.ids)
-            .field("has_plugins", &self.plugins.is_some())
+            .field("ids", &state.ids)
+            .field("has_plugins", &state.plugins.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -184,6 +201,180 @@ pub(crate) fn reserved_servers() -> HashSet<String> {
     let own = [SubmitResult::NAME, SendMessage::NAME, AgentMemory::RECALL];
     let own = own.map(|name| name.split("__").nth(1));
     own.into_iter().flatten().map(server_name).collect()
+}
+
+impl State {
+    fn empty() -> Self {
+        let Ok(ids) = ConfiguredToolsets::new(Vec::new()) else {
+            unreachable!("empty configured toolsets list is always valid")
+        };
+        Self {
+            assertions: None,
+            processes: None,
+            all: BTreeMap::new(),
+            servers: reserved_servers(),
+            ids,
+            plugins: None,
+        }
+    }
+
+    fn all_id_vec(&self) -> Vec<ToolsetId> {
+        let mut ids: Vec<ToolsetId> = self.ids.to_vec();
+        if let Some(plugin_toolsets) = &self.plugins {
+            let mut seen: HashSet<String> = ids.iter().map(|id| id.as_str().to_owned()).collect();
+            for id in plugin_toolsets.plugins.remote_server_ids() {
+                if !seen.contains(id.as_str()) && !self.servers.contains(&server_name(id.as_str()))
+                {
+                    seen.insert(id.as_str().to_owned());
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    fn active_ids(&self) -> Result<ConfiguredToolsets, BadToolset> {
+        let ids = self.all_id_vec();
+        let last = ids
+            .last()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_default();
+        ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))
+    }
+
+    fn insert_stdio(
+        &mut self,
+        homes: Option<&Homes>,
+        toolsets: Vec<StdioToolset>,
+    ) -> Result<ConfiguredToolsets, BadToolset> {
+        if homes.is_none() && self.processes.is_none() {
+            return Err(BadToolset::StdioNotEnabled);
+        }
+        let mut next_servers = self.servers.clone();
+        let mut next_ids: Vec<ToolsetId> = self.ids.to_vec();
+        let mut staged: Vec<(String, String, Arc<StdioToolset>)> =
+            Vec::with_capacity(toolsets.len());
+        let mut seen_new: HashSet<String> = HashSet::with_capacity(toolsets.len());
+        for toolset in toolsets {
+            let id = toolset.id.as_str().to_owned();
+            if self.all.contains_key(&id) || !seen_new.insert(id.clone()) {
+                return Err(BadToolset::Id(id));
+            }
+            if validate_mcp_server_name(&toolset.server).is_err()
+                || !next_servers.insert(server_name(&toolset.server))
+            {
+                return Err(BadToolset::Server(toolset.server));
+            }
+            if !toolset.program.is_absolute() {
+                return Err(BadToolset::Absolute(toolset.program.display().to_string()));
+            }
+            if let Some(cwd) = &toolset.cwd
+                && !cwd.is_absolute()
+            {
+                return Err(BadToolset::Absolute(cwd.display().to_string()));
+            }
+            next_ids.push(toolset.id.clone());
+            let server = toolset.server.clone();
+            staged.push((id, server, Arc::new(toolset)));
+        }
+        let last = staged
+            .last()
+            .map(|(id, _, _)| id.clone())
+            .or_else(|| self.all.keys().next_back().cloned())
+            .unwrap_or_default();
+        let configured = ConfiguredToolsets::new(next_ids).map_err(|_| BadToolset::Id(last))?;
+        self.servers = next_servers;
+        self.ids = configured;
+        if let Some(homes) = homes {
+            self.processes = Some((homes.trees(), homes.restart().clone()));
+        }
+        for (id, server, toolset) in staged {
+            if let Some(plugins) = &self.plugins {
+                plugins.plugins.reserve_toolset(&id, &server);
+            }
+            self.all.insert(id, Entry::Stdio(toolset));
+        }
+        self.active_ids()
+    }
+
+    fn insert_remote(
+        &mut self,
+        store: RemoteMcpStore,
+        toolsets: Vec<RemoteToolset>,
+    ) -> Result<ConfiguredToolsets, BadToolset> {
+        let mut next_servers = self.servers.clone();
+        let mut next_ids: Vec<ToolsetId> = self.ids.to_vec();
+        let mut staged: Vec<(String, String, Arc<RemoteToolset>)> =
+            Vec::with_capacity(toolsets.len());
+        let mut seen_new: HashSet<String> = HashSet::with_capacity(toolsets.len());
+        for toolset in toolsets {
+            let id = toolset.id.as_str().to_owned();
+            if self.all.contains_key(&id) || !seen_new.insert(id.clone()) {
+                return Err(BadToolset::Id(id));
+            }
+            let record = store
+                .get_server(&id)
+                .map_err(|error| BadToolset::Remote(error.to_string()))?
+                .ok_or_else(|| {
+                    BadToolset::Remote(format!(
+                        "remote MCP server `{id}` is not registered in the store"
+                    ))
+                })?;
+            if validate_mcp_server_name(&record.name).is_err()
+                || !next_servers.insert(server_name(&record.name))
+            {
+                return Err(BadToolset::Server(record.name));
+            }
+            next_ids.push(toolset.id.clone());
+            staged.push((id, record.name, Arc::new(toolset)));
+        }
+        let last = staged
+            .last()
+            .map(|(id, _, _)| id.clone())
+            .or_else(|| self.all.keys().next_back().cloned())
+            .unwrap_or_default();
+        let configured = ConfiguredToolsets::new(next_ids).map_err(|_| BadToolset::Id(last))?;
+        self.servers = next_servers;
+        self.ids = configured;
+        for (id, expected_name, toolset) in staged {
+            if let Some(plugins) = &self.plugins {
+                plugins.plugins.reserve_toolset(&id, &expected_name);
+            }
+            self.all.insert(
+                id,
+                Entry::Remote {
+                    store: store.clone(),
+                    toolset,
+                    expected_name,
+                },
+            );
+        }
+        self.active_ids()
+    }
+
+    fn remove_user(&mut self, id: &str) -> Result<bool, BadToolset> {
+        let mcp_name = match self.all.get(id) {
+            None => return Ok(false),
+            Some(Entry::Host(_)) => return Err(BadToolset::Id(id.to_owned())),
+            Some(Entry::Stdio(toolset)) => toolset.server.clone(),
+            Some(Entry::Remote { expected_name, .. }) => expected_name.clone(),
+        };
+        let remaining: Vec<ToolsetId> = self
+            .ids
+            .iter()
+            .filter(|existing| existing.as_str() != id)
+            .cloned()
+            .collect();
+        let configured =
+            ConfiguredToolsets::new(remaining).map_err(|_| BadToolset::Id(id.to_owned()))?;
+        self.all.remove(id);
+        self.servers.remove(&server_name(&mcp_name));
+        self.ids = configured;
+        if let Some(plugins) = &self.plugins {
+            plugins.plugins.unreserve_toolset(id, &mcp_name);
+        }
+        Ok(true)
+    }
 }
 
 impl Toolsets {
@@ -210,27 +401,20 @@ impl Toolsets {
             }
         }
         let last = all.keys().next_back().cloned().unwrap_or_default();
-        Ok(Self {
+        Ok(Self(Arc::new(RwLock::new(State {
             assertions: Some(assertions),
             processes: None,
             all,
             servers,
             ids: ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))?,
             plugins: None,
-        })
+        }))))
     }
 
     /// Creates a toolset registry containing only local stdio MCP servers supervised under
     /// `homes`'s process-tree registry.
     pub fn stdio(homes: &Homes, toolsets: Vec<StdioToolset>) -> Result<Self, BadToolset> {
-        let empty = Self {
-            assertions: None,
-            processes: None,
-            all: BTreeMap::new(),
-            servers: reserved_servers(),
-            ids: ConfiguredToolsets::new(Vec::new()).map_err(|_| BadToolset::Id(String::new()))?,
-            plugins: None,
-        };
+        let empty = Self(Arc::new(RwLock::new(State::empty())));
         empty.with_stdio(homes, toolsets)
     }
 
@@ -238,55 +422,30 @@ impl Toolsets {
     /// toolset registry, enforcing unique toolset IDs and non-colliding server names across all
     /// configured toolsets.
     pub fn with_stdio(
-        mut self,
+        self,
         homes: &Homes,
         toolsets: Vec<StdioToolset>,
     ) -> Result<Self, BadToolset> {
-        let mut ids: Vec<ToolsetId> = self.ids.to_vec();
-        for toolset in toolsets {
-            let id = toolset.id.as_str().to_owned();
-            if validate_mcp_server_name(&toolset.server).is_err()
-                || !self.servers.insert(server_name(&toolset.server))
-            {
-                return Err(BadToolset::Server(toolset.server));
-            }
-            if !toolset.program.is_absolute() {
-                return Err(BadToolset::Absolute(toolset.program.display().to_string()));
-            }
-            if let Some(cwd) = &toolset.cwd
-                && !cwd.is_absolute()
-            {
-                return Err(BadToolset::Absolute(cwd.display().to_string()));
-            }
-            ids.push(toolset.id.clone());
-            if let Some(plugins) = &self.plugins {
-                plugins.plugins.reserve_toolset(&id, &toolset.server);
-            }
-            if self
-                .all
-                .insert(id.clone(), Entry::Stdio(Arc::new(toolset)))
-                .is_some()
-            {
-                return Err(BadToolset::Id(id));
-            }
-        }
-        let last = self.all.keys().next_back().cloned().unwrap_or_default();
-        self.ids = ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))?;
-        self.processes = Some((homes.trees(), homes.restart().clone()));
+        write_state(&self.0).insert_stdio(Some(homes), toolsets)?;
         Ok(self)
+    }
+
+    /// Dynamically registers one local stdio MCP server at runtime without restarting the device.
+    ///
+    /// Requires [`Self::stdio`] or [`Self::with_stdio`] to have initialized process supervision
+    /// before [`Executions::open`](crate::executions::Executions::open) consumed [`Homes`].
+    ///
+    /// Returns the updated active [`ConfiguredToolsets`] to re-advertise via
+    /// [`Introduction::with_toolsets`](crate::connection::Introduction::with_toolsets) and
+    /// [`HttpTransport::introduce`](crate::connection::HttpTransport::introduce).
+    pub fn add_stdio(&self, toolset: StdioToolset) -> Result<ConfiguredToolsets, BadToolset> {
+        write_state(&self.0).insert_stdio(None, vec![toolset])
     }
 
     /// Creates a toolset registry containing only remote `streamable-http` MCP servers backed by
     /// `store`.
     pub fn remote(store: RemoteMcpStore, toolsets: Vec<RemoteToolset>) -> Result<Self, BadToolset> {
-        let empty = Self {
-            assertions: None,
-            processes: None,
-            all: BTreeMap::new(),
-            servers: reserved_servers(),
-            ids: ConfiguredToolsets::new(Vec::new()).map_err(|_| BadToolset::Id(String::new()))?,
-            plugins: None,
-        };
+        let empty = Self(Arc::new(RwLock::new(State::empty())));
         empty.with_remote(store, toolsets)
     }
 
@@ -294,48 +453,34 @@ impl Toolsets {
     /// verifying that each server is registered in `store` and enforcing unique toolset IDs and
     /// non-colliding server names across all configured toolsets.
     pub fn with_remote(
-        mut self,
+        self,
         store: RemoteMcpStore,
         toolsets: Vec<RemoteToolset>,
     ) -> Result<Self, BadToolset> {
-        let mut ids: Vec<ToolsetId> = self.ids.to_vec();
-        for toolset in toolsets {
-            let id = toolset.id.as_str().to_owned();
-            let record = store
-                .get_server(&id)
-                .map_err(|error| BadToolset::Remote(error.to_string()))?
-                .ok_or_else(|| {
-                    BadToolset::Remote(format!(
-                        "remote MCP server `{id}` is not registered in the store"
-                    ))
-                })?;
-            if validate_mcp_server_name(&record.name).is_err()
-                || !self.servers.insert(server_name(&record.name))
-            {
-                return Err(BadToolset::Server(record.name));
-            }
-            ids.push(toolset.id.clone());
-            if let Some(plugins) = &self.plugins {
-                plugins.plugins.reserve_toolset(&id, &record.name);
-            }
-            if self
-                .all
-                .insert(
-                    id.clone(),
-                    Entry::Remote {
-                        store: store.clone(),
-                        toolset: Arc::new(toolset),
-                        expected_name: record.name,
-                    },
-                )
-                .is_some()
-            {
-                return Err(BadToolset::Id(id));
-            }
-        }
-        let last = self.all.keys().next_back().cloned().unwrap_or_default();
-        self.ids = ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))?;
+        write_state(&self.0).insert_remote(store, toolsets)?;
         Ok(self)
+    }
+
+    /// Dynamically registers one remote `streamable-http` MCP server backed by `store` at runtime
+    /// without restarting the device.
+    ///
+    /// Returns the updated active [`ConfiguredToolsets`] to re-advertise via
+    /// [`Introduction::with_toolsets`](crate::connection::Introduction::with_toolsets) and
+    /// [`HttpTransport::introduce`](crate::connection::HttpTransport::introduce).
+    pub fn add_remote(
+        &self,
+        store: RemoteMcpStore,
+        toolset: RemoteToolset,
+    ) -> Result<ConfiguredToolsets, BadToolset> {
+        write_state(&self.0).insert_remote(store, vec![toolset])
+    }
+
+    /// Removes a dynamically registered user stdio or remote MCP toolset by ID.
+    ///
+    /// Returns `Ok(true)` if removed, `Ok(false)` if not registered, or `Err(BadToolset::Id)` when
+    /// attempting to remove a static product Host toolset.
+    pub fn remove(&self, id: &str) -> Result<bool, BadToolset> {
+        write_state(&self.0).remove_user(id)
     }
 
     /// Creates a toolset registry backed by the remote `streamable-http` MCP servers of installed
@@ -345,17 +490,7 @@ impl Toolsets {
         approver: Option<Arc<dyn RemoteApprover>>,
         gate: Option<Arc<dyn ToolGate>>,
     ) -> Self {
-        let Ok(ids) = ConfiguredToolsets::new(Vec::new()) else {
-            unreachable!("empty configured toolsets list is always valid")
-        };
-        let empty = Self {
-            assertions: None,
-            processes: None,
-            all: BTreeMap::new(),
-            servers: reserved_servers(),
-            ids,
-            plugins: None,
-        };
+        let empty = Self(Arc::new(RwLock::new(State::empty())));
         empty.with_plugins(plugins, approver, gate)
     }
 
@@ -365,12 +500,13 @@ impl Toolsets {
     /// Automatically reserves all static product and user toolsets in `self` on `plugins` so
     /// plugin installs skip colliding server names.
     pub fn with_plugins(
-        mut self,
+        self,
         plugins: Plugins,
         approver: Option<Arc<dyn RemoteApprover>>,
         gate: Option<Arc<dyn ToolGate>>,
     ) -> Self {
-        for (id, entry) in &self.all {
+        let mut state = write_state(&self.0);
+        for (id, entry) in &state.all {
             let mcp_name = match entry {
                 Entry::Host(toolset) => toolset.listed.server.as_str(),
                 Entry::Stdio(toolset) => toolset.server.as_str(),
@@ -378,58 +514,44 @@ impl Toolsets {
             };
             plugins.reserve_toolset(id, mcp_name);
         }
-        self.plugins = Some(PluginToolsets {
+        state.plugins = Some(PluginToolsets {
             plugins,
             approver,
             gate,
         });
+        drop(state);
         self
     }
 
     pub(crate) fn has_host_toolsets(&self) -> bool {
-        self.assertions.is_some()
+        read_state(&self.0).assertions.is_some()
     }
 
-    /// Static toolset IDs configured on this registry.
+    /// Non-plugin toolset IDs currently configured on this registry.
     ///
     /// When plugins are attached via [`Self::with_plugins`], use [`Self::active_ids`] or
     /// [`Introduction::with_toolsets`](crate::connection::Introduction::with_toolsets) to include
     /// currently installed plugin remote MCP server IDs.
-    pub fn ids(&self) -> &ConfiguredToolsets {
-        &self.ids
+    pub fn ids(&self) -> ConfiguredToolsets {
+        read_state(&self.0).ids.clone()
     }
 
-    /// All currently active toolset IDs, combining static toolsets with installed plugin remote
-    /// MCP servers (skipping any plugin ID colliding with static toolsets).
+    /// All currently active toolset IDs, combining product/user toolsets with installed plugin
+    /// remote MCP servers (skipping any plugin ID colliding with product/user toolsets).
     pub fn active_ids(&self) -> Result<ConfiguredToolsets, BadToolset> {
-        let ids = self.all_id_vec();
-        let last = ids
-            .last()
-            .map(|id| id.as_str().to_owned())
-            .unwrap_or_default();
-        ConfiguredToolsets::new(ids).map_err(|_| BadToolset::Id(last))
+        read_state(&self.0).active_ids()
     }
 
     pub(crate) fn all_id_vec(&self) -> Vec<ToolsetId> {
-        let mut ids: Vec<ToolsetId> = self.ids.to_vec();
-        if let Some(plugin_toolsets) = &self.plugins {
-            let mut seen: HashSet<String> = ids.iter().map(|id| id.as_str().to_owned()).collect();
-            for id in plugin_toolsets.plugins.remote_server_ids() {
-                if !seen.contains(id.as_str()) && !self.servers.contains(&server_name(id.as_str()))
-                {
-                    seen.insert(id.as_str().to_owned());
-                    ids.push(id);
-                }
-            }
-        }
-        ids
+        read_state(&self.0).all_id_vec()
     }
 
     /// Checks that every requested toolset id is configured on this device before probing runtimes
     /// or spawning local stdio MCP servers.
     pub(crate) fn check(&self, ids: &[ToolsetId]) -> Result<(), Refusal> {
+        let state = read_state(&self.0);
         for id in ids {
-            if let Some(entry) = self.all.get(id.as_str()) {
+            if let Some(entry) = state.all.get(id.as_str()) {
                 match entry {
                     Entry::Host(_) | Entry::Stdio(_) => {}
                     Entry::Remote { store, .. } => {
@@ -446,9 +568,9 @@ impl Toolsets {
                 }
                 continue;
             }
-            if let Some(plugin_toolsets) = &self.plugins
+            if let Some(plugin_toolsets) = &state.plugins
                 && let Some(expected_name) = plugin_toolsets.plugins.has_remote_server(id.as_str())
-                && !self.servers.contains(&server_name(&expected_name))
+                && !state.servers.contains(&server_name(&expected_name))
             {
                 let exists = plugin_toolsets
                     .plugins
@@ -480,50 +602,66 @@ impl Toolsets {
     ) -> Result<TaskTools, Refusal> {
         // The order of the offer says nothing, and a session must begin and go on with the same one.
         let ids: BTreeSet<_> = ids.iter().map(ToolsetId::as_str).collect();
-        let mut requested_host = Vec::new();
-        let mut requested_stdio = Vec::new();
-        let mut requested_remote = Vec::new();
-        for id in ids {
-            if let Some(entry) = self.all.get(id) {
-                match entry {
-                    Entry::Host(toolset) => requested_host.push(toolset.clone()),
-                    Entry::Stdio(toolset) => requested_stdio.push(toolset.clone()),
-                    Entry::Remote {
-                        store,
-                        toolset,
-                        expected_name,
-                    } => {
-                        requested_remote.push((
-                            store.clone(),
-                            toolset.clone(),
-                            expected_name.clone(),
-                        ));
+        let (
+            assertions_handle,
+            processes_handle,
+            requested_host,
+            requested_stdio,
+            requested_remote,
+        ) = {
+            let state = read_state(&self.0);
+            let mut requested_host = Vec::new();
+            let mut requested_stdio = Vec::new();
+            let mut requested_remote = Vec::new();
+            for id in ids {
+                if let Some(entry) = state.all.get(id) {
+                    match entry {
+                        Entry::Host(toolset) => requested_host.push(toolset.clone()),
+                        Entry::Stdio(toolset) => requested_stdio.push(toolset.clone()),
+                        Entry::Remote {
+                            store,
+                            toolset,
+                            expected_name,
+                        } => {
+                            requested_remote.push((
+                                store.clone(),
+                                toolset.clone(),
+                                expected_name.clone(),
+                            ));
+                        }
                     }
+                    continue;
                 }
-                continue;
+                if let Some(plugin_toolsets) = &state.plugins
+                    && let Some(expected_name) = plugin_toolsets.plugins.has_remote_server(id)
+                    && !state.servers.contains(&server_name(&expected_name))
+                    && let Ok(toolset_id) = ToolsetId::new(id)
+                {
+                    requested_remote.push((
+                        plugin_toolsets.plugins.remote_mcp().clone(),
+                        Arc::new(RemoteToolset {
+                            id: toolset_id,
+                            approver: plugin_toolsets.approver.clone(),
+                            gate: plugin_toolsets.gate.clone(),
+                        }),
+                        expected_name,
+                    ));
+                    continue;
+                }
+                return Err(not_here(id));
             }
-            if let Some(plugin_toolsets) = &self.plugins
-                && let Some(expected_name) = plugin_toolsets.plugins.has_remote_server(id)
-                && !self.servers.contains(&server_name(&expected_name))
-                && let Ok(toolset_id) = ToolsetId::new(id)
-            {
-                requested_remote.push((
-                    plugin_toolsets.plugins.remote_mcp().clone(),
-                    Arc::new(RemoteToolset {
-                        id: toolset_id,
-                        approver: plugin_toolsets.approver.clone(),
-                        gate: plugin_toolsets.gate.clone(),
-                    }),
-                    expected_name,
-                ));
-                continue;
-            }
-            return Err(not_here(id));
-        }
+            (
+                state.assertions.clone(),
+                state.processes.clone(),
+                requested_host,
+                requested_stdio,
+                requested_remote,
+            )
+        };
         let assertions = if requested_host.is_empty() {
             None
         } else {
-            let Some(device) = &self.assertions else {
+            let Some(device) = assertions_handle else {
                 unreachable!("host toolsets always have assertions")
             };
             let agent = proof::AgentRef {
@@ -536,7 +674,7 @@ impl Toolsets {
                 cause: None,
                 retryable: true,
             })?;
-            Some((device.clone(), task_assertions))
+            Some((device, task_assertions))
         };
         let (holder, grant) = Grant::new();
         let host_tools: Vec<_> = match &assertions {
@@ -556,7 +694,7 @@ impl Toolsets {
 
         let mut stdio_tools: Vec<Arc<StdioTaskTools>> = Vec::with_capacity(requested_stdio.len());
         if !requested_stdio.is_empty() {
-            let Some((trees, restart)) = &self.processes else {
+            let Some((trees, restart)) = processes_handle else {
                 unreachable!("stdio toolsets always carry the device process-tree registry")
             };
             for toolset in requested_stdio {
@@ -946,5 +1084,158 @@ impl Tools for HostTools {
 impl Permission for HostTools {
     async fn ask(&self, _: &ToolCall) -> Result<Grant, String> {
         Ok(self.grant.clone())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::gateway::{RemoteAuth, RemoteSecretChange, RemoteSpec};
+    use crate::home::DeviceRoot;
+    use crate::skills::Skills;
+    use byok_platform::key_store::KeyStoreError;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemKeys(Mutex<BTreeMap<String, Vec<u8>>>);
+
+    impl crate::identity::Secrets for MemKeys {
+        fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+            Ok(self.0.lock().unwrap().get(name).cloned())
+        }
+        fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+            self.0.lock().unwrap().insert(name.into(), secret.to_vec());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+            self.0.lock().unwrap().remove(name);
+            Ok(())
+        }
+        fn file(&self) -> Option<&Path> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_stdio_and_remote_mutations_propagate_to_clones_and_stay_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = DeviceRoot::open(&base).unwrap();
+        let remote_store = RemoteMcpStore::open(&root, Box::new(MemKeys::default())).unwrap();
+        let skills = Skills::new();
+        let plugins = Plugins::open(&root, skills, remote_store.clone()).unwrap();
+        let homes = root.recover().await;
+
+        let toolsets = Toolsets::plugins(plugins.clone(), None, None);
+
+        // Calling add_stdio before process supervision is initialized fails closed.
+        let program = dir.path().join("bin-calc");
+        let stdio_id = ToolsetId::new("local.calc").unwrap();
+        let before_init = toolsets.add_stdio(StdioToolset {
+            id: stdio_id.clone(),
+            server: "calc".into(),
+            program: program.clone(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            gate: None,
+        });
+        assert!(matches!(before_init, Err(BadToolset::StdioNotEnabled)));
+
+        // Bind process supervision once before `homes` is consumed by `Executions::open`.
+        let toolsets = toolsets.with_stdio(&homes, Vec::new()).unwrap();
+        drop(homes);
+        let shared = toolsets.clone();
+
+        // Register a remote server in the store and add it dynamically.
+        let remote_id = ToolsetId::new("remote.docs").unwrap();
+        remote_store
+            .put_server(
+                "remote.docs",
+                RemoteSpec {
+                    name: "docs".into(),
+                    url: "https://mcp.example.test/v1".into(),
+                    auth: RemoteAuth::None,
+                    headers: BTreeMap::new(),
+                },
+                RemoteSecretChange::Clear,
+            )
+            .unwrap();
+        let active = toolsets
+            .add_remote(
+                remote_store.clone(),
+                RemoteToolset {
+                    id: remote_id.clone(),
+                    approver: None,
+                    gate: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(active.to_vec(), vec![remote_id.clone()]);
+        shared.check(std::slice::from_ref(&remote_id)).unwrap();
+
+        // Failed add (duplicate ID or colliding server name) leaves state untouched.
+        let dup = toolsets.add_remote(
+            remote_store.clone(),
+            RemoteToolset {
+                id: remote_id.clone(),
+                approver: None,
+                gate: None,
+            },
+        );
+        assert!(matches!(dup, Err(BadToolset::Id(_))));
+
+        // Add a local stdio server dynamically after `homes` was consumed and verify both clones see it.
+        let active = toolsets
+            .add_stdio(StdioToolset {
+                id: stdio_id.clone(),
+                server: "calc".into(),
+                program: program.clone(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                gate: None,
+            })
+            .unwrap();
+        assert_eq!(active.to_vec(), vec![remote_id.clone(), stdio_id.clone()]);
+        shared
+            .check(&[remote_id.clone(), stdio_id.clone()])
+            .unwrap();
+
+        // Relative stdio program fails closed without mutating the registry.
+        let bad_stdio = toolsets.add_stdio(StdioToolset {
+            id: ToolsetId::new("local.rel").unwrap(),
+            server: "rel".into(),
+            program: PathBuf::from("relative/bin"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            gate: None,
+        });
+        assert!(matches!(bad_stdio, Err(BadToolset::Absolute(_))));
+        assert_eq!(
+            shared.ids().to_vec(),
+            vec![remote_id.clone(), stdio_id.clone()]
+        );
+
+        // Removing dynamic entries updates both clones and frees the server name for re-adding.
+        assert!(toolsets.remove("remote.docs").unwrap());
+        assert!(!toolsets.remove("remote.docs").unwrap());
+        assert!(shared.check(std::slice::from_ref(&remote_id)).is_err());
+        assert_eq!(shared.ids().to_vec(), vec![stdio_id.clone()]);
+
+        // Re-adding succeeds once removed.
+        toolsets
+            .add_remote(
+                remote_store,
+                RemoteToolset {
+                    id: remote_id.clone(),
+                    approver: None,
+                    gate: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(shared.ids().to_vec(), vec![stdio_id, remote_id]);
     }
 }

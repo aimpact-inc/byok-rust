@@ -20,8 +20,9 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Capability advertised in `conn.hello` when this device accepts `requiredSkills` offers.
 pub const SKILL_SELECTION_CAPABILITY: &str = "skill-selection";
@@ -31,11 +32,14 @@ const MAX_PATH_BYTES: usize = 200;
 const MAX_FILE_BYTES: usize = 262_144;
 const MAX_SKILL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SKILL_FILES: usize = 128;
+const MAX_SKILL_DEPTH: usize = 16;
+const MAX_SKILL_ENTRIES: usize = 1024;
 const MAX_SKILLS: usize = 256;
 const MAX_NAME_BYTES: usize = 64;
 const MAX_DESCRIPTION_BYTES: usize = 1024;
 
 const ALLOWED_FRONTMATTER_FIELDS: &[&str] = &["name", "description", "license"];
+const BLOCK_SCALAR_FIELDS: &[&str] = &["description", "license"];
 const REMOVED_LOCAL_FIELDS: &[&str] = &["compatibility", "metadata", "allowed-tools"];
 
 /// Summary of one pinned local skill.
@@ -122,9 +126,27 @@ impl PinnedRecord {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedSkill(PinnedRecord);
+
+impl PreparedSkill {
+    pub(crate) fn digest(&self) -> &str {
+        &self.0.digest
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SkillRollback(Vec<PinnedRecord>);
+
+#[derive(Debug)]
+pub(crate) enum SkillSwapError {
+    TooManySkills,
+    Collision(String),
+}
+
 /// Thread-safe library of pinned local skills for one device.
 #[derive(Clone, Debug, Default)]
-pub struct Skills(Arc<Mutex<BTreeMap<String, PinnedRecord>>>);
+pub struct Skills(Arc<RwLock<BTreeMap<String, PinnedRecord>>>);
 
 impl Skills {
     pub fn new() -> Self {
@@ -149,13 +171,22 @@ impl Skills {
         let dir = Directory::open(&full_root).map_err(|e| SkillError::Io(root_label.clone(), e))?;
 
         let mut names = Vec::new();
-        for entry in fs::read_dir(&full_root).map_err(|e| SkillError::Io(root_label.clone(), e))? {
-            let entry = entry.map_err(|e| SkillError::Io(root_label.clone(), e))?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| SkillError::InvalidId("<non-utf8>".into()))?;
-            names.push(name);
+        if let ControlFlow::Break(error) = dir
+            .each_name(|os_name| {
+                if names.len() >= MAX_SKILL_ENTRIES {
+                    return ControlFlow::Break(SkillError::TooManySkills);
+                }
+                match os_name.into_string() {
+                    Ok(name) => {
+                        names.push(name);
+                        ControlFlow::Continue(())
+                    }
+                    Err(_) => ControlFlow::Break(SkillError::InvalidId("<non-utf8>".into())),
+                }
+            })
+            .map_err(|e| SkillError::Io(root_label.clone(), e))?
+        {
+            return Err(error);
         }
         names.sort();
 
@@ -185,7 +216,7 @@ impl Skills {
         let record = pin_directory(id.clone(), path)?;
         let summary = record.summary();
         let key = id.as_str().to_owned();
-        let mut guard = self.lock();
+        let mut guard = self.write();
         if !guard.contains_key(&key) && guard.len() >= MAX_SKILLS {
             return Err(SkillError::TooManySkills);
         }
@@ -195,79 +226,199 @@ impl Skills {
 
     /// Removes a pinned skill by `id`. Returns `true` if one was present.
     pub fn remove(&self, id: &SkillId) -> bool {
-        self.lock().remove(id.as_str()).is_some()
+        self.write().remove(id.as_str()).is_some()
     }
 
     pub fn contains(&self, id: &SkillId) -> bool {
-        self.lock().contains_key(id.as_str())
+        self.read().contains_key(id.as_str())
     }
 
     pub fn list(&self) -> Vec<PinnedSkill> {
-        self.lock().values().map(PinnedRecord::summary).collect()
+        self.read().values().map(PinnedRecord::summary).collect()
     }
 
-    pub(crate) fn has_capacity(&self, new_ids: &[SkillId], replacing: &BTreeSet<String>) -> bool {
-        let guard = self.lock();
+    /// Returns `true` if `id` is currently pinned with its canonical root under `prefix`.
+    pub(crate) fn is_pinned_under(&self, id: &SkillId, prefix: &Path) -> bool {
+        self.read()
+            .get(id.as_str())
+            .is_some_and(|record| record.root.starts_with(prefix))
+    }
+
+    /// Checks whether replacing skills owned under `owned_prefix` (listed in `replacing`) with
+    /// `new_ids` fits within `MAX_SKILLS`.
+    pub(crate) fn has_capacity_under(
+        &self,
+        new_ids: &[SkillId],
+        replacing: &BTreeSet<String>,
+        owned_prefix: &Path,
+    ) -> bool {
+        let guard = self.read();
+        let owned_replaced: BTreeSet<&str> = replacing
+            .iter()
+            .filter(|id| {
+                guard
+                    .get(id.as_str())
+                    .is_some_and(|record| record.root.starts_with(owned_prefix))
+            })
+            .map(String::as_str)
+            .collect();
         let kept = guard
             .keys()
-            .filter(|key| !replacing.contains(key.as_str()))
+            .filter(|key| !owned_replaced.contains(key.as_str()))
             .count();
         let added = new_ids
             .iter()
-            .filter(|id| !guard.contains_key(id.as_str()) || replacing.contains(id.as_str()))
+            .filter(|id| !guard.contains_key(id.as_str()) || owned_replaced.contains(id.as_str()))
             .count();
         kept.saturating_add(added) <= MAX_SKILLS
     }
 
-    /// Atomically removes `remove` IDs and pins every `(id, path)` in `pin` under one lock
-    /// acquisition, validating all new directories before mutating the library.
-    pub(crate) fn replace_many(
-        &self,
-        remove: &[SkillId],
+    /// Validates and hashes skill directories on disk ahead of committing external stores.
+    pub(crate) fn prepare_pins(
         pin: &[(SkillId, PathBuf)],
-    ) -> Result<(), SkillError> {
+    ) -> Result<Vec<PreparedSkill>, SkillError> {
         let mut records = Vec::with_capacity(pin.len());
         for (id, path) in pin {
-            records.push(pin_directory(id.clone(), path)?);
+            records.push(PreparedSkill(pin_directory(id.clone(), path)?));
         }
-        let mut guard = self.lock();
-        let remove_set: BTreeSet<&str> = remove.iter().map(SkillId::as_str).collect();
-        let mut next_len = guard
-            .keys()
-            .filter(|key| !remove_set.contains(key.as_str()))
-            .count();
-        for record in &records {
-            let key = record.id.as_str();
-            if !guard.contains_key(key) || remove_set.contains(key) {
-                next_len += 1;
+        Ok(records)
+    }
+
+    /// Atomically pins every record whose `id` is not already present (never clobbering existing
+    /// user or product pins), or mutates nothing if `MAX_SKILLS` would be exceeded.
+    pub(crate) fn pin_if_absent_many(
+        &self,
+        prepared: Vec<PreparedSkill>,
+    ) -> Result<(), SkillError> {
+        let mut guard = self.write();
+        let mut to_insert = Vec::new();
+        for PreparedSkill(record) in prepared {
+            if !guard.contains_key(record.id.as_str()) {
+                to_insert.push(record);
             }
         }
-        if next_len > MAX_SKILLS {
+        if guard.len().saturating_add(to_insert.len()) > MAX_SKILLS {
             return Err(SkillError::TooManySkills);
         }
-        for id in remove {
-            guard.remove(id.as_str());
-        }
-        for record in records {
+        for record in to_insert {
             guard.insert(record.id.as_str().to_owned(), record);
         }
         Ok(())
     }
 
+    /// Atomically removes `remove` IDs (only if currently pinned under `owned_prefix`) and inserts
+    /// `prepared` under one write lock. Fails closed without mutating the library if any target ID
+    /// is currently owned outside `owned_prefix` or if `MAX_SKILLS` would be exceeded.
+    pub(crate) fn commit_under(
+        &self,
+        owned_prefix: &Path,
+        remove: &[SkillId],
+        prepared: Vec<PreparedSkill>,
+    ) -> Result<SkillRollback, SkillSwapError> {
+        let mut guard = self.write();
+        for PreparedSkill(record) in &prepared {
+            if let Some(existing) = guard.get(record.id.as_str())
+                && !existing.root.starts_with(owned_prefix)
+            {
+                return Err(SkillSwapError::Collision(record.id.as_str().to_owned()));
+            }
+        }
+        let remove_owned: BTreeSet<&str> = remove
+            .iter()
+            .map(SkillId::as_str)
+            .filter(|id| {
+                guard
+                    .get(*id)
+                    .is_some_and(|record| record.root.starts_with(owned_prefix))
+            })
+            .collect();
+        let mut next_len = guard
+            .keys()
+            .filter(|key| !remove_owned.contains(key.as_str()))
+            .count();
+        for PreparedSkill(record) in &prepared {
+            let key = record.id.as_str();
+            if !guard.contains_key(key) || remove_owned.contains(key) {
+                next_len += 1;
+            }
+        }
+        if next_len > MAX_SKILLS {
+            return Err(SkillSwapError::TooManySkills);
+        }
+        let mut previous = BTreeMap::new();
+        for id in remove {
+            if guard
+                .get(id.as_str())
+                .is_some_and(|record| record.root.starts_with(owned_prefix))
+                && let Some(old) = guard.remove(id.as_str())
+            {
+                previous.insert(old.id.as_str().to_owned(), old);
+            }
+        }
+        for PreparedSkill(record) in prepared {
+            let key = record.id.as_str().to_owned();
+            if let Some(old) = guard.insert(key.clone(), record) {
+                previous.entry(key).or_insert(old);
+            }
+        }
+        Ok(SkillRollback(previous.into_values().collect()))
+    }
+
+    /// Reverts a prior [`Self::commit_under`] in memory without touching any skill pinned outside
+    /// `owned_prefix`.
+    pub(crate) fn rollback_under(
+        &self,
+        owned_prefix: &Path,
+        inserted: &[SkillId],
+        previous: SkillRollback,
+    ) {
+        let mut guard = self.write();
+        for id in inserted {
+            if guard
+                .get(id.as_str())
+                .is_some_and(|record| record.root.starts_with(owned_prefix))
+            {
+                guard.remove(id.as_str());
+            }
+        }
+        for record in previous.0 {
+            let key = record.id.as_str();
+            let can_restore = guard
+                .get(key)
+                .is_none_or(|existing| existing.root.starts_with(owned_prefix));
+            if can_restore {
+                guard.insert(key.to_owned(), record);
+            }
+        }
+    }
+
+    /// Removes only those skill pins in `ids` whose canonical root lives under `owned_prefix`.
+    pub(crate) fn remove_many_if_under(&self, ids: &[SkillId], owned_prefix: &Path) {
+        let mut guard = self.write();
+        for id in ids {
+            if guard
+                .get(id.as_str())
+                .is_some_and(|record| record.root.starts_with(owned_prefix))
+            {
+                guard.remove(id.as_str());
+            }
+        }
+    }
+
     /// Verifies every requested skill byte-for-byte against its pinned manifest and projects
     /// sanitized copies into `scratch/skills/`. Runs before claim so missing or modified skills
     /// decline with a fixed wire code.
+    ///
+    /// Holds a shared read lock across disk verification so a concurrent plugin upgrade or removal
+    /// waits to swap pins before deleting the previous generation directory.
     pub(crate) fn project(&self, ids: &[SkillId], scratch: &Path) -> Result<Vec<Skill>, Refusal> {
         let unique: BTreeSet<&str> = ids.iter().map(SkillId::as_str).collect();
-        let records = {
-            let guard = self.lock();
-            let mut records = Vec::with_capacity(unique.len());
-            for id in unique {
-                let record = guard.get(id).ok_or_else(|| skill_missing(id))?.clone();
-                records.push(record);
-            }
-            records
-        };
+        let guard = self.read();
+        let mut records = Vec::with_capacity(unique.len());
+        for id in unique {
+            let record = guard.get(id).ok_or_else(|| skill_missing(id))?;
+            records.push(record);
+        }
 
         let scratch_full = Directory::full_path(scratch).map_err(|error| {
             integrity_refusal(
@@ -303,8 +454,12 @@ impl Skills {
         Ok(projected)
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, PinnedRecord>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> RwLockReadGuard<'_, BTreeMap<String, PinnedRecord>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, BTreeMap<String, PinnedRecord>> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -339,7 +494,7 @@ fn pin_directory(id: SkillId, path: &Path) -> Result<PinnedRecord, SkillError> {
     let full_root =
         Directory::full_path(&canonical).map_err(|e| SkillError::Io(label.clone(), e))?;
     let root_dir = Directory::open(&full_root).map_err(|e| SkillError::Io(label.clone(), e))?;
-    let inspected = inspect_skill_dir(id, &root_dir, &full_root)?;
+    let inspected = inspect_skill_dir(id, &root_dir)?;
 
     Ok(PinnedRecord {
         id: inspected.id,
@@ -356,17 +511,18 @@ fn pin_directory(id: SkillId, path: &Path) -> Result<PinnedRecord, SkillError> {
 pub(crate) fn inspect_skill_dir(
     id: SkillId,
     root_dir: &Directory,
-    full_root: &Path,
 ) -> Result<InspectedSkill, SkillError> {
     let label = id.as_str().to_owned();
     let mut files = Vec::new();
     let mut total_bytes = 0usize;
+    let mut entries_seen = 0usize;
     let mut entry = None::<LocalSkillEntry>;
     walk_and_pin(
         &label,
         root_dir,
-        full_root,
         "",
+        0,
+        &mut entries_seen,
         &mut files,
         &mut total_bytes,
         &mut entry,
@@ -389,45 +545,46 @@ pub(crate) fn inspect_skill_dir(
 }
 
 /// Copies all regular files from a verified skill directory into a brand-new destination directory
-/// without following symlinks or hardlinks, enforcing the same path and size limits as pinning.
+/// without following symlinks or hardlinks, enforcing the same path and size limits as pinning and
+/// syncing every written file and directory before returning.
 pub(crate) fn copy_skill_dir(
     label: &str,
     src_dir: &Directory,
-    src_path: &Path,
     dst_dir: &Directory,
 ) -> Result<(), SkillError> {
     let mut file_count = 0usize;
     let mut total_bytes = 0usize;
+    let mut entries_seen = 0usize;
     walk_and_copy(
         label,
         src_dir,
-        src_path,
         dst_dir,
         "",
+        0,
+        &mut entries_seen,
         &mut file_count,
         &mut total_bytes,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_and_copy(
     label: &str,
     src_dir: &Directory,
-    src_path: &Path,
     dst_dir: &Directory,
     rel_prefix: &str,
+    depth: usize,
+    entries_seen: &mut usize,
     file_count: &mut usize,
     total_bytes: &mut usize,
 ) -> Result<(), SkillError> {
-    let mut names = Vec::new();
-    for item in fs::read_dir(src_path).map_err(|e| SkillError::Io(label.to_owned(), e))? {
-        let item = item.map_err(|e| SkillError::Io(label.to_owned(), e))?;
-        let name = item
-            .file_name()
-            .into_string()
-            .map_err(|_| SkillError::UnsafePath(label.to_owned(), "<non-utf8>".into()))?;
-        names.push(name);
+    if depth > MAX_SKILL_DEPTH {
+        return Err(SkillError::UnsafePath(
+            label.to_owned(),
+            rel_prefix.to_owned(),
+        ));
     }
-    names.sort();
+    let names = list_bounded_utf8_names(label, src_dir, entries_seen)?;
 
     for name in names {
         let rel = if rel_prefix.is_empty() {
@@ -453,9 +610,10 @@ fn walk_and_copy(
                 walk_and_copy(
                     label,
                     &src_child,
-                    &src_path.join(&name),
                     &dst_child,
                     &rel,
+                    depth + 1,
+                    entries_seen,
                     file_count,
                     total_bytes,
                 )?;
@@ -478,32 +636,36 @@ fn walk_and_copy(
                     .map_err(|e| SkillError::Io(label.to_owned(), e))?;
                 out.write_all(&bytes)
                     .map_err(|e| SkillError::Io(label.to_owned(), e))?;
+                out.sync_all()
+                    .map_err(|e| SkillError::Io(label.to_owned(), e))?;
             }
             Kind::Other => return Err(SkillError::UnsupportedFileType(label.to_owned(), rel)),
         }
     }
+    dst_dir
+        .sync()
+        .map_err(|e| SkillError::Io(label.to_owned(), e))?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_and_pin(
     label: &str,
     dir: &Directory,
-    dir_path: &Path,
     rel_prefix: &str,
+    depth: usize,
+    entries_seen: &mut usize,
     files: &mut Vec<PinnedFile>,
     total_bytes: &mut usize,
     entry: &mut Option<LocalSkillEntry>,
 ) -> Result<(), SkillError> {
-    let mut names = Vec::new();
-    for item in fs::read_dir(dir_path).map_err(|e| SkillError::Io(label.to_owned(), e))? {
-        let item = item.map_err(|e| SkillError::Io(label.to_owned(), e))?;
-        let name = item
-            .file_name()
-            .into_string()
-            .map_err(|_| SkillError::UnsafePath(label.to_owned(), "<non-utf8>".into()))?;
-        names.push(name);
+    if depth > MAX_SKILL_DEPTH {
+        return Err(SkillError::UnsafePath(
+            label.to_owned(),
+            rel_prefix.to_owned(),
+        ));
     }
-    names.sort();
+    let names = list_bounded_utf8_names(label, dir, entries_seen)?;
 
     for name in names {
         let rel = if rel_prefix.is_empty() {
@@ -526,8 +688,9 @@ fn walk_and_pin(
                 walk_and_pin(
                     label,
                     &child,
-                    &dir_path.join(&name),
                     &rel,
+                    depth + 1,
+                    entries_seen,
                     files,
                     total_bytes,
                     entry,
@@ -598,11 +761,13 @@ fn project_one(
 
     let mut observed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let expected_paths: BTreeSet<&str> = pinned.files.iter().map(|f| f.path.as_str()).collect();
+    let mut entries_seen = 0usize;
     walk_and_verify(
         label,
         &root_dir,
-        &pinned.root,
         "",
+        0,
+        &mut entries_seen,
         &expected_paths,
         &mut observed,
     )?;
@@ -670,25 +835,52 @@ fn project_one(
     Directory::full_path(&target_path).map_err(|error| fail(error.to_string()))
 }
 
+fn list_bounded_utf8_names(
+    label: &str,
+    dir: &Directory,
+    entries_seen: &mut usize,
+) -> Result<Vec<String>, SkillError> {
+    let mut names = Vec::new();
+    if let ControlFlow::Break(error) = dir
+        .each_name(|os_name| {
+            *entries_seen = entries_seen.saturating_add(1);
+            if *entries_seen > MAX_SKILL_ENTRIES {
+                return ControlFlow::Break(SkillError::TooManyFiles(label.to_owned()));
+            }
+            match os_name.into_string() {
+                Ok(name) => {
+                    names.push(name);
+                    ControlFlow::Continue(())
+                }
+                Err(_) => ControlFlow::Break(SkillError::UnsafePath(
+                    label.to_owned(),
+                    "<non-utf8>".into(),
+                )),
+            }
+        })
+        .map_err(|e| SkillError::Io(label.to_owned(), e))?
+    {
+        return Err(error);
+    }
+    names.sort();
+    Ok(names)
+}
+
 fn walk_and_verify(
     label: &str,
     dir: &Directory,
-    dir_path: &Path,
     rel_prefix: &str,
+    depth: usize,
+    entries_seen: &mut usize,
     expected_paths: &BTreeSet<&str>,
     observed: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<(), Refusal> {
     let fail = |why: String| integrity_refusal(label, why);
-    let mut names = Vec::new();
-    for item in fs::read_dir(dir_path).map_err(|e| fail(e.to_string()))? {
-        let item = item.map_err(|e| fail(e.to_string()))?;
-        let name = item
-            .file_name()
-            .into_string()
-            .map_err(|_| fail("contains non-UTF-8 entry".into()))?;
-        names.push(name);
+    if depth > MAX_SKILL_DEPTH {
+        return Err(fail(format!("exceeds maximum depth at `{rel_prefix}`")));
     }
-    names.sort();
+    let names =
+        list_bounded_utf8_names(label, dir, entries_seen).map_err(|e| fail(e.to_string()))?;
 
     for name in names {
         let rel = if rel_prefix.is_empty() {
@@ -711,8 +903,9 @@ fn walk_and_verify(
                 walk_and_verify(
                     label,
                     &child,
-                    &dir_path.join(&name),
                     &rel,
+                    depth + 1,
+                    entries_seen,
                     expected_paths,
                     observed,
                 )?;
@@ -781,12 +974,16 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
     let mut removed: BTreeSet<String> = BTreeSet::new();
     let mut kept_lines: Vec<&str> = Vec::new();
     let mut removing = false;
+    let mut idx = 1usize;
 
-    for &line in &lines[1..closing] {
+    while idx < closing {
+        let line = lines[idx];
         if line.trim().is_empty() {
+            idx += 1;
             continue;
         }
         if removing && (line.starts_with(' ') || line.starts_with('\t')) {
+            idx += 1;
             continue;
         }
         let Some((key, value)) = parse_frontmatter_line(line) else {
@@ -800,6 +997,7 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
                 ));
             }
             removing = true;
+            idx += 1;
             continue;
         }
         removing = false;
@@ -811,19 +1009,35 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
                 ),
             ));
         }
-        let Some(unquoted) = unquote_scalar(value) else {
-            return Err(SkillError::Frontmatter(
-                label.to_owned(),
-                format!("frontmatter key `{key}` has an invalid quoted scalar"),
-            ));
+        let trimmed_value = value.trim();
+        let (parsed_value, consumed_end) = if trimmed_value.starts_with(['>', '|']) {
+            if !BLOCK_SCALAR_FIELDS.contains(&key) {
+                return Err(SkillError::Frontmatter(
+                    label.to_owned(),
+                    format!("frontmatter key `{key}` does not allow block scalars"),
+                ));
+            }
+            let (scalar, end_idx) =
+                parse_block_scalar(label, key, trimmed_value, &lines, idx + 1, closing)?;
+            kept_lines.extend_from_slice(&lines[idx..end_idx]);
+            (scalar, end_idx)
+        } else {
+            let Some(unquoted) = unquote_scalar(value) else {
+                return Err(SkillError::Frontmatter(
+                    label.to_owned(),
+                    format!("frontmatter key `{key}` has an invalid quoted scalar"),
+                ));
+            };
+            kept_lines.push(line);
+            (unquoted, idx + 1)
         };
-        if fields.insert(key.to_owned(), unquoted).is_some() {
+        if fields.insert(key.to_owned(), parsed_value).is_some() {
             return Err(SkillError::Frontmatter(
                 label.to_owned(),
                 format!("frontmatter key `{key}` is declared twice"),
             ));
         }
-        kept_lines.push(line);
+        idx = consumed_end;
     }
 
     let name = fields
@@ -832,7 +1046,7 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
         .ok_or_else(|| reject("missing or invalid `name` field"))?;
     let description = fields
         .remove("description")
-        .filter(|value| !value.is_empty() && value.len() <= MAX_DESCRIPTION_BYTES)
+        .filter(|value| !value.trim().is_empty() && value.len() <= MAX_DESCRIPTION_BYTES)
         .ok_or_else(|| reject("missing or invalid `description` field"))?;
 
     let entry_text = if removed.is_empty() {
@@ -857,6 +1071,155 @@ fn parse_local_skill_entry(label: &str, text: &str) -> Result<LocalSkillEntry, S
         description,
         entry_text,
     })
+}
+
+fn parse_block_scalar(
+    label: &str,
+    key: &str,
+    header: &str,
+    lines: &[&str],
+    start_idx: usize,
+    closing: usize,
+) -> Result<(String, usize), SkillError> {
+    let err = |msg: String| SkillError::Frontmatter(label.to_owned(), msg);
+    let (folded, chomp) = match header {
+        ">" => (true, None),
+        ">-" => (true, Some('-')),
+        ">+" => (true, Some('+')),
+        "|" => (false, None),
+        "|-" => (false, Some('-')),
+        "|+" => (false, Some('+')),
+        _ => {
+            return Err(err(format!(
+                "frontmatter key `{key}` has an unsupported block scalar header `{header}`"
+            )));
+        }
+    };
+
+    enum BlockLine<'a> {
+        Content(&'a str),
+        Blank,
+    }
+
+    let mut block_indent: Option<usize> = None;
+    let mut items: Vec<BlockLine<'_>> = Vec::new();
+    let mut pending_blanks = 0usize;
+    let mut last_content_end = start_idx;
+    let mut idx = start_idx;
+
+    while idx < closing {
+        let raw = lines[idx];
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.contains('\r') || line.contains('\0') {
+            return Err(err(format!(
+                "frontmatter key `{key}` block scalar contains invalid control character"
+            )));
+        }
+        if line.starts_with('\t') {
+            return Err(err(format!(
+                "frontmatter key `{key}` block scalar must not be indented with tabs"
+            )));
+        }
+        if line.trim().is_empty() {
+            pending_blanks += 1;
+            idx += 1;
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent == 0 {
+            break;
+        }
+        let bi = match block_indent {
+            Some(expected) => {
+                if indent < expected {
+                    return Err(err(format!(
+                        "frontmatter key `{key}` block scalar has inconsistent indentation"
+                    )));
+                }
+                expected
+            }
+            None => {
+                block_indent = Some(indent);
+                indent
+            }
+        };
+        for _ in 0..pending_blanks {
+            items.push(BlockLine::Blank);
+        }
+        pending_blanks = 0;
+        items.push(BlockLine::Content(&line[bi..]));
+        idx += 1;
+        last_content_end = idx;
+    }
+
+    if items.is_empty() {
+        return Err(err(format!(
+            "frontmatter key `{key}` block scalar must not be empty"
+        )));
+    }
+
+    let mut out = String::new();
+    if folded {
+        let mut blanks = 0usize;
+        let mut prev_more: Option<bool> = None;
+        for item in items {
+            match item {
+                BlockLine::Blank => blanks += 1,
+                BlockLine::Content(text) => {
+                    let next_more = text.starts_with([' ', '\t']);
+                    if let Some(pm) = prev_more {
+                        if blanks == 0 {
+                            out.push(if !pm && !next_more { ' ' } else { '\n' });
+                        } else {
+                            let newlines = if !pm && !next_more {
+                                blanks
+                            } else {
+                                blanks + 1
+                            };
+                            for _ in 0..newlines {
+                                out.push('\n');
+                            }
+                        }
+                    }
+                    out.push_str(text);
+                    prev_more = Some(next_more);
+                    blanks = 0;
+                }
+            }
+        }
+    } else {
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            if let BlockLine::Content(text) = item {
+                out.push_str(text);
+            }
+        }
+    }
+
+    let consumed_end = match chomp {
+        Some('-') => last_content_end,
+        None => {
+            out.push('\n');
+            last_content_end
+        }
+        Some('+') => {
+            out.push('\n');
+            for _ in 0..pending_blanks {
+                out.push('\n');
+            }
+            last_content_end + pending_blanks
+        }
+        Some(_) => last_content_end,
+    };
+
+    if out.trim().is_empty() {
+        return Err(err(format!(
+            "frontmatter key `{key}` block scalar must not be empty"
+        )));
+    }
+    Ok((out, consumed_end))
 }
 
 fn parse_frontmatter_line(line: &str) -> Option<(&str, &str)> {
@@ -1054,6 +1417,77 @@ mod tests {
                 skills.pin(SkillId::new("sym").unwrap(), &sym),
                 Err(SkillError::Symlink(_, _))
             ));
+        }
+    }
+
+    #[test]
+    fn parses_yaml_block_scalars_and_rejects_invalid_forms() {
+        let parallax = concat!(
+            "---\n",
+            "name: nano-banana-parallax\n",
+            "description: >-\n",
+            "  Builds scroll-driven 4K multi-plane 2.5D parallax storytelling websites using\n",
+            "  Gemini Nano Banana 3's native transparency and Playwright contrast QA. Use\n",
+            "  when creating an immersive scroll-driven 2.5D microsite or layered visual\n",
+            "  story.\n",
+            "license: Apache-2.0\n",
+            "metadata:\n",
+            "  author: Google Gemini\n",
+            "  origin: gemini-original\n",
+            "  version: \"1.0.0\"\n",
+            "---\n",
+            "# Nano Banana Parallax\n",
+        );
+        let parsed = parse_local_skill_entry("nano-banana-parallax", parallax).unwrap();
+        assert_eq!(parsed.name, "nano-banana-parallax");
+        assert_eq!(
+            parsed.description,
+            "Builds scroll-driven 4K multi-plane 2.5D parallax storytelling websites using Gemini Nano Banana 3's native transparency and Playwright contrast QA. Use when creating an immersive scroll-driven 2.5D microsite or layered visual story."
+        );
+        assert!(!parsed.entry_text.contains("metadata:"));
+        assert!(
+            parsed
+                .entry_text
+                .contains("description: >-\n  Builds scroll-driven")
+        );
+        let reparsed = parse_local_skill_entry("nano-banana-parallax", &parsed.entry_text).unwrap();
+        assert_eq!(reparsed.description, parsed.description);
+
+        let literal_strip = "---\nname: lit\ndescription: |-\n  Line one\n\n  Line two\n---\n";
+        let lit = parse_local_skill_entry("lit", literal_strip).unwrap();
+        assert_eq!(lit.description, "Line one\n\nLine two");
+        assert_eq!(lit.entry_text, literal_strip);
+
+        let folded_clip =
+            "---\nname: fc\ndescription: >\n  Line one\n\n  Line two\n    Indented\n---\n";
+        let fc = parse_local_skill_entry("fc", folded_clip).unwrap();
+        assert_eq!(fc.description, "Line one\nLine two\n  Indented\n");
+
+        let literal_clip = "---\nname: lc\ndescription: |\n  Line one\n  Line two\n---\n";
+        let lc = parse_local_skill_entry("lc", literal_clip).unwrap();
+        assert_eq!(lc.description, "Line one\nLine two\n");
+
+        let folded_keep = "---\nname: fk\ndescription: >+\n  Line one\n\n  Line two\n\n---\n";
+        let fk = parse_local_skill_entry("fk", folded_keep).unwrap();
+        assert_eq!(fk.description, "Line one\nLine two\n\n");
+
+        let invalid = [
+            "---\nname: a\ndescription: >-\n---\n",
+            "---\nname: a\ndescription: >-\n\tTabbed\n---\n",
+            "---\nname: a\ndescription: >-\n    Deep\n  Shallow\n---\n",
+            "---\nname: >-\n  bad\ndescription: ok\n---\n",
+            "---\nname: a\ndescription: >- &anchor\n  text\n---\n",
+            "---\nname: a\ndescription: ok\nlicense: MIT\n  hooks: ./setup.sh\n---\n",
+            "---\nname: a\ndescription: >-\n  ok\n  bad\rchar\n---\n",
+        ];
+        for bad in invalid {
+            assert!(
+                matches!(
+                    parse_local_skill_entry("bad", bad),
+                    Err(SkillError::Frontmatter(_, _))
+                ),
+                "expected rejection for {bad:?}"
+            );
         }
     }
 }

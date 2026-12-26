@@ -1,13 +1,27 @@
 //! Requests to the Host. Every one goes to the same origin.
 
 use byok_wire::v9::http::SecretText;
-use reqwest::header::HeaderValue;
+use bytes::Bytes;
+use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::{Method, StatusCode, Uri, header};
+use http_body::Body;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt as _, Full};
+use reqwest::Response;
 use reqwest::redirect::Policy;
-use reqwest::{Method, Response};
 use std::error::Error as _;
 use std::fmt;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use url::{Host, Url};
+
+/// The virtual origin used by [`Client::in_process`].
+pub const IN_PROCESS_ORIGIN: &str = "https://byok.internal";
+
+type BoxBody = UnsyncBoxBody<Bytes, HttpError>;
+type InProcessFuture = Pin<Box<dyn Future<Output = http::Response<BoxBody>> + Send>>;
+type InProcessHandler = dyn Fn(http::Request<Full<Bytes>>) -> InProcessFuture + Send + Sync;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
@@ -81,9 +95,85 @@ impl<Body> fmt::Debug for Answer<Body> {
     }
 }
 
+#[derive(Clone)]
+enum Transport {
+    Network(reqwest::Client),
+    InProcess {
+        handler: Arc<InProcessHandler>,
+        external_https: Option<reqwest::Client>,
+    },
+}
+
+impl fmt::Debug for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Network(client) => f.debug_tuple("Network").field(client).finish(),
+            Self::InProcess { external_https, .. } => f
+                .debug_struct("InProcess")
+                .field("external_https", external_https)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+enum Route<'a> {
+    Network(&'a reqwest::Client),
+    InProcess(&'a InProcessHandler),
+}
+
+enum ReplyBody {
+    Network(Response),
+    InProcess(BoxBody),
+}
+
+impl ReplyBody {
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
+        match self {
+            Self::Network(response) => response.chunk().await.map_err(network),
+            Self::InProcess(body) => {
+                while let Some(frame) = body.frame().await {
+                    let frame = frame?;
+                    if let Ok(data) = frame.into_data() {
+                        return Ok(Some(data));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+struct Reply {
+    status: StatusCode,
+    retry_after: Option<Duration>,
+    body: ReplyBody,
+}
+
+impl Reply {
+    fn from_network(response: Response) -> Self {
+        let status = response.status();
+        let retry_after = response.headers().get(header::RETRY_AFTER).and_then(pause);
+        Self {
+            status,
+            retry_after,
+            body: ReplyBody::Network(response),
+        }
+    }
+
+    fn from_in_process(response: http::Response<BoxBody>) -> Self {
+        let status = response.status();
+        let retry_after = response.headers().get(header::RETRY_AFTER).and_then(pause);
+        Self {
+            status,
+            retry_after,
+            body: ReplyBody::InProcess(response.into_body()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Client {
-    client: reqwest::Client,
+    transport: Transport,
     origin: Url,
 }
 
@@ -116,7 +206,66 @@ impl Client {
         }
         let client = client.build().map_err(network)?;
         let origin = url.join("/").expect("an http URL has a root");
-        Ok(Self { client, origin })
+        Ok(Self {
+            transport: Transport::Network(client),
+            origin,
+        })
+    }
+
+    /// Sends requests directly to an in-process handler at [`IN_PROCESS_ORIGIN`].
+    ///
+    /// External `https://` content addresses are refused until [`Self::with_external_https`] is
+    /// called.
+    pub fn in_process<F, Fut, B>(handler: F) -> Self
+    where
+        F: Fn(http::Request<Full<Bytes>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = http::Response<B>> + Send + 'static,
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: fmt::Display,
+    {
+        let handler: Arc<InProcessHandler> = Arc::new(move |request| {
+            let future = handler(request);
+            Box::pin(async move {
+                let response = future.await;
+                // Match hyper's stream-abort semantics: internal body error text stays on the Host.
+                response.map(|body| {
+                    body.map_err(|_| HttpError::Network("the response body failed".to_owned()))
+                        .boxed_unsync()
+                })
+            })
+        });
+        let origin = Url::parse(IN_PROCESS_ORIGIN).expect("IN_PROCESS_ORIGIN is a valid https URL");
+        Self {
+            transport: Transport::InProcess {
+                handler,
+                external_https: None,
+            },
+            origin,
+        }
+    }
+
+    /// Allows [`Self::download`] and [`Self::upload`] on an in-process client to reach external
+    /// `https://` addresses, such as presigned object-storage URLs.
+    ///
+    /// A network client already permits external `https://` addresses and is returned unchanged.
+    pub fn with_external_https(self) -> Result<Self, HttpError> {
+        let transport = match self.transport {
+            Transport::Network(client) => Transport::Network(client),
+            Transport::InProcess { handler, .. } => {
+                let client = reqwest::Client::builder()
+                    .redirect(Policy::none())
+                    .build()
+                    .map_err(network)?;
+                Transport::InProcess {
+                    handler,
+                    external_https: Some(client),
+                }
+            }
+        };
+        Ok(Self {
+            transport,
+            origin: self.origin,
+        })
     }
 
     /// The scheme, the host and the port, in the one form that a browser gives them.
@@ -144,8 +293,15 @@ impl Client {
         header: Option<(&str, &str)>,
     ) -> Result<Answer, HttpError> {
         let conversation = async {
-            let response = self.start(request, header).await.map_err(network)?;
-            read(response, request.max_answer_bytes, text).await
+            let url = build_url(&self.origin, request.path);
+            let (method, body) = match request.ask {
+                Ask::Get => (Method::GET, None),
+                Ask::Post(body) => (Method::POST, Some(Bytes::copy_from_slice(body.as_bytes()))),
+                Ask::Put(body) => (Method::PUT, Some(Bytes::copy_from_slice(body.as_bytes()))),
+            };
+            let headers = request_headers(request, body.is_some(), header)?;
+            let reply = self.dispatch(method, &url, headers, body).await?;
+            read(reply, request.max_answer_bytes, text).await
         };
         within(request.deadline, conversation).await
     }
@@ -160,8 +316,10 @@ impl Client {
     ) -> Result<Answer<Vec<u8>>, HttpError> {
         let url = self.address(address)?;
         let conversation = async {
-            let response = self.client.get(url).send().await.map_err(network)?;
-            read(response, max_answer_bytes, Ok).await
+            let reply = self
+                .dispatch(Method::GET, &url, HeaderMap::new(), None)
+                .await?;
+            read(reply, max_answer_bytes, Ok).await
         };
         within(deadline, conversation).await
     }
@@ -174,11 +332,16 @@ impl Client {
         content: Vec<u8>,
         deadline: Duration,
     ) -> Result<u16, HttpError> {
-        let request = self.client.put(self.address(address)?);
-        let request = request.header("content-type", content_type).body(content);
+        let url = self.address(address)?;
+        let mut headers = HeaderMap::new();
+        let value = HeaderValue::from_str(content_type)
+            .map_err(|_| HttpError::Network("invalid content-type header".to_owned()))?;
+        headers.insert(header::CONTENT_TYPE, value);
         let conversation = async {
-            let response = request.send().await.map_err(network)?;
-            Ok(response.status().as_u16())
+            let reply = self
+                .dispatch(Method::PUT, &url, headers, Some(Bytes::from(content)))
+                .await?;
+            Ok(reply.status.as_u16())
         };
         within(deadline, conversation).await
     }
@@ -189,43 +352,131 @@ impl Client {
         // is for the Host.
         let allowed = |url: &Url| url.origin() == self.origin.origin() || url.scheme() == "https";
         let refused = "of a content must be of the server or use https";
-        url.filter(allowed).ok_or(HttpError::ServerUrl(refused))
+        let url = url.filter(allowed).ok_or(HttpError::ServerUrl(refused))?;
+        self.route(&url)?;
+        Ok(url)
     }
 
-    async fn start(
-        &self,
-        request: &Request<'_>,
-        header: Option<(&str, &str)>,
-    ) -> reqwest::Result<Response> {
-        let mut url = self.origin.clone();
-        let (path, query) = match request.path.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (request.path, None),
-        };
-        url.set_path(path);
-        url.set_query(query);
-        let (method, body) = match request.ask {
-            Ask::Get => (Method::GET, None),
-            Ask::Post(body) => (Method::POST, Some(body)),
-            Ask::Put(body) => (Method::PUT, Some(body)),
-        };
-        let mut builder = self.client.request(method, url);
-        if let Some(body) = body {
-            builder = builder
-                .header("content-type", "application/json")
-                .body(body.to_owned());
+    fn route(&self, url: &Url) -> Result<Route<'_>, HttpError> {
+        match &self.transport {
+            Transport::Network(client) => Ok(Route::Network(client)),
+            Transport::InProcess {
+                handler,
+                external_https,
+            } => {
+                if url.origin() == self.origin.origin() {
+                    Ok(Route::InProcess(handler.as_ref()))
+                } else if let Some(client) = external_https {
+                    Ok(Route::Network(client))
+                } else {
+                    Err(HttpError::ServerUrl(
+                        "of a content outside the in-process host requires external https",
+                    ))
+                }
+            }
         }
-        if let Some(token) = request.token {
-            builder = builder.bearer_auth(token.expose());
-        }
-        if let Some(key) = request.idempotency_key {
-            builder = builder.header("idempotency-key", key);
-        }
-        if let Some((name, value)) = header {
-            builder = builder.header(name, value);
-        }
-        builder.send().await
     }
+
+    async fn dispatch(
+        &self,
+        method: Method,
+        url: &Url,
+        headers: HeaderMap,
+        body: Option<Bytes>,
+    ) -> Result<Reply, HttpError> {
+        match self.route(url)? {
+            Route::Network(client) => {
+                let mut builder = client.request(method, url.clone()).headers(headers);
+                if let Some(body) = body {
+                    builder = builder.body(body);
+                }
+                let response = builder.send().await.map_err(network)?;
+                Ok(Reply::from_network(response))
+            }
+            Route::InProcess(handler) => {
+                let request = build_in_process_request(method, url, headers, body)?;
+                let response = handler(request).await;
+                Ok(Reply::from_in_process(response))
+            }
+        }
+    }
+}
+
+fn build_url(origin: &Url, path_and_query: &str) -> Url {
+    let mut url = origin.clone();
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path_and_query, None),
+    };
+    url.set_path(path);
+    url.set_query(query);
+    url
+}
+
+fn request_headers(
+    request: &Request<'_>,
+    has_json_body: bool,
+    extra: Option<(&str, &str)>,
+) -> Result<HeaderMap, HttpError> {
+    let mut headers = HeaderMap::new();
+    if has_json_body {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    if let Some(token) = request.token {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+            .map_err(|_| HttpError::Network("invalid authorization header".to_owned()))?;
+        value.set_sensitive(true);
+        headers.insert(header::AUTHORIZATION, value);
+    }
+    if let Some(key) = request.idempotency_key {
+        let value = HeaderValue::from_str(key)
+            .map_err(|_| HttpError::Network("invalid idempotency-key header".to_owned()))?;
+        headers.insert("idempotency-key", value);
+    }
+    if let Some((name, value)) = extra {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| HttpError::Network("invalid request header name".to_owned()))?;
+        let value = HeaderValue::from_str(value)
+            .map_err(|_| HttpError::Network("invalid request header value".to_owned()))?;
+        headers.insert(name, value);
+    }
+    Ok(headers)
+}
+
+fn build_in_process_request(
+    method: Method,
+    url: &Url,
+    mut headers: HeaderMap,
+    body: Option<Bytes>,
+) -> Result<http::Request<Full<Bytes>>, HttpError> {
+    let target = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let uri: Uri = target
+        .parse()
+        .map_err(|_| HttpError::Network("invalid request target".to_owned()))?;
+    if !headers.contains_key(header::HOST)
+        && let Some(host) = url.host_str()
+    {
+        let authority = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        let value = HeaderValue::from_str(&authority)
+            .map_err(|_| HttpError::Network("invalid host header".to_owned()))?;
+        headers.insert(header::HOST, value);
+    }
+    let mut builder = http::Request::builder().method(method).uri(uri);
+    if let Some(map) = builder.headers_mut() {
+        *map = headers;
+    }
+    builder
+        .body(Full::new(body.unwrap_or_default()))
+        .map_err(|_| HttpError::Network("invalid request".to_owned()))
 }
 
 async fn within<T>(
@@ -241,18 +492,18 @@ fn text(bytes: Vec<u8>) -> Result<String, HttpError> {
     String::from_utf8(bytes).map_err(|_| HttpError::Answer("is not text"))
 }
 
-async fn read<Body: Default>(
-    mut response: Response,
+async fn read<Out: Default>(
+    mut reply: Reply,
     limit: usize,
-    form: impl FnOnce(Vec<u8>) -> Result<Body, HttpError>,
-) -> Result<Answer<Body>, HttpError> {
-    let status = response.status().as_u16();
-    let succeeded = response.status().is_success();
-    let retry_after = response.headers().get("retry-after").and_then(pause);
-    let body = match read_bytes(&mut response, limit).await.and_then(form) {
+    form: impl FnOnce(Vec<u8>) -> Result<Out, HttpError>,
+) -> Result<Answer<Out>, HttpError> {
+    let status = reply.status.as_u16();
+    let succeeded = reply.status.is_success();
+    let retry_after = reply.retry_after;
+    let body = match read_bytes(&mut reply.body, limit).await.and_then(form) {
         Ok(body) => body,
         // The status says enough without the page of a gateway.
-        Err(_) if !succeeded => Body::default(),
+        Err(_) if !succeeded => Out::default(),
         Err(error) => return Err(error),
     };
     Ok(Answer {
@@ -262,10 +513,10 @@ async fn read<Body: Default>(
     })
 }
 
-async fn read_bytes(response: &mut Response, limit: usize) -> Result<Vec<u8>, HttpError> {
+async fn read_bytes(body: &mut ReplyBody, limit: usize) -> Result<Vec<u8>, HttpError> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(network)? {
-        if bytes.len() + chunk.len() > limit {
+    while let Some(chunk) = body.next_chunk().await? {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
             return Err(HttpError::Answer("is too long"));
         }
         bytes.extend_from_slice(&chunk);

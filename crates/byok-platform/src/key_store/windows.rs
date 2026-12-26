@@ -12,6 +12,10 @@ use windows_sys::Win32::Security::Credentials::{
 #[derive(Debug)]
 pub(super) struct Store;
 
+pub(super) fn delete_scoped_generic_passwords(_service: &str) -> Result<usize, KeyStoreError> {
+    Ok(0)
+}
+
 fn wide(name: &str) -> Vec<u16> {
     name.encode_utf16().chain([0]).collect()
 }

@@ -7,10 +7,11 @@ use super::answer::{Answer, Stop, internal, json, read, refuse};
 use super::events::{ingress, offer_id};
 use super::live::Step;
 use super::{App, secret};
-use crate::runs::NotKept;
+use crate::runs::{ApprovalError, ApprovalVerdict, NotKept};
+use byok_kernel::approval;
 use byok_kernel::attempt::{Attempt, Command, Decision, Refusal, Report};
 use byok_kernel::run;
-use byok_kernel::{AttemptId, Digest, Executor};
+use byok_kernel::{ApprovalId, AttemptId, Digest, Executor};
 use byok_store::Applied;
 use byok_store::devices::Device;
 use byok_store::runs::RunError;
@@ -20,7 +21,7 @@ use byok_wire::v9::http::{
     Body, Entry, MessageOutcome, MessagesSendRequest, MessagesSendResponse, RefusalReason,
     SendOutcome,
 };
-use byok_wire::v9::lifecycle::Decline;
+use byok_wire::v9::lifecycle::{ApprovalDecision, Decline};
 use byok_wire::v9::offer::ExecutionTarget;
 use byok_wire::v9::terminal::{Cancelled, Complete, Fail};
 use byok_wire::v9::{Count, DecodeError, Envelope, List, MessageType, Payload, VERSION};
@@ -90,6 +91,25 @@ impl From<NotKept> for Unapplied {
             // Also for a blob that another device made.
             NotKept::Blob(_) => Self::Rejected(RefusalReason::NotPermitted),
             NotKept::Store(error) => Self::Stopped(internal(error)),
+        }
+    }
+}
+
+impl From<ApprovalError> for Unapplied {
+    fn from(error: ApprovalError) -> Self {
+        match error {
+            ApprovalError::NotFound => Self::Rejected(RefusalReason::NotPermitted),
+            ApprovalError::InvalidId(_) => Self::Rejected(RefusalReason::PayloadInvalid),
+            ApprovalError::Refused(refusal) => Self::Rejected(match refusal {
+                approval::Refusal::AttemptNotRunning
+                | approval::Refusal::AttemptClosed
+                | approval::Refusal::AttemptNotClosing
+                | approval::Refusal::AlreadyWaiting
+                | approval::Refusal::NotWaiting
+                | approval::Refusal::Conflict
+                | approval::Refusal::Closed => RefusalReason::StateConflict,
+            }),
+            ApprovalError::Store(error) => Self::Stopped(internal(error)),
         }
     }
 }
@@ -216,11 +236,43 @@ impl App {
             Payload::TaskComplete(complete) => completed(device, complete, envelope.payload())?,
             Payload::TaskFail(fail) => failed(device, fail)?,
             Payload::TaskCancelled(cancelled) => stopped(device, cancelled)?,
+            Payload::TaskAwaitApproval(ask) => {
+                let attempt = self.own(device, &envelope).await?;
+                let now = self.environment.now();
+                let applied = self
+                    .runs
+                    .await_approval(&device.tenant, attempt.id(), ask, now)
+                    .await?;
+                if applied == Applied::Committed
+                    && let Some(run) = attempt.run()
+                {
+                    self.live.changed(&device.tenant, run);
+                }
+                return Ok(Received::Report(applied));
+            }
+            Payload::TaskApprovalResolved(resolved) => {
+                let attempt = self.own(device, &envelope).await?;
+                let approval_id = ApprovalId::new(resolved.approval_id.as_str())
+                    .map_err(|_| RefusalReason::PayloadInvalid)?;
+                let verdict = match resolved.decision {
+                    ApprovalDecision::Approve => ApprovalVerdict::Approve,
+                    ApprovalDecision::Reject => ApprovalVerdict::Reject { reason: None },
+                };
+                let now = self.environment.now();
+                let applied = self
+                    .runs
+                    .resolve_approval_local(&device.tenant, attempt.id(), approval_id, verdict, now)
+                    .await?;
+                if applied == Applied::Committed
+                    && let Some(run) = attempt.run()
+                {
+                    self.live.changed(&device.tenant, run);
+                }
+                return Ok(Received::Report(applied));
+            }
             // Nothing decides yet who may send these. The client stops sending a type that got
             // this answer, and keeps its work.
-            Payload::TaskAwaitApproval(_)
-            | Payload::TaskApprovalResolved(_)
-            | Payload::TaskSteerRefused(_)
+            Payload::TaskSteerRefused(_)
             | Payload::AgentEgressReliable(_)
             | Payload::AgentMessageDraft(_)
             | Payload::AgentMessagePublish(_)

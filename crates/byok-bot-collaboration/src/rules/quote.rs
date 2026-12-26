@@ -111,6 +111,7 @@ pub(super) fn forward(
     bot: &Bot,
     thread: &Thread,
     new: TurnId,
+    audience: super::channel::Audience,
     what: Forwarded<'_>,
     note: Option<String>,
     now: u64,
@@ -123,6 +124,8 @@ pub(super) fn forward(
         id: new,
         lane: Lane::Foreground,
         authority: quote.authority,
+        audience,
+        work_class: super::work::WorkClass::Required,
         source: Source::Forward { quote, note },
         joins_until: None,
     };

@@ -11,6 +11,7 @@
 mod release;
 mod service;
 mod session;
+mod subagent;
 mod tools;
 
 use crate::Driver;
@@ -19,9 +20,10 @@ use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use byok_runtime::{
-    Control, ControlError, Descriptor, DiscoveredModel, Event, Found, Launch, OpenError, Provider,
-    ProviderAccess, ProviderKey, ProviderPreset, ProviderRoute, Runtime, SearchKeys, Session,
-    SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
+    Control, ControlError, Descriptor, DiscoveredModel, Event, Found, Launch, OpenError,
+    PrepareInput, PreparedOutput, Provider, ProviderAccess, ProviderKey, ProviderPreset,
+    ProviderRoute, Runtime, SearchCapability, SearchCostClass, SearchFallback, SearchKeys,
+    SearchRoute, Session, SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,16 +34,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fmt, fs, io};
+use subagent::{SubagentConfig, SubagentRunner};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tools::{HostTools, PiTools};
 use uuid::Uuid;
 
 /// How long pi may take to end by itself.
 const EXIT_WITHIN: Duration = Duration::from_secs(2);
+/// Shorter natural-exit grace for the parent when subagents are active so concurrent forced
+/// reaping of parent + subagents + bash trees keeps ample headroom inside `CLOSE_WITHIN`.
+const EXIT_WITH_SUBAGENTS_WITHIN: Duration = Duration::from_secs(1);
 const END_WITHIN: Duration = Duration::from_millis(1500);
 /// How long a session may take to end, with pi and every tool. The rest of the time that the device
 /// waits is for the end of this process.
@@ -52,6 +58,8 @@ const DISCOVERY_WITHIN: Duration = Duration::from_secs(30);
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound enforced by pi-runtime on the startup search credential JSON payload.
 const MAX_SEARCH_CREDENTIAL_BYTES: usize = 65_536;
+/// Matches `pi-runtime`'s `MAX_EXTERNAL_TOOL_TIMEOUT_MS` (`external.rs`).
+const PI_MAX_EXTERNAL_TOOL_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 const _: () = {
     assert!(EXIT_WITHIN.as_millis() + END_WITHIN.as_millis() < CLOSE_WITHIN.as_millis());
     assert!(CLOSE_WITHIN.as_millis() < pipe::CLOSE_WITHIN.as_millis());
@@ -115,6 +123,16 @@ fn descriptor() -> Descriptor {
         images: true,
         skills: true,
         search: true,
+        search_capability: Some(SearchCapability {
+            native_search: false,
+            tool_channel: true,
+            domain_filter: true,
+            time_filter: true,
+            verifiable_citations: true,
+            cost_class: SearchCostClass::Unknown,
+        }),
+        accounts: None,
+        prepare_input: true,
     }
 }
 
@@ -128,6 +146,14 @@ struct Pi {
 /// The directory of the session. pi makes a new session of an id that it does not know, so the
 /// directory proves that there is one to resume.
 fn directory(launch: &Launch) -> Result<(SessionRef, PathBuf), OpenError> {
+    if let Some(prepared) = &launch.prepared {
+        if launch.resume.is_some() {
+            return Err(failed("prepared launch cannot resume an existing session"));
+        }
+        let directory = check_prepared_session(&launch.state, &prepared.session_id)?;
+        fs::create_dir(&directory).map_err(failed)?;
+        return Ok((SessionRef(prepared.session_id.clone()), directory));
+    }
     let Some(session) = launch.resume.clone() else {
         let id = Uuid::new_v4().to_string();
         let directory = launch.state.join(&id);
@@ -142,6 +168,25 @@ fn directory(launch: &Launch) -> Result<(SessionRef, PathBuf), OpenError> {
         return Err(OpenError::NotResumable(reason));
     }
     Ok((session, directory))
+}
+
+fn check_canonical_uuid(id: &str) -> Result<(), OpenError> {
+    if Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id) {
+        Ok(())
+    } else {
+        Err(failed("prepared session id must be a canonical UUID"))
+    }
+}
+
+fn check_prepared_session(state: &Path, session_id: &str) -> Result<PathBuf, OpenError> {
+    check_canonical_uuid(session_id)?;
+    let directory = state.join(session_id);
+    if directory.exists() {
+        return Err(failed(format!(
+            "prepared session {session_id} already exists"
+        )));
+    }
+    Ok(directory)
 }
 
 /// What a session keeps for as long as it lives. The tools are in the very words of its first launch:
@@ -237,6 +282,16 @@ struct RemoveFileGuard(PathBuf);
 impl Drop for RemoveFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(feature = "testing")]
+struct RemoveDirGuard(PathBuf);
+
+#[cfg(feature = "testing")]
+impl Drop for RemoveDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -496,6 +551,7 @@ fn root(
     directory: &Path,
     mut config: Value,
     skills: &[Value],
+    env: BTreeMap<OsString, OsString>,
 ) -> Result<Root, OpenError> {
     let path = directory.to_str();
     let path = path.ok_or_else(|| failed("the path of the session is not Unicode"))?;
@@ -524,28 +580,30 @@ fn root(
     Ok(Root {
         program,
         args,
-        env: launch.env.clone(),
+        env,
         cwd: launch.cwd.clone(),
     })
 }
 
 /// The model service of `launch`, and the start of what pi reads about it.
-fn configured(launch: &Launch) -> Result<(Provider, Value), OpenError> {
+/// Returns `(provider, base_config_without_search, parent_config)`.
+fn configured(launch: &Launch) -> Result<(Provider, Value, Value), OpenError> {
     let provider = launch.provider.clone();
     let provider = provider.ok_or_else(|| OpenError::Missing("provider".into()))?;
-    let mut config = service::config(&provider, launch.provider_key.as_ref())?;
+    let mut base = service::config(&provider, launch.provider_key.as_ref())?;
     if launch.images {
-        config["inputModalities"] = json!(["text", "image"]);
+        base["inputModalities"] = json!(["text", "image"]);
     }
+    let mut parent = base.clone();
     if let Some(search) = &launch.search {
-        config["search"] = service::search_config(
+        parent["search"] = service::search_config(
             &provider,
             launch.provider_key.as_ref(),
             search,
             &launch.search_keys,
         )?;
     }
-    Ok((provider, config))
+    Ok((provider, base, parent))
 }
 
 #[async_trait]
@@ -561,7 +619,12 @@ impl Runtime for Pi {
             let (executable, release) = program(&launch, pin)?;
             crate::skills::validate(&launch)?;
             // Before anybody claims the task.
-            if launch.resume.is_some() {
+            if let Some(prepared) = &launch.prepared {
+                if launch.resume.is_some() {
+                    return Err(failed("prepared launch cannot resume an existing session"));
+                }
+                check_prepared_session(&launch.state, &prepared.session_id)?;
+            } else if launch.resume.is_some() {
                 directory(&launch)?;
             }
             Ok::<_, OpenError>(Found {
@@ -572,8 +635,191 @@ impl Runtime for Pi {
         found.await.map_err(failed)?
     }
 
+    async fn prepare(&self, input: PrepareInput) -> Result<PreparedOutput, OpenError> {
+        if !input.cwd.is_absolute() {
+            return Err(failed("the working directory must be absolute"));
+        }
+        if !input.scratch.is_absolute() {
+            return Err(failed("the scratch directory must be absolute"));
+        }
+        check_canonical_uuid(&input.session_id)?;
+        let mut config = service::config(&input.provider, None)?;
+        if input.images {
+            config["inputModalities"] = json!(["text", "image"]);
+        }
+        if let Some(instructions) = &input.instructions {
+            config["systemPrompt"] = instructions.as_str().into();
+        }
+        let session_dir = input
+            .scratch
+            .join(format!("pi-prepare-session-{}", input.session_id));
+        let session_dir_text = session_dir
+            .to_str()
+            .ok_or_else(|| failed("the path of the session is not Unicode"))?;
+        config["sessionDir"] = session_dir_text.into();
+        config["sessionId"] = input.session_id.as_str().into();
+
+        let pin = self.pin;
+        let executable_opt = input.executable.clone();
+        let (executable, release) =
+            spawn_blocking(move || verify_program(executable_opt.as_deref(), pin))
+                .await
+                .map_err(failed)??;
+        let (runtime_version, runtime_commit) = match release {
+            Some(pinned) => (pinned.version.clone(), pinned.commit.clone()),
+            #[cfg(feature = "testing")]
+            None => {
+                probe_ready_build(&executable, &input.scratch, &input.env, self.trees.clone())
+                    .await?
+            }
+            #[cfg(not(feature = "testing"))]
+            None => unreachable!("release pin is always present without testing feature"),
+        };
+
+        let host = HostTools::connect(&input.mcp_servers)
+            .await
+            .map_err(OpenError::Failed)?;
+        let (cwd, scratch, env, trees, hide_built_in) = (
+            input.cwd.clone(),
+            input.scratch.clone(),
+            input.env.clone(),
+            self.trees.clone(),
+            input.hide_built_in_tools,
+        );
+        let (defs, tool_names) = spawn_blocking(move || {
+            let built_in = Tools::for_prepare(&cwd, &scratch, &env, trees)
+                .map_err(|error| failed(format!("the file tools: {error}")))?;
+            let tools = PiTools::parent(false, !hide_built_in, built_in, host, None);
+            let defs = session::finalize_definitions(
+                &tools,
+                tools.definitions(),
+                PI_MAX_EXTERNAL_TOOL_TIMEOUT_MS,
+            );
+            let names: Vec<String> = defs
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect();
+            Ok::<_, OpenError>((defs, names))
+        })
+        .await
+        .map_err(failed)??;
+        let tool_definitions_json = defs.to_string();
+
+        let config_file = input
+            .scratch
+            .join(format!("pi-prepare-{}.json", Uuid::new_v4()));
+        let write_path = config_file.clone();
+        let config_text = config.to_string();
+        spawn_blocking(move || fs::write(&write_path, config_text))
+            .await
+            .map_err(failed)?
+            .map_err(failed)?;
+        let _cleanup = RemoveFileGuard(config_file.clone());
+
+        let mut payload = json!({
+            "tools": defs,
+            "message": input.prompt,
+        });
+        if !input.history.is_empty() {
+            payload["history"] = json!(input.history);
+        }
+        let payload_line = format!("{payload}\n");
+        let root = Root {
+            program: executable,
+            args: vec![
+                OsString::from("--mode"),
+                OsString::from("prepare"),
+                OsString::from("--host-config"),
+                config_file.into(),
+            ],
+            env: input.env,
+            cwd: input.cwd,
+        };
+        let trees = self.trees.clone();
+        let (tree, pipes) = spawn_blocking(move || {
+            trees.spawn(root).map_err(|error| match error {
+                SpawnError::Start(error) => {
+                    unavailable(UnavailableCause::NotExecutable, &error.to_string())
+                }
+                SpawnError::Own(_) => failed(error),
+            })
+        })
+        .await
+        .map_err(failed)??;
+        let tree = Tree::new(tree);
+        let Pipes {
+            stdin,
+            stdout,
+            stderr,
+        } = pipes;
+        let last_words = drain_stderr(stderr);
+        let exchange = async {
+            let broken = |error: io::Error| error.to_string();
+            let mut stdin = ChildStdin::from_std(stdin).map_err(broken)?;
+            let mut stdout = BufReader::new(ChildStdout::from_std(stdout).map_err(broken)?);
+            stdin
+                .write_all(payload_line.as_bytes())
+                .await
+                .map_err(broken)?;
+            stdin.flush().await.map_err(broken)?;
+            drop(stdin);
+            let frame = until_bounded(&mut stdout, "prepared_request", MAX_CATALOG_BYTES).await?;
+            let _ = timeout(EXIT_WITHIN, drain_eof(&mut stdout)).await;
+            Ok::<Value, String>(frame)
+        };
+        let result = match timeout(DISCOVERY_WITHIN, exchange).await {
+            Ok(result) => result,
+            Err(_) => Err("pi prepare request timed out".into()),
+        };
+        tree.end().await?;
+        let frame = match result {
+            Ok(frame) => frame,
+            Err(reason) => {
+                let last_words = last_words.await.unwrap_or_default();
+                return if last_words.is_empty() {
+                    Err(failed(reason))
+                } else {
+                    Err(failed(format!("{reason}: {last_words}")))
+                };
+            }
+        };
+        let expected_contract =
+            release.map_or(release::CONTRACT_VERSION, |pin| pin.contract_version);
+        if frame["protocol"] != "rpi"
+            || frame["version"] != 1
+            || frame["contractVersion"] != expected_contract
+        {
+            return Err(failed(format!(
+                "unexpected prepared_request header: {frame}"
+            )));
+        }
+        let body_sha256 = frame["bodySha256"]
+            .as_str()
+            .filter(|s| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or_else(|| failed("invalid bodySha256 in prepared_request"))?
+            .to_owned();
+        let body_bytes = frame["bodyBytes"]
+            .as_u64()
+            .ok_or_else(|| failed("invalid bodyBytes in prepared_request"))?;
+        Ok(PreparedOutput {
+            runtime_name: "pi-runtime".into(),
+            runtime_version,
+            runtime_commit,
+            body_sha256,
+            body_bytes,
+            tool_definitions_json,
+            tool_names,
+        })
+    }
+
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
-        let (provider, config) = configured(&launch)?;
+        let (provider, base_config, config) = configured(&launch)?;
         if let Some(search) = &launch.search {
             service::check_search_keys(search, &launch.search_keys)?;
         }
@@ -587,11 +833,53 @@ impl Runtime for Pi {
         let spawned = spawn_blocking(move || {
             let built_in = Tools::open(&start, trees.clone());
             let built_in = built_in.map_err(|error| failed(format!("the file tools: {error}")))?;
-            let tools = PiTools {
-                read_only: start.read_only,
+            let scrubbed_env = built_in.env().clone();
+            let subagent_runner = SubagentRunner::new(SubagentConfig {
+                executable: executable.clone(),
+                pin,
+                release,
+                trees: trees.clone(),
+                base_config,
+                protocol: Some(provider.protocol),
+                provider_key: start.provider_key.clone(),
+                search_keys: start.search_keys.clone(),
+                mcp_servers: start.mcp_servers.clone(),
+                gate: start.tool_gate.clone(),
+                parent_read_only: start.read_only,
+                parent_tools: built_in.clone_handle(),
+                parent_host: host.clone(),
+            });
+            let include_built_in = start
+                .prepared
+                .as_ref()
+                .is_none_or(|prepared| !prepared.hide_built_in_tools);
+            let mut tools = PiTools::parent(
+                start.read_only,
+                include_built_in,
                 built_in,
                 host,
-            };
+                include_built_in.then_some(subagent_runner),
+            );
+            if matches!(
+                start.search.as_ref().map(|search| &search.route),
+                Some(SearchRoute::Auto {
+                    fallback: SearchFallback::Host,
+                    ..
+                })
+            ) && let Some(codex_home) = start
+                .env
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("CODEX_HOME"))
+                .map(|(_, value)| PathBuf::from(value))
+                .filter(|path| path.is_absolute())
+            {
+                tools = tools.with_host_search(crate::search::DelegatedSearchConfig::new(
+                    codex_home,
+                    start.cwd.clone(),
+                    true,
+                    false,
+                ));
+            }
             let (session, directory) = directory(&start)?;
             let skills = crate::skills::for_pi(&start)?;
             let search = config.get("search").cloned().unwrap_or(Value::Null);
@@ -603,7 +891,15 @@ impl Runtime for Pi {
                 tools.definitions(),
                 &skills,
             )?;
-            let root = root(&start, executable, &session.0, &directory, config, &skills)?;
+            let root = root(
+                &start,
+                executable,
+                &session.0,
+                &directory,
+                config,
+                &skills,
+                scrubbed_env,
+            )?;
             let (tree, pipes) = trees.spawn(root).map_err(|error| match error {
                 SpawnError::Start(error) => {
                     unavailable(UnavailableCause::NotExecutable, &error.to_string())
@@ -613,7 +909,7 @@ impl Runtime for Pi {
             Ok::<_, OpenError>((session, tools, definitions, tree, pipes))
         });
         let (session, tools, definitions, tree, pipes) = spawned.await.map_err(failed)??;
-        let tree = Tree(Arc::new(Mutex::new(tree)));
+        let tree = Tree::new(tree);
         let (connected, last_words) =
             connect(pipes, &session, release, launch, tools, definitions).await;
         match connected {
@@ -639,15 +935,26 @@ fn failed(error: impl fmt::Display) -> OpenError {
 }
 
 /// Its calls block, so they run on threads that may.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Tree(Arc<Mutex<OwnedTree>>);
 
 impl Tree {
+    fn new(tree: OwnedTree) -> Self {
+        Self(Arc::new(Mutex::new(tree)))
+    }
+
     async fn end(&self) -> Result<(), StillRunning> {
+        self.end_by(std::time::Instant::now() + END_WITHIN).await
+    }
+
+    async fn end_by(&self, deadline: std::time::Instant) -> Result<(), StillRunning> {
         let tree = self.0.clone();
         let end = move || {
             let mut tree = tree.lock().unwrap_or_else(PoisonError::into_inner);
-            tree.end(END_WITHIN)
+            // Compute the remaining budget AFTER acquiring the mutex so contention with an
+            // in-flight teardown call never overshoots the shared close deadline.
+            let within = deadline.saturating_duration_since(std::time::Instant::now());
+            tree.end(within)
         };
         match spawn_blocking(end).await {
             Ok(Ok(())) => Ok(()),
@@ -759,13 +1066,120 @@ async fn connect(
         }
         let ready = until(&mut stdout, "ready").await?;
         release::verify_ready(&ready, session, release)?;
+        let prepared_history = launch
+            .prepared
+            .as_ref()
+            .map(|prepared| prepared.history.clone())
+            .filter(|history| !history.is_empty());
         let (link, events) = Link::start(stdin, stdout, &ready, launch, tools, definitions);
         match link.prepare().await {
-            Ok(()) => Ok((link, events)),
+            Ok(()) => {
+                if let Some(history) = prepared_history
+                    && let Err(refused) = link.seed_history(&history).await
+                {
+                    return Err(link.reason(&refused));
+                }
+                Ok((link, events))
+            }
             Err(refused) => Err(link.reason(&refused)),
         }
     };
     (connected.await, last_words)
+}
+
+#[cfg(feature = "testing")]
+async fn probe_ready_build(
+    executable: &Path,
+    scratch: &Path,
+    env: &BTreeMap<OsString, OsString>,
+    trees: Arc<ProcessTrees>,
+) -> Result<(String, String), OpenError> {
+    let dir = scratch.join(format!("pi-build-probe-{}", Uuid::new_v4()));
+    let state_dir = dir.join("state");
+    let config_file = dir.join("pi.json");
+    let make_dir = state_dir.clone();
+    let write_cfg = config_file.clone();
+    let session_id = Uuid::new_v4().to_string();
+    let session_dir_text = state_dir
+        .to_str()
+        .ok_or_else(|| failed("the path of the probe session is not Unicode"))?
+        .to_owned();
+    let config = json!({
+        "provider": "custom",
+        "api": "openai-completions",
+        "baseUrl": "http://127.0.0.1:1/v1",
+        "local": true,
+        "useSystemProxy": false,
+        "model": "probe",
+        "contextWindow": 1024,
+        "maxTokens": 64,
+        "sessionDir": session_dir_text,
+        "sessionId": session_id,
+    });
+    spawn_blocking(move || {
+        fs::create_dir_all(&make_dir)?;
+        fs::write(&write_cfg, config.to_string())
+    })
+    .await
+    .map_err(failed)?
+    .map_err(failed)?;
+    let _cleanup = RemoveDirGuard(dir.clone());
+    let root = Root {
+        program: executable.to_path_buf(),
+        args: vec![
+            OsString::from("--mode"),
+            OsString::from("rpc"),
+            OsString::from("--host-config"),
+            config_file.into(),
+        ],
+        env: env.clone(),
+        cwd: dir,
+    };
+    let (tree, pipes) = spawn_blocking(move || {
+        trees.spawn(root).map_err(|error| match error {
+            SpawnError::Start(error) => {
+                unavailable(UnavailableCause::NotExecutable, &error.to_string())
+            }
+            SpawnError::Own(_) => failed(error),
+        })
+    })
+    .await
+    .map_err(failed)??;
+    let tree = Tree::new(tree);
+    let Pipes {
+        stdin,
+        stdout,
+        stderr,
+    } = pipes;
+    let _stderr = drain_stderr(stderr);
+    let exchange = async {
+        let broken = |error: io::Error| error.to_string();
+        let stdin = ChildStdin::from_std(stdin).map_err(broken)?;
+        let mut stdout = BufReader::new(ChildStdout::from_std(stdout).map_err(broken)?);
+        let ready = until_bounded(&mut stdout, "ready", MAX_CATALOG_BYTES).await?;
+        drop(stdin);
+        let _ = timeout(EXIT_WITHIN, drain_eof(&mut stdout)).await;
+        Ok::<Value, String>(ready)
+    };
+    let ready = timeout(DISCOVERY_WITHIN, exchange).await;
+    tree.end().await?;
+    let ready = ready
+        .map_err(|_| failed("pi build probe timed out"))?
+        .map_err(failed)?;
+    let version = ready["build"]["version"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("0.0.0")
+        .to_owned();
+    let commit = ready["build"]["commit"]
+        .as_str()
+        .filter(|s| {
+            s.len() == 40
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .map_or_else(|| "0".repeat(40), str::to_owned);
+    Ok((version, commit))
 }
 
 async fn until(stdout: &mut BufReader<ChildStdout>, kind: &str) -> Result<Value, String> {
@@ -875,19 +1289,87 @@ impl Control for PiControl {
     }
 
     async fn close(&self) -> Result<(), StillRunning> {
+        let deadline = Instant::now() + CLOSE_WITHIN;
+        let os_deadline = std::time::Instant::now() + CLOSE_WITHIN;
         self.link.close();
-        let pi = async {
-            let _ = timeout(EXIT_WITHIN, self.link.ended()).await;
-            self.tree.end().await?;
-            // What pi wrote last is still in the pipe. Whoever holds that open still runs.
-            self.link.ended().await;
-            Ok(())
+        let runner = self.link.subagent_runner().cloned();
+        let has_subagents = runner
+            .as_ref()
+            .is_some_and(|runner| runner.has_active_or_spawning());
+        let grace = if has_subagents {
+            EXIT_WITH_SUBAGENTS_WITHIN
+        } else {
+            EXIT_WITHIN
         };
-        let both = async {
-            let (pi, tools) = tokio::join!(pi, self.link.end_tools(CLOSE_WITHIN));
-            pi.and(tools)
+
+        let all = async {
+            // Stage 1: give the parent pi a brief grace period to exit cleanly on stdin EOF while
+            // active subagents also receive EOF and begin their own teardown in parallel.
+            let _ = timeout(grace, self.link.ended()).await;
+
+            // Stage 2: reap the parent pi tree, every active/unreaped subagent tree + subagent
+            // bash trees, and the parent's bash trees CONCURRENTLY inside the shared `CLOSE_WITHIN`
+            // budget so Linux contested orphans resolve with all trees `ending == true`.
+            let rest = deadline.saturating_duration_since(Instant::now());
+            let pi = async {
+                self.tree.end_by(os_deadline).await?;
+                // What pi wrote last is still in the pipe. Whoever holds that open still runs.
+                self.link.ended().await;
+                Ok::<(), StillRunning>(())
+            };
+            let subagents = async {
+                match &runner {
+                    Some(runner) => runner.close(deadline, os_deadline).await,
+                    None => Ok(()),
+                }
+            };
+            let tools = self.link.end_tools(rest);
+            let (pi_res, sub_res, tools_res) = tokio::join!(pi, subagents, tools);
+
+            // Stage 3: once `self.link.idle()` has settled, retry ALL unproven sides concurrently
+            // if any tree/tool failed (for example a Linux contested orphan while another tree was
+            // finishing spawn or adopting leftovers) or if leftovers/subagents remain. Never
+            // discard non-retriable Stage 2 errors.
+            let non_retriable_sub = match &sub_res {
+                Err(err) if !err.retriable => Some(err.error.clone()),
+                _ => None,
+            };
+            let need_sweep = pi_res.is_err()
+                || sub_res.is_err()
+                || tools_res.is_err()
+                || self.link.has_tool_leftovers()
+                || runner
+                    .as_ref()
+                    .is_some_and(|runner| runner.has_active_or_spawning());
+            if !need_sweep {
+                return Ok(());
+            }
+
+            let final_pi = async {
+                if pi_res.is_ok() {
+                    return Ok(());
+                }
+                self.tree.end_by(os_deadline).await?;
+                self.link.ended().await;
+                Ok(())
+            };
+            let final_sub = async {
+                match &runner {
+                    Some(runner) => runner.close(deadline, os_deadline).await,
+                    None => Ok(()),
+                }
+            };
+            let rest = deadline.saturating_duration_since(Instant::now());
+            let final_tools = self.link.end_tools(rest);
+            let (final_pi, final_sub, final_tools) = tokio::join!(final_pi, final_sub, final_tools);
+            if let Some(err) = non_retriable_sub {
+                return Err(err);
+            }
+            final_pi
+                .and(final_sub.map_err(|err| err.error))
+                .and(final_tools)
         };
-        let ended = timeout(CLOSE_WITHIN, both).await;
+        let ended = timeout(CLOSE_WITHIN, all).await;
         ended.unwrap_or_else(|_| Err(StillRunning("the session did not end in time".into())))
     }
 }

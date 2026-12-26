@@ -174,6 +174,7 @@ impl World {
             routine: false,
             title: Title::new("Work").unwrap(),
             provider: None,
+            availability: ProviderAvailability::Available,
         };
         let Ok(Decision::Commit { rows, .. }) = decide(open, NOW) else {
             panic!()
@@ -208,6 +209,8 @@ impl World {
             new: turn(&format!("t{}", self.turns.len())),
             request: "event".into(),
             authority,
+            audience: Audience::DirectOwner,
+            work_class: WorkClass::Maintenance,
         };
         self.after(&Move::Reopen, decide(command, NOW).unwrap())
     }
@@ -374,6 +377,7 @@ impl World {
                     note: None,
                     asks,
                     deeds: Vec::new(),
+                    working_state: None,
                 },
                 session: None,
                 used: None,
@@ -520,6 +524,7 @@ impl World {
             match row {
                 Row::Bot(bot) => next.bot = bot,
                 Row::Thread(thread) => next.thread = thread,
+                Row::WorkingState(_) => {}
                 Row::Turn(turn) => {
                     self.check_follow_up(step, &turn);
                     assert_eq!(next.turns.insert(turn.id.clone(), turn), None, "{step:?}");
@@ -900,6 +905,7 @@ fn a_default_answer_waits_its_turn_in_the_main_thread_until_the_owner_writes() {
         joinable: None,
         new: turn("t4"),
         sender: "owner".into(),
+        audience: Audience::DirectOwner,
         message: serde_json::from_value(message).unwrap(),
         coalesce: None,
     };
@@ -1252,6 +1258,8 @@ fn an_open_ask_keeps_a_place_for_its_answer() {
             new: turn(&id),
             request: "event".into(),
             authority: Authority::Bot,
+            audience: Audience::DirectOwner,
+            work_class: WorkClass::Maintenance,
         };
         let decision = decide(command, NOW)?;
         world = world.after(&Move::Reopen, decision);

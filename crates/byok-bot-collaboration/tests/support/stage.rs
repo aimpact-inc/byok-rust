@@ -12,7 +12,7 @@ use byok_bot_collaboration::routine::Routines;
 use byok_bot_collaboration::rules::{
     Account, Coalesce, Ending, Limits, Message, Reply, Thread, Title, Turn,
 };
-use byok_bot_collaboration::store::{Bots, Request};
+use byok_bot_collaboration::store::{Bots, Ended, LeadAnswer, Request};
 use byok_bot_collaboration::turns::{
     Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
 };
@@ -53,10 +53,19 @@ fn device() -> InstallationId {
     InstallationId::new("device").unwrap()
 }
 
-struct Fixed;
+type LeadPolicy = Arc<dyn Fn(&Turn) -> LeadAnswer + Send + Sync>;
+struct Fixed(LeadPolicy);
 
 #[async_trait]
 impl Product for Fixed {
+    async fn lead_answer(
+        &self,
+        ended: Ended<'_>,
+        _made: &[byok_bot_collaboration::rules::Row],
+    ) -> Result<LeadAnswer, StoreError> {
+        Ok((self.0)(ended.turn))
+    }
+
     async fn place(&self, _: &TenantId, _: &Thread) -> Result<Placed, StoreError> {
         let offer = offer("", "model", "policy");
         Ok(Placed::At(Box::new(Place {
@@ -68,6 +77,7 @@ impl Product for Fixed {
             can_resume: true,
             target: offer.terms().target.clone(),
             toolsets: None,
+            skills: None,
             tools_version: "1".into(),
             actions: Vec::new(),
             egress: offer.terms().egress_policy.clone().unwrap(),
@@ -125,6 +135,7 @@ impl Environment for Clock {
 }
 
 pub struct Stage {
+    pub lead_policy: LeadPolicy,
     dir: PathBuf,
     /// Until the end of the test, in the process that made it.
     _made: Option<TempDir>,
@@ -170,6 +181,7 @@ impl Stage {
     /// What another process made here.
     pub fn at(dir: &Path, channel: Arc<dyn Channel>, now: u64) -> Self {
         Self {
+            lead_policy: Arc::new(|_| LeadAnswer::Publish(Vec::new())),
             dir: dir.into(),
             _made: None,
             clock: Clock(Arc::new(AtomicU64::new(now))),
@@ -221,7 +233,7 @@ impl Stage {
             blobs: Arc::new(NoBlobs),
             registry: Arc::new(registry),
             environment: Arc::new(self.clock.clone()),
-            product: Arc::new(Fixed),
+            product: Arc::new(Fixed(self.lead_policy.clone())),
             keep: Keep::DEFAULT,
         })
     }

@@ -339,6 +339,7 @@ impl Admission for Anybody {
             message: None,
             memory: None,
             time_limit: None,
+            prepared_pin: None,
         })
     }
 }

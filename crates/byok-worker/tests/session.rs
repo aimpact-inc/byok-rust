@@ -720,6 +720,7 @@ impl RawWorker {
             skills: Vec::new(),
             search: None,
             search_keys: false,
+            prepared: None,
             provider_key,
         };
         self.write(&ToWorker::Launch(Box::new(launch))).await;

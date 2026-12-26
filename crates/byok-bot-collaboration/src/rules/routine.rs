@@ -1,6 +1,7 @@
 //! Work that a Bot starts by itself at planned times.
 
 use super::deed::Doing;
+use super::work::WorkClass;
 use super::{Authority, Mode, Origin, Refusal, Thread, Title, WhyNot};
 use crate::{BotId, ThreadId, TurnId};
 use byok_host::schedule::Schedule;
@@ -24,6 +25,9 @@ pub struct Routine {
     pub prompt: Prompt,
     /// The lowest of all whose words the prompt and the times are.
     pub authority: Authority,
+    /// Elasticity class for turns started by this routine (defaults to `Maintenance`, never `Required`).
+    #[serde(default = "WorkClass::maintenance")]
+    pub work_class: WorkClass,
     /// When it starts next. `None` when it is paused or has ended.
     pub next: Option<u64>,
     /// The latest time that has passed.
@@ -171,6 +175,7 @@ impl Routine {
         schedule: Schedule,
         prompt: Prompt,
         authority: Authority,
+        work_class: WorkClass,
         now: u64,
     ) -> Self {
         Self {
@@ -182,6 +187,7 @@ impl Routine {
             schedule,
             prompt,
             authority,
+            work_class,
             last: None,
         }
     }
@@ -299,6 +305,7 @@ impl Doing<'_> {
             schedule.clone(),
             prompt.clone(),
             turn.authority,
+            WorkClass::Maintenance,
             self.now,
         );
         let (origin, title) = (Origin::Routine, prompt.title());

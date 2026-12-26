@@ -31,7 +31,7 @@ mod edit;
 mod files;
 mod image;
 mod read;
-mod text;
+pub(crate) mod text;
 mod todo;
 mod web_fetch;
 mod write;
@@ -46,7 +46,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::future::{Future, pending};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -216,11 +216,11 @@ struct Session {
     runs_commands: bool,
     /// For the output of commands that is too long for an answer.
     scratch: PathBuf,
-    files: Files,
-    env: BTreeMap<OsString, OsString>,
+    files: Arc<Files>,
+    env: Arc<BTreeMap<OsString, OsString>>,
     trees: Arc<ProcessTrees>,
     /// One change at a time, so that no call replaces what another one has just written.
-    changes: Mutex<()>,
+    changes: Arc<Mutex<()>>,
     /// Session-scoped task list for the built-in `todo` tool.
     todos: Mutex<todo::TodoStore>,
     calls: watch::Sender<Calls>,
@@ -283,8 +283,13 @@ impl Tools {
         };
         let limit = limit.as_ref().map(|(by, roots)| (*by, &**roots));
         let key = launch.provider_key.iter().map(|key| key.expose());
+        let search = launch.search_keys.secrets();
         let servers = launch.mcp_servers.iter().map(|server| &*server.url);
-        let secrets: Vec<&str> = key.chain(servers).filter(|s| !s.is_empty()).collect();
+        let secrets: Vec<&str> = key
+            .chain(search)
+            .chain(servers)
+            .filter(|s| !s.is_empty())
+            .collect();
         let env = launch
             .env
             .iter()
@@ -299,17 +304,102 @@ impl Tools {
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
         Ok(Self(Arc::new(Session {
-            files: Files::new(cwd.clone(), &launch.env, limit)?,
+            files: Arc::new(Files::new(cwd.clone(), &launch.env, limit)?),
             cwd,
             runs_commands: may_do_all,
             scratch,
-            env,
+            env: Arc::new(env),
             trees,
-            changes: Mutex::default(),
+            changes: Arc::default(),
             todos: Mutex::default(),
             calls: watch::Sender::default(),
             leftovers: Mutex::default(),
         })))
+    }
+
+    /// Builds a read-only handle solely for inspecting tool definitions during offline input
+    /// preparation (`ADR-0015`), never enabling command execution or carrying credentials.
+    pub(crate) fn for_prepare(
+        cwd: &Path,
+        scratch: &Path,
+        env: &BTreeMap<OsString, OsString>,
+        trees: Arc<ProcessTrees>,
+    ) -> io::Result<Self> {
+        let cwd = std::path::absolute(cwd)?;
+        let scratch = std::path::absolute(scratch)?;
+        let roots = vec![FileRoot {
+            path: cwd.clone(),
+            writable: true,
+        }];
+        Ok(Self(Arc::new(Session {
+            files: Arc::new(Files::new(cwd.clone(), env, Some((By::User, &roots)))?),
+            cwd,
+            runs_commands: false,
+            scratch,
+            env: Arc::new(BTreeMap::new()),
+            trees,
+            changes: Arc::default(),
+            todos: Mutex::default(),
+            calls: watch::Sender::default(),
+            leftovers: Mutex::default(),
+        })))
+    }
+
+    /// Shares workspace, file scope, write serialization, command policy, scrubbed env and process
+    /// trees with a subagent while giving it an independent call lifecycle and leftover pool so
+    /// closing one subagent never closes its parent or siblings.
+    pub(crate) fn for_subagent(&self) -> Self {
+        Self(Arc::new(Session {
+            cwd: self.0.cwd.clone(),
+            runs_commands: self.0.runs_commands,
+            scratch: self.0.scratch.clone(),
+            files: self.0.files.clone(),
+            env: self.0.env.clone(),
+            trees: self.0.trees.clone(),
+            changes: self.0.changes.clone(),
+            todos: Mutex::default(),
+            calls: watch::Sender::default(),
+            leftovers: Mutex::default(),
+        }))
+    }
+
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    /// Moves any background command trees that could not be reaped during a subagent's teardown
+    /// (for example a Linux contested orphan while sibling trees still run) into this parent
+    /// session so `PiControl::close` reaps all trees concurrently.
+    pub(crate) fn adopt_leftovers(&self, from: &Self) {
+        let mut drained = Vec::new();
+        std::mem::swap(&mut *lock(&from.0.leftovers), &mut drained);
+        if !drained.is_empty() {
+            lock(&self.0.leftovers).extend(drained);
+        }
+    }
+
+    pub(crate) fn stop_calls(&self) {
+        self.0.calls.send_modify(|calls| calls.closed = true);
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.0.calls.borrow().running == 0
+    }
+
+    pub(crate) fn has_leftovers(&self) -> bool {
+        !lock(&self.0.leftovers).is_empty()
+    }
+
+    pub(crate) fn env(&self) -> &BTreeMap<OsString, OsString> {
+        &self.0.env
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.0.cwd
+    }
+
+    pub(crate) fn scratch(&self) -> &Path {
+        &self.0.scratch
     }
 
     /// Runs a tool to its end. As soon as `cancelled` is ready, or when the returned future is
@@ -386,6 +476,11 @@ impl Tools {
             !calls.closed
         });
         began.then(|| Running(self.0.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_call(&self) -> Option<impl Drop> {
+        self.begin()
     }
 
     /// Stops every call and refuses new ones. `Ok` proves that everything has ended that the

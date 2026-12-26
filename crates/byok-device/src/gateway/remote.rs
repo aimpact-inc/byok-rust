@@ -6,8 +6,9 @@
 //! bounded response size and timeouts, and deterministic disconnect/cancellation.
 //!
 //! Security invariants:
-//! - Only no-auth and API-key / bearer-token auth are supported; credentials live exclusively in
-//!   `KeyStore` via [`RemoteMcpStore`] and are never logged, persisted in plaintext, or printed.
+//! - Supports no-auth, API-key / bearer-token, and interactive browser OAuth 2.1 (`PKCE S256`);
+//!   all credentials and OAuth tokens live exclusively in `KeyStore` via [`RemoteMcpStore`] and
+//!   are never logged, persisted in plaintext, or printed.
 //! - Fixed `headers` in [`RemoteSpec`] are rejected per ADR-0013 #7.
 //! - HTTP redirects are disabled (`Policy::none()`) so credentials and URL-bound allowlist entries
 //!   cannot be redirected to another origin.
@@ -16,6 +17,7 @@
 //! - Tool lists are fetched once at session open via [`Listed::from_mcp_tools`] and stay frozen for
 //!   the life of the session (I12).
 
+mod oauth;
 mod sse;
 mod store;
 
@@ -23,6 +25,8 @@ use super::mcp::{HANDSHAKE_CAP, MAX_PAGES, MAX_TOOLS, format_call_result};
 use super::{Grant, GrantHolder, Limits, Listed, Permission, Tools};
 use async_trait::async_trait;
 use byok_runtime::ToolCall;
+use oauth::OAuthRuntime;
+pub use oauth::{OAuthAuthorizationRequest, OAuthLoginOptions, OAuthOpener};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use serde_json::value::RawValue;
@@ -45,6 +49,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use url::Url;
+use zeroize::Zeroizing;
 
 /// Streamable HTTP MCP protocol revisions accepted, newest first.
 const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -218,13 +223,52 @@ struct ConnectionState {
     protocol_version: String,
 }
 
+enum AuthProvider {
+    Static(Option<(HeaderName, HeaderValue)>),
+    OAuth(Arc<OAuthRuntime>),
+}
+
+impl AuthProvider {
+    async fn header_for_request(
+        &self,
+    ) -> Result<(Option<(HeaderName, HeaderValue)>, Option<Zeroizing<String>>), RemoteError> {
+        match self {
+            Self::Static(header) => Ok((header.clone(), None)),
+            Self::OAuth(oauth) => {
+                let (header, token) = oauth.header_for_request().await?;
+                Ok((Some(header), Some(token)))
+            }
+        }
+    }
+
+    async fn refresh_after_unauthorized(
+        &self,
+        observed_token: &str,
+    ) -> Result<Option<(HeaderName, HeaderValue)>, RemoteError> {
+        match self {
+            Self::Static(_) => Ok(None),
+            Self::OAuth(oauth) => {
+                let (header, _) = oauth.refresh_once(observed_token).await?;
+                Ok(Some(header))
+            }
+        }
+    }
+
+    fn cached_header(&self) -> Option<(HeaderName, HeaderValue)> {
+        match self {
+            Self::Static(header) => header.clone(),
+            Self::OAuth(oauth) => oauth.cached_header(),
+        }
+    }
+}
+
 /// One connected remote `streamable-http` MCP server exposed to the loopback gateway as [`Tools`].
 pub struct RemoteServer {
     name: String,
     url: Url,
     listed: Listed,
     client: reqwest::Client,
-    auth_header: Option<(HeaderName, HeaderValue)>,
+    auth: AuthProvider,
     limits: Limits,
     next_id: AtomicU64,
     state: Mutex<ConnectionState>,
@@ -264,8 +308,35 @@ impl RemoteServer {
             (RemoteAuth::BearerToken | RemoteAuth::ApiKey { .. }, None) => {
                 return Err(RemoteError::MissingSecret(validated.name));
             }
+            (RemoteAuth::OAuth { .. }, _) => {
+                return Err(RemoteError::OAuth(
+                    "OAuth remote MCP servers must be connected through RemoteMcpStore::connect"
+                        .into(),
+                ));
+            }
         };
+        Self::connect_with_provider(validated, AuthProvider::Static(auth_header), limits).await
+    }
 
+    async fn connect_oauth(
+        spec: RemoteSpec,
+        oauth: Arc<OAuthRuntime>,
+        limits: Limits,
+    ) -> Result<Arc<Self>, RemoteError> {
+        let validated = validate_spec(&spec)?;
+        if !matches!(validated.auth, RemoteAuth::OAuth { .. }) {
+            return Err(RemoteError::OAuth(
+                "connect_oauth requires RemoteAuth::OAuth".into(),
+            ));
+        }
+        Self::connect_with_provider(validated, AuthProvider::OAuth(oauth), limits).await
+    }
+
+    async fn connect_with_provider(
+        validated: store::ValidatedSpec,
+        auth: AuthProvider,
+        limits: Limits,
+    ) -> Result<Arc<Self>, RemoteError> {
         let mut builder = reqwest::Client::builder().redirect(Policy::none());
         if validated.is_loopback {
             builder = builder.no_proxy();
@@ -281,7 +352,7 @@ impl RemoteServer {
             url: validated.url,
             listed: placeholder,
             client,
-            auth_header,
+            auth,
             limits,
             next_id: AtomicU64::new(1),
             state: Mutex::new(ConnectionState {
@@ -513,10 +584,8 @@ impl RemoteServer {
         .to_string();
 
         let response = self
-            .build_post(body, Some(protocol_version), session_id)
-            .send()
-            .await
-            .map_err(|error| RemoteError::Transport(format_reqwest_error(error)))?;
+            .send_post_with_auth_retry(&body, Some(protocol_version), session_id)
+            .await?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
@@ -543,10 +612,8 @@ impl RemoteServer {
         .to_string();
 
         let mut response = self
-            .build_post(body, protocol_version, session_id)
-            .send()
-            .await
-            .map_err(|error| RemoteError::Transport(format_reqwest_error(error)))?;
+            .send_post_with_auth_retry(&body, protocol_version, session_id)
+            .await?;
         let status = response.status();
         if !status.is_success() {
             if status.as_u16() == 404 && session_id.is_some() {
@@ -632,11 +699,74 @@ impl RemoteServer {
         Ok((parsed, captured_session))
     }
 
+    async fn send_post_with_auth_retry(
+        &self,
+        body: &str,
+        protocol_version: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<reqwest::Response, RemoteError> {
+        let (auth_header, used_oauth_token) = match self.auth.header_for_request().await {
+            Ok(pair) => pair,
+            Err(error) => {
+                if matches!(self.auth, AuthProvider::OAuth(_)) {
+                    self.mark_disconnected(&error.to_string());
+                }
+                return Err(error);
+            }
+        };
+        let response = self
+            .build_post(
+                body.to_owned(),
+                protocol_version,
+                session_id,
+                auth_header.as_ref(),
+            )
+            .send()
+            .await
+            .map_err(|error| RemoteError::Transport(format_reqwest_error(error)))?;
+
+        if response.status().as_u16() == 401
+            && let Some(used_token) = used_oauth_token
+        {
+            let refreshed = match self.auth.refresh_after_unauthorized(&used_token).await {
+                Ok(header) => header,
+                Err(error) => {
+                    self.mark_disconnected(&error.to_string());
+                    return Err(error);
+                }
+            };
+            if let Some(fresh_header) = refreshed {
+                let retry = self
+                    .build_post(
+                        body.to_owned(),
+                        protocol_version,
+                        session_id,
+                        Some(&fresh_header),
+                    )
+                    .send()
+                    .await
+                    .map_err(|error| RemoteError::Transport(format_reqwest_error(error)))?;
+                if retry.status().as_u16() == 401 {
+                    let reason = format!(
+                        "remote MCP server `{}` rejected refreshed OAuth token with HTTP 401",
+                        self.name
+                    );
+                    self.mark_disconnected(&reason);
+                    return Err(RemoteError::OAuth(reason));
+                }
+                return Ok(retry);
+            }
+        }
+
+        Ok(response)
+    }
+
     fn build_post(
         &self,
         body: String,
         protocol_version: Option<&str>,
         session_id: Option<&str>,
+        auth_header: Option<&(HeaderName, HeaderValue)>,
     ) -> reqwest::RequestBuilder {
         let mut req = self
             .client
@@ -650,7 +780,7 @@ impl RemoteServer {
         if let Some(session_id) = session_id {
             req = req.header(SESSION_HEADER, session_id);
         }
-        if let Some((name, value)) = &self.auth_header {
+        if let Some((name, value)) = auth_header {
             req = req.header(name.clone(), value.clone());
         }
         req
@@ -669,8 +799,8 @@ impl RemoteServer {
             .delete(self.url.clone())
             .header(PROTOCOL_HEADER, protocol_version)
             .header(SESSION_HEADER, session_id);
-        if let Some((name, value)) = &self.auth_header {
-            req = req.header(name.clone(), value.clone());
+        if let Some((name, value)) = self.auth.cached_header() {
+            req = req.header(name, value);
         }
         let _ = timeout(DELETE_TIMEOUT.min(self.limits.time), req.send()).await;
     }

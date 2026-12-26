@@ -10,6 +10,7 @@ use crate::content::{
 use crate::rules::{
     Action, Authority, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines,
     Outcome, Plan, Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
+    WorkingState, WorkingStateRow,
 };
 use crate::store::news::{self, Item, News};
 use crate::store::rows::{Record, change, load};
@@ -17,11 +18,11 @@ use crate::store::{self, Ended, Find, Heard, Listener, NEWEST_FIRST, Offered};
 use crate::{BotId, CardId, PersonId, ThreadId, TurnId};
 use async_trait::async_trait;
 use byok_host::extensions::{NotOffered, Registry};
-use byok_host::runs::{Added, Followed, Follower, Home};
-use byok_kernel::TenantId;
+use byok_host::runs::{Added, ApprovalEvent, Followed, Follower, Home};
+use byok_kernel::{AttemptId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{Place as Index, RowChange, RowCheck, RunStore};
-use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, ToolsetId};
+use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, SkillId, ToolsetId};
 use byok_wire::v9::lifecycle::{Decline, DeclineCode, DeclineDetails};
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, Offer};
 use byok_wire::v9::terminal::{
@@ -150,6 +151,8 @@ pub(super) struct Context {
     news: Vec<String>,
     /// The oldest first.
     pub earlier: Vec<Earlier>,
+    /// Thread-level ledger injected only on `Plan::Fresh` before `history(earlier)`.
+    pub working_state: Option<WorkingState>,
 }
 
 impl Context {
@@ -215,6 +218,14 @@ impl Context {
             request: answer.request,
             reply: answer.text,
         });
+        let working_state = if turn.is_dream() {
+            None
+        } else {
+            load::<WorkingStateRow>(store, tenant, thread.id().as_str())
+                .await?
+                .0
+                .and_then(|row| row.state)
+        };
         Ok(Self {
             profile,
             profile_is,
@@ -228,6 +239,7 @@ impl Context {
             refused,
             news,
             earlier: earlier.collect(),
+            working_state,
         })
     }
 
@@ -256,6 +268,7 @@ impl Context {
         authority: Authority,
         target: &ExecutionTarget,
         toolsets: &Option<UniqueList<ToolsetId, 1, 17>>,
+        skills: &Option<UniqueList<SkillId, 1, 16>>,
         tools_version: String,
         actions: Vec<Proposable>,
     ) -> Opening {
@@ -265,6 +278,7 @@ impl Context {
             memory: self.role.memory(authority),
             target: target.clone(),
             toolsets: toolsets.clone(),
+            skills: skills.clone(),
             tools_version,
             actions,
         }
@@ -383,10 +397,29 @@ impl Follower for Ear {
     ) -> Result<Vec<RowChange>, StoreError> {
         store::introduced(store, tenant, home, now).await
     }
+
+    async fn approval(
+        &self,
+        store: &dyn RunStore,
+        tenant: &TenantId,
+        attempt: &AttemptId,
+        event: ApprovalEvent<'_>,
+        now: u64,
+    ) -> Result<Added, StoreError> {
+        crate::outbox::apply_tool_approval_event(store, tenant, attempt, event, now).await
+    }
 }
 
 #[async_trait]
 impl Listener for Ear {
+    async fn lead_answer(
+        &self,
+        ended: Ended<'_>,
+        made: &[Row],
+    ) -> Result<store::LeadAnswer, StoreError> {
+        self.product.lead_answer(ended, made).await
+    }
+
     async fn heard(&self, ended: Ended<'_>) -> Result<Option<Heard>, StoreError> {
         match ended.step.said {
             Some(Payload::TaskComplete(complete)) => match &**complete {
@@ -594,6 +627,7 @@ impl Ear {
                     note: asked.note,
                     asks,
                     deeds: asked.deeds,
+                    working_state: asked.working_state,
                 }
             }
             Err(outcome) => outcome,

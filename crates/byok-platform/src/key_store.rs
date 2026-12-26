@@ -109,10 +109,186 @@ impl KeyStore {
     }
 }
 
+/// Maximum number of duplicate generic password items deleted for a single keychain service name.
+#[cfg(target_os = "macos")]
+const KEYCHAIN_DELETE_MAX: usize = 8;
+
+/// Deletes generic password items matching `<prefix><suffix_hex>` from the user's OS keychain
+/// (macOS only; no-op returning `Ok(0)` on Linux and Windows).
+///
+/// Both `prefix` and `suffix_hex` are validated strictly before spawning any OS tool so callers
+/// cannot pass CLI flags, NULs, control characters, or empty/broad wildcards: `prefix` must be
+/// 1..=128 printable ASCII bytes not starting with `-`, and `suffix_hex` must be 8..=64 lowercase
+/// ASCII hex digits.
+pub fn delete_scoped_generic_passwords(
+    prefix: &str,
+    suffix_hex: &str,
+) -> Result<usize, KeyStoreError> {
+    let service = scoped_service_name(prefix, suffix_hex)?;
+    sys::delete_scoped_generic_passwords(&service)
+}
+
+fn scoped_service_name(prefix: &str, suffix_hex: &str) -> Result<String, KeyStoreError> {
+    let valid_prefix = !prefix.is_empty()
+        && prefix.len() <= 128
+        && !prefix.starts_with('-')
+        && prefix.bytes().all(|byte| (0x20..=0x7e).contains(&byte));
+    let valid_suffix = (8..=64).contains(&suffix_hex.len())
+        && suffix_hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !valid_prefix || !valid_suffix {
+        return Err(KeyStoreError::Name);
+    }
+    Ok(format!("{prefix}{suffix_hex}"))
+}
+
 /// A name with NUL would be cut there on Windows, and name another secret.
 fn checked(name: &str) -> Result<&str, KeyStoreError> {
     if name.is_empty() || name.contains('\0') {
         return Err(KeyStoreError::Name);
     }
     Ok(name)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_service_name_validates_prefix_and_hex_suffix() {
+        assert_eq!(
+            scoped_service_name("Claude Code-credentials-", "0123abcd").unwrap(),
+            "Claude Code-credentials-0123abcd"
+        );
+        for (prefix, suffix) in [
+            ("", "0123abcd"),
+            ("-s", "0123abcd"),
+            ("bad\nname-", "0123abcd"),
+            ("bad\0name-", "0123abcd"),
+            ("Claude Code-credentials-", ""),
+            ("Claude Code-credentials-", "0123abc"),
+            ("Claude Code-credentials-", "0123ABCD"),
+            ("Claude Code-credentials-", "0123abcd;rm"),
+            ("Claude Code-credentials-", &"a".repeat(65)),
+        ] {
+            assert_eq!(
+                delete_scoped_generic_passwords(prefix, suffix),
+                Err(KeyStoreError::Name),
+                "prefix={prefix:?} suffix={suffix:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keychain_delete_helper_loops_and_ignores_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("count");
+        let args_log = dir.path().join("args");
+        let script = dir.path().join("fake-security");
+        // Deletes twice (exit 0), then reports errSecItemNotFound (exit 44).
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" >> '{}'\n\
+             n=0\n\
+             if [ -f '{}' ]; then n=$(cat '{}'); fi\n\
+             n=$((n + 1))\n\
+             printf '%s' \"$n\" > '{}'\n\
+             if [ \"$n\" -le 2 ]; then exit 0; fi\n\
+             exit 44\n",
+            args_log.display(),
+            counter.display(),
+            counter.display(),
+            counter.display(),
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let service = "Claude Code-credentials-0123abcd";
+        let deleted = super::sys::delete_service_with(
+            &script,
+            service,
+            Duration::from_secs(5),
+            KEYCHAIN_DELETE_MAX,
+        )
+        .unwrap();
+        assert_eq!(deleted, 2);
+        let recorded = std::fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "delete-generic-password",
+                "-s",
+                service,
+                "delete-generic-password",
+                "-s",
+                service,
+                "delete-generic-password",
+                "-s",
+                service,
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keychain_delete_helper_bounds_repeats_and_reports_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let always_ok = dir.path().join("always-ok");
+        std::fs::write(&always_ok, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&always_ok).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&always_ok, perms).unwrap();
+
+        let deleted = super::sys::delete_service_with(
+            &always_ok,
+            "Prefix-01234567",
+            Duration::from_secs(5),
+            KEYCHAIN_DELETE_MAX,
+        )
+        .unwrap();
+        assert_eq!(deleted, KEYCHAIN_DELETE_MAX);
+
+        let failing = dir.path().join("failing");
+        std::fs::write(&failing, "#!/bin/sh\necho secret-data >&2\nexit 36\n").unwrap();
+        let mut perms = std::fs::metadata(&failing).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&failing, perms).unwrap();
+
+        let err = super::sys::delete_service_with(
+            &failing,
+            "Prefix-01234567",
+            Duration::from_secs(5),
+            KEYCHAIN_DELETE_MAX,
+        )
+        .unwrap_err();
+        assert_eq!(err, KeyStoreError::System(36));
+        assert!(!err.to_string().contains("secret-data"));
+
+        let slow = dir.path().join("slow");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
+        let mut perms = std::fs::metadata(&slow).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&slow, perms).unwrap();
+
+        let err = super::sys::delete_service_with(
+            &slow,
+            "Prefix-01234567",
+            Duration::from_millis(100),
+            KEYCHAIN_DELETE_MAX,
+        )
+        .unwrap_err();
+        assert_eq!(err, KeyStoreError::TimedOut);
+    }
 }

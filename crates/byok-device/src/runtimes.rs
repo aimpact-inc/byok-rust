@@ -4,9 +4,11 @@
 //! the launch with it. So this module only fills the launch, and gives a refusal its name on the
 //! wire.
 
+use crate::accounts::{AccountError, Accounts};
+use crate::gateway::Permission;
 use crate::home::Homes;
 use crate::providers::{KeyState, ProviderError, Providers};
-use crate::search::{ResolvedSearch, Search, SearchError};
+use crate::search::{ResolvedSearch, Search, SearchError, SearchPoolTools, SearchRoute};
 use crate::tasks::capabilities;
 use crate::workspaces::Place;
 use async_trait::async_trait;
@@ -54,10 +56,12 @@ impl fmt::Debug for Candidate {
 }
 
 /// See [`Runtimes::choose`].
+#[derive(Clone)]
 pub struct Runtimes {
     candidates: Vec<Candidate>,
     providers: Arc<Providers>,
     search: Option<Arc<Search>>,
+    accounts: Option<Arc<Accounts>>,
 }
 
 impl fmt::Debug for Runtimes {
@@ -161,6 +165,7 @@ impl Runtimes {
             })
             .collect();
         let deadline = Instant::now() + LOOK_WITHIN;
+        let has_accounts = self.accounts.is_some();
         let mut scan = Scan::default();
         for (candidate, look) in self.candidates.iter().zip(looks) {
             let descriptor = candidate.runtime.descriptor();
@@ -175,8 +180,8 @@ impl Runtimes {
             };
             match looked {
                 Ok(found) => {
-                    let info =
-                        info(id, descriptor, found, host_approves).map_err(io::Error::other)?;
+                    let info = info(id, descriptor, found, host_approves, has_accounts)
+                        .map_err(io::Error::other)?;
                     scan.usable.push(info);
                 }
                 Err(cause) => scan.unavailable.push(UnavailableHarness {
@@ -198,6 +203,7 @@ impl Runtimes {
             candidates,
             providers,
             search: None,
+            accounts: None,
         }
     }
 
@@ -207,10 +213,64 @@ impl Runtimes {
         self
     }
 
+    /// Attaches device-managed multi-account isolation storage for account-capable runtimes.
+    pub fn with_accounts(mut self, accounts: Arc<Accounts>) -> Self {
+        self.accounts = Some(accounts);
+        self
+    }
+
+    /// Opens the account registry under the running device's locked root for supported runtimes.
+    pub fn with_device_accounts(self, homes: &Homes) -> Result<Self, AccountError> {
+        let descriptors: Vec<_> = self
+            .candidates
+            .iter()
+            .map(|candidate| candidate.runtime.descriptor())
+            .filter(|descriptor| descriptor.accounts.is_some())
+            .cloned()
+            .collect();
+        if descriptors.is_empty() {
+            return Ok(self);
+        }
+        let accounts = Accounts::open(&homes.device_root(), &descriptors)?;
+        Ok(self.with_accounts(Arc::new(accounts)))
+    }
+
+    /// Returns the attached multi-account store, if any.
+    pub fn accounts(&self) -> Option<&Arc<Accounts>> {
+        self.accounts.as_ref()
+    }
+
+    /// Returns the configured runtime candidates in selection order.
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+
+    /// Returns the first configured candidate that supports `ADR-0015` input preparation.
+    pub fn preparer(&self) -> Option<&Candidate> {
+        self.candidates
+            .iter()
+            .find(|candidate| candidate.runtime.descriptor().prepare_input)
+    }
+
+    /// Returns the configured candidate with `harness_id` if it supports `ADR-0015` input
+    /// preparation.
+    pub fn preparer_for(&self, harness_id: &str) -> Option<&Candidate> {
+        self.candidates.iter().find(|candidate| {
+            let descriptor = candidate.runtime.descriptor();
+            descriptor.id.as_str() == harness_id && descriptor.prepare_input
+        })
+    }
+
     async fn resolve_search(&self, host_approves: bool) -> Result<Option<ResolvedSearch>, Refusal> {
         if host_approves {
             return Ok(None);
         }
+        self.resolve_search_tool().await
+    }
+
+    /// Resolves the device search pool policy regardless of `host_approves` so Channel 3 read-only
+    /// gateway tools can still mount under `ToolGate` (`ADR-0024` §3.2).
+    pub async fn resolve_search_tool(&self) -> Result<Option<ResolvedSearch>, Refusal> {
         let Some(search) = self.search.clone() else {
             return Ok(None);
         };
@@ -235,6 +295,44 @@ impl Runtimes {
         })
     }
 
+    /// Builds a Channel 3 read-only gateway search tool for runtimes that accept MCP servers
+    /// (including `host_approves == true` sessions when `permission` wraps `ToolGate`).
+    pub async fn search_tool(
+        &self,
+        descriptor: &Descriptor,
+        allow_extra_fee: bool,
+        permission: Option<Arc<dyn Permission>>,
+    ) -> Result<Option<Arc<SearchPoolTools>>, Refusal> {
+        let Some(search) = self.search.clone() else {
+            return Ok(None);
+        };
+        let resolved = self.resolve_search_tool().await?;
+        let Some(resolved) = resolved else {
+            return Ok(None);
+        };
+        let native_search = descriptor
+            .search_capability
+            .as_ref()
+            .is_some_and(|cap| cap.native_search);
+        if matches!(resolved.search.route, SearchRoute::Tool(_))
+            && !descriptor.search
+            && !descriptor.mcp_servers
+            && !native_search
+        {
+            return Err(Refusal::unable(
+                "the runtime supports neither native web search nor MCP search tools".into(),
+            ));
+        }
+        if descriptor.search || !descriptor.mcp_servers {
+            return Ok(None);
+        }
+        let built = spawn_blocking(move || search.tool_server(allow_extra_fee, permission)).await;
+        let Ok(built) = built else {
+            return Err(Refusal::unreadable_search());
+        };
+        built.map_err(|error| Refusal::unable(error.to_string()))
+    }
+
     /// `launch` has everything that does not come from the `target`. It has no tool gate: when
     /// `host_approves`, the gate comes with the claim, and a runtime that takes none is refused here.
     ///
@@ -254,12 +352,28 @@ impl Runtimes {
         let candidate = candidates
             .find(|one| one.runtime.descriptor().id.as_str() == id)
             .ok_or_else(|| Refusal::unavailable(RuntimeUnavailableCause::RuntimeNotConfigured))?;
-        let (mut launch, sees_images) = self.fill(launch, target).await?;
+        let (mut launch, sees_images) = self
+            .fill(launch, target, candidate.runtime.descriptor())
+            .await?;
         if candidate.runtime.descriptor().search
             && let Some(resolved) = self.resolve_search(host_approves).await?
         {
             launch.search = Some(resolved.search);
             launch.search_keys = resolved.keys;
+        } else if !candidate.runtime.descriptor().search
+            && !candidate.runtime.descriptor().mcp_servers
+            && !candidate
+                .runtime
+                .descriptor()
+                .search_capability
+                .as_ref()
+                .is_some_and(|cap| cap.native_search)
+            && let Some(resolved) = self.resolve_search_tool().await?
+            && matches!(resolved.search.route, SearchRoute::Tool(_))
+        {
+            return Err(Refusal::unable(
+                "the runtime supports neither native web search nor MCP search tools".into(),
+            ));
         }
         let chosen = candidate.probe(launch, host_approves).await;
         let mut chosen = chosen.map_err(|error| Refusal::of(&error))?;
@@ -319,15 +433,48 @@ impl Runtimes {
         &self,
         mut launch: Launch,
         target: &HarnessTarget,
+        descriptor: &Descriptor,
     ) -> Result<(Launch, bool), Refusal> {
         let mut sees_images = true;
         let absent = |what: &str| Refusal::of(&OpenError::Unsupported(what.into()));
-        // No runtime has these yet.
+        // No runtime has this yet.
         if target.service_tier.is_some() {
             return Err(absent("service_tier"));
         }
-        if target.account.is_some() {
-            return Err(absent("account"));
+        // ADR-0066 D4 & I11: route strictly to the named isolated account directory, never falling
+        // back to the system default sign-in.
+        if let Some(account_id) = &target.account {
+            let Some(account_cfg) = &descriptor.accounts else {
+                return Err(Refusal {
+                    reason: format!(
+                        "account_unavailable: runtime \"{}\" does not support multiple accounts",
+                        descriptor.id.as_str()
+                    ),
+                    code: Some(DeclineCode::OfferCapabilityMissing),
+                    cause: None,
+                    retryable: false,
+                });
+            };
+            let Some(accounts) = &self.accounts else {
+                return Err(Refusal::account_unavailable(format!(
+                    "account_unavailable: runtime \"{}\" has no account {} on this device",
+                    descriptor.id.as_str(),
+                    account_id.as_str()
+                )));
+            };
+            let dir = accounts
+                .resolve_for_launch(descriptor.id.as_str(), account_id.as_str())
+                .map_err(|error| {
+                    Refusal::account_unavailable(format!(
+                        "account_unavailable: runtime \"{}\" account {} {}",
+                        descriptor.id.as_str(),
+                        account_id.as_str(),
+                        error.public_reason()
+                    ))
+                })?;
+            account_cfg
+                .apply_env(&mut launch.env, &dir)
+                .map_err(|error| Refusal::account_unavailable(error.to_string()))?;
         }
         launch.effort = target.effort.as_ref().map(|word| word.as_str().to_owned());
         match &target.selection {
@@ -437,6 +584,7 @@ fn info(
     can: &Descriptor,
     found: Found,
     host_approves: bool,
+    has_accounts: bool,
 ) -> Result<HarnessInfo, PayloadError> {
     let (modes, defaults) = if can.provider {
         // An offer without a model gets the one of the profile.
@@ -455,7 +603,7 @@ fn info(
             effort: can.effort,
             service_tier: None,
             service_tier_fallback: None,
-            accounts: None,
+            accounts: (can.accounts.is_some() && has_accounts).then_some(true),
             byok_provider_id: None,
         },
     };
@@ -540,6 +688,15 @@ impl Refusal {
         Self {
             reason,
             code: Some(DeclineCode::OfferCapabilityMissing),
+            cause: None,
+            retryable: false,
+        }
+    }
+
+    fn account_unavailable(reason: String) -> Self {
+        Self {
+            reason,
+            code: Some(DeclineCode::BadRequest),
             cause: None,
             retryable: false,
         }

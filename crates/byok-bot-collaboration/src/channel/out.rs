@@ -5,8 +5,13 @@ use super::{
     Allowed, Channel, Delivery, Found, Outgoing, Received, Reply, SEND, SEND_MS, Sent, To, Token,
 };
 use crate::BotId;
+use crate::TurnId;
 use crate::content::name;
-use crate::rules::channel::{Failed, NoRoute, Route, State, contents, way_out};
+use crate::rules::channel::{
+    Attention, Audience, Content, DeliveryPolicy, Failed, NoRoute, OutputKind, Route, State,
+    contents, decide_output, way_out,
+};
+use crate::rules::outbox::Subject;
 use crate::rules::{Row, Source, Thread, Turn};
 use crate::store::NEWEST_FIRST;
 use crate::store::rows::{Record, change};
@@ -26,6 +31,8 @@ use std::sync::Arc;
 pub(super) struct Attempt {
     pub delivery: String,
     pub attempt: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retract: bool,
 }
 
 /// The row that keeps the answer to a message possible, as long as it is.
@@ -77,12 +84,34 @@ pub async fn queue(
             let way = (Route::Reply(key.clone()), channel.clone());
             (way, kept.reply(now).is_some())
         });
+        let has_open_reply = answer.as_ref().is_some_and(|(_, open)| *open);
         let push = allowed(store, tenant, thread.bot()).await?;
         let push = push.map(|(allowed, _)| pushed(allowed));
+        let has_push = push.is_some();
         if let Some((way, closed)) = way_out(answer, push) {
             for (what, content) in contents {
+                let kind = match &content {
+                    Content::Answer { .. } if turn.is_dream() => OutputKind::Dream,
+                    Content::Answer { .. } => OutputKind::Answer,
+                    Content::Question { .. } | Content::Card { .. } | Content::NeedsYou { .. } => {
+                        OutputKind::NeedsAttention
+                    }
+                };
+                // `Channels::allow` is the owner's opt-in for proactive push on this Bot.
+                let decision =
+                    decide_output(turn.audience, kind, has_open_reply, has_push, has_push);
+                if decision.attention == Attention::L0 {
+                    continue;
+                }
+                if decision.policy == DeliveryPolicy::RecordOnly && closed.is_none() {
+                    continue;
+                }
                 let id = name(turn.id.as_str(), &format!("{what}/{}", way.0), 0);
-                let row = Delivery::new(id, turn, thread.bot().clone(), content, way.clone(), now);
+                let mut row =
+                    Delivery::new(id, turn, thread.bot().clone(), content, way.clone(), now);
+                if let Some(subject) = subject_for_content(turn, &row.content, made) {
+                    row = row.with_subject(subject);
+                }
                 let row = match closed {
                     Some(why) => row.refused(why),
                     None => row,
@@ -96,6 +125,110 @@ pub async fn queue(
         rows.extend(looked_at(received, revision, now)?);
     }
     Ok(rows)
+}
+
+fn subject_for_content(turn: &Turn, content: &Content, made: &[Row]) -> Option<Subject> {
+    match content {
+        Content::Answer { .. } => Some(Subject::Answer {
+            turn: turn.id.clone(),
+        }),
+        Content::Question { question, .. } => Some(Subject::Question {
+            question: question.clone(),
+        }),
+        Content::Card { card, .. } => Some(Subject::Card { card: card.clone() }),
+        Content::NeedsYou {
+            why: super::Waits::Question,
+            ..
+        } => made.iter().find_map(|row| {
+            if let Row::Question(q) = row {
+                Some(Subject::Question {
+                    question: q.id.clone(),
+                })
+            } else {
+                None
+            }
+        }),
+        Content::NeedsYou {
+            why: super::Waits::Card,
+            ..
+        } => made.iter().find_map(|row| {
+            if let Row::Card(c) = row {
+                Some(Subject::Card { card: c.id.clone() })
+            } else {
+                None
+            }
+        }),
+        Content::NeedsYou {
+            why: super::Waits::Failed,
+            ..
+        } => Some(Subject::Failed {
+            turn: turn.id.clone(),
+        }),
+        Content::NeedsYou {
+            why: super::Waits::Blocked(_) | super::Waits::ToolApproval,
+            ..
+        } => None,
+    }
+}
+
+/// Queues an idempotent `L2` delivery for a subject triggered outside turn end (`Blocked` or
+/// `ToolApproval`). Returns `Ok(None)` when no route exists or the delivery already exists.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn queue_subject_delivery(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    bot: &BotId,
+    turn: &TurnId,
+    root: &TurnId,
+    audience: Audience,
+    subject: &Subject,
+    content: Content,
+    now: u64,
+) -> Result<Option<RowChange>, StoreError> {
+    let root_turn = load::<Turn>(store, tenant, root.as_str())
+        .await?
+        .map(|(turn, _)| turn);
+    let received = match &root_turn {
+        Some(root_turn) => answers(store, tenant, root_turn).await?,
+        None => None,
+    };
+    let kept = received.as_ref().map(|(kept, _)| kept);
+    let answer = kept.filter(|kept| kept.had_reply()).map(|kept| {
+        let Received { key, channel, .. } = &kept.received;
+        let way = (Route::Reply(key.clone()), channel.clone());
+        (way, kept.reply(now).is_some())
+    });
+    let has_open_reply = answer.as_ref().is_some_and(|(_, open)| *open);
+    let push = allowed(store, tenant, bot).await?;
+    let push = push.map(|(allowed, _)| pushed(allowed));
+    let has_push = push.is_some();
+    let decision = decide_output(
+        audience,
+        OutputKind::NeedsAttention,
+        has_open_reply,
+        has_push,
+        has_push,
+    );
+    if decision.attention == Attention::L0 {
+        return Ok(None);
+    }
+    let Some((way, closed)) = way_out(answer, push) else {
+        return Ok(None);
+    };
+    if decision.policy == DeliveryPolicy::RecordOnly && closed.is_none() {
+        return Ok(None);
+    }
+    let id = name(turn.as_str(), &format!("{}/{}", subject.key(), way.0), 0);
+    if load::<Delivery>(store, tenant, &id).await?.is_some() {
+        return Ok(None);
+    }
+    let row = Delivery::new_for_turn(id, turn.clone(), bot.clone(), content, way, now)
+        .with_subject(subject.clone());
+    let row = match closed {
+        Some(why) => row.refused(why),
+        None => row,
+    };
+    change(&row, None).map(Some)
 }
 
 pub(super) fn pushed(allowed: Allowed) -> (Route, String) {
@@ -191,7 +324,15 @@ pub async fn ended(
     ending: &ActionEnding,
     now: u64,
 ) -> Result<Vec<RowChange>, StoreError> {
-    let Attempt { delivery, attempt } = serde_json::from_str(&request.input).map_err(backend)?;
+    let Attempt {
+        delivery,
+        attempt,
+        retract,
+    } = serde_json::from_str(&request.input).map_err(backend)?;
+    // Retraction does not change the fact that the platform accepted this delivery.
+    if retract {
+        return Ok(Vec::new());
+    }
     let Some((delivery, revision)) = load::<Delivery>(store, tenant, &delivery).await? else {
         return Ok(Vec::new());
     };
@@ -245,17 +386,22 @@ struct Attempts {
 }
 
 impl Attempts {
-    async fn delivery(&self, call: &Call<'_>) -> Result<Delivery, String> {
+    async fn delivery(&self, call: &Call<'_>) -> Result<(Attempt, Delivery), String> {
         let attempt: Attempt = serde_json::from_str(call.input).map_err(|e| e.to_string())?;
         let found = load::<Delivery>(&*self.store, call.tenant, &attempt.delivery).await;
         let found = found.map_err(|error| error.to_string())?;
         let (delivery, _) = found.ok_or("the delivery is gone")?;
-        Ok(delivery)
+        Ok((attempt, delivery))
     }
 
     async fn try_run(&self, call: &Call<'_>) -> Result<Outcome, String> {
-        // After an error nothing was sent, and the look finds that out.
-        let delivery = self.delivery(call).await?;
+        let (attempt, delivery) = self.delivery(call).await?;
+        if attempt.retract {
+            return Ok(self.retract(call.tenant, &delivery).await);
+        }
+        if delivery.is_superseded() {
+            return Ok(not_sent(&Failed::Superseded));
+        }
         let way = way(&*self.store, call.tenant, &delivery, 0).await;
         let way = match way.map_err(|error| error.to_string())? {
             Ok(way) => way,
@@ -287,8 +433,30 @@ impl Attempts {
         })
     }
 
+    async fn retract(&self, tenant: &TenantId, delivery: &Delivery) -> Outcome {
+        let channel = &delivery.channel;
+        if delivery.is_superseded()
+            && let Some(message) = delivery.message()
+            && self.channel.supports_retract(channel)
+            && self.channel.retract(tenant, channel, message).await
+        {
+            Outcome::Done {
+                receipt: String::new(),
+            }
+        } else {
+            Outcome::NotDone {
+                why: "the channel did not retract the message".into(),
+            }
+        }
+    }
+
     async fn try_find(&self, call: &Call<'_>) -> Result<Outcome, String> {
-        let delivery = self.delivery(call).await?;
+        let (attempt, delivery) = self.delivery(call).await?;
+        if attempt.retract {
+            return Ok(Outcome::Unknown {
+                why: "the channel does not report past retractions".into(),
+            });
+        }
         if matches!(delivery.state, State::Arrived { .. }) {
             let receipt = delivery.message().unwrap_or_default().into();
             return Ok(Outcome::Done { receipt });
@@ -360,6 +528,8 @@ pub fn send_action(store: Arc<dyn RunStore>, channel: Arc<dyn Channel>) -> Box<d
 
 /// The index of what the owner can send again, by the time from which he can, the newest first.
 pub const UNDELIVERED: &str = "undelivered";
+/// The index of cancellable deliveries keyed by their Outbox subject key.
+pub const SUBJECT_INDEX: &str = "subject";
 
 impl Record for Delivery {
     const AREA: &'static str = "bot.delivery";
@@ -379,6 +549,11 @@ impl Record for Delivery {
         if self.is_open() {
             places.push(place("open", self.route.to_string(), self.created_at));
         }
+        if self.can_cancel()
+            && let Some(subject) = &self.subject
+        {
+            places.push(place(SUBJECT_INDEX, subject.key(), self.created_at));
+        }
         if let Some(from) = self.can_be_replaced_from() {
             let newest_first = NEWEST_FIRST.saturating_sub(from);
             places.push(place(UNDELIVERED, self.bot.to_string(), newest_first));
@@ -387,6 +562,6 @@ impl Record for Delivery {
     }
 
     fn wake(&self) -> Option<u64> {
-        self.waits_until()
+        self.waits_until().or_else(|| self.retracts_at())
     }
 }

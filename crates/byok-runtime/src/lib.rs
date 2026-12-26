@@ -54,6 +54,185 @@ pub struct Descriptor {
     pub skills: bool,
     /// The runtime executes configurable BYOK web search declared by [`Launch::search`].
     pub search: bool,
+    /// Vendor-neutral search capability declaration (`ADR-0024`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_capability: Option<SearchCapability>,
+    /// How the runtime isolates multiple managed sign-ins on one device (`ADR-0066`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<AccountConfig>,
+    /// Whether the runtime supports `ADR-0015` pre-send input preparation and digest pinning.
+    #[serde(default)]
+    pub prepare_input: bool,
+}
+
+/// Runtime-agnostic declaration of multi-account isolation and login metadata (`ADR-0066`).
+///
+/// The device never copies or stores runtime tokens; each managed account owns an isolated
+/// configuration directory passed through [`Self::config_dir_env`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountConfig {
+    /// Environment variable pointing the runtime at one isolated account configuration directory.
+    pub config_dir_env: String,
+    /// Optional macOS keychain service prefix (`<prefix><hex8(sha256(nfc(dir)))>`) removed when an
+    /// account is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_service_prefix: Option<String>,
+    /// Arguments passed to the runtime executable to sign in an account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_args: Vec<String>,
+    /// Exact HTTPS origins permitted for sign-in URLs emitted by the runtime's login command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_origins: Vec<String>,
+    /// Whether the runtime exposes a native account usage/quota probe through the worker.
+    #[serde(default)]
+    pub usage_probe: bool,
+}
+
+impl AccountConfig {
+    /// Replaces any existing case-insensitive binding of [`Self::config_dir_env`] with the
+    /// absolute `config_dir` path.
+    pub fn apply_env(
+        &self,
+        env: &mut BTreeMap<OsString, OsString>,
+        config_dir: &Path,
+    ) -> Result<(), OpenError> {
+        if self.config_dir_env.is_empty() {
+            return Err(OpenError::Failed(
+                "account configuration variable is empty".into(),
+            ));
+        }
+        if !config_dir.is_absolute() {
+            return Err(OpenError::Failed(
+                "account configuration directory must be an absolute path".into(),
+            ));
+        }
+        env.retain(|name, _| !name.eq_ignore_ascii_case(&self.config_dir_env));
+        env.insert(
+            OsString::from(&self.config_dir_env),
+            config_dir.as_os_str().to_owned(),
+        );
+        Ok(())
+    }
+}
+
+/// Non-secret account identity reported by a runtime's own status probe (`ADR-0066 D1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+}
+
+impl AccountIdentity {
+    /// Two sign-ins name the same account when email (ASCII case-insensitive) and organization match.
+    pub fn same_account(&self, other: &Self) -> bool {
+        match (&self.email, &other.email) {
+            (Some(a), Some(b)) => {
+                a.eq_ignore_ascii_case(b)
+                    && self.organization.as_deref().unwrap_or("")
+                        == other.organization.as_deref().unwrap_or("")
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Non-secret sign-in status reported by a runtime's native status command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AccountStatus {
+    SignedIn {
+        subscription: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<AccountIdentity>,
+    },
+    SignedOut {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Unknown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// Scope of one quota window reported by a runtime's native usage probe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccountUsageScope {
+    Account,
+    Model { name: String },
+    Models { name: String },
+}
+
+/// One rate-limit or quota window reported by a runtime's native usage probe.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsageWindow {
+    pub label: String,
+    /// Consumed fraction between `0.0` and `1.0`.
+    pub used_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<AccountUsageScope>,
+}
+
+/// Non-secret credit balance metadata attached to an account usage snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCredits {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlimited: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<String>,
+}
+
+/// Non-secret account quota snapshot private to the device and local Host (`ADR-0066 D6`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AccountUsage {
+    Available {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        rate_limited: bool,
+        windows: Vec<AccountUsageWindow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credits: Option<AccountCredits>,
+    },
+    ReauthRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    Unsupported {
+        reason: String,
+    },
 }
 
 /// Everything a runtime may use. A driver reads nothing else from its surroundings.
@@ -113,6 +292,129 @@ pub struct Launch {
     pub search: Option<WebSearch>,
     /// Secret keys referenced by [`Self::search`], delivered separately over stdin.
     pub search_keys: SearchKeys,
+    /// Optional `ADR-0015` prepared execution contract checked before the first model request.
+    pub prepared: Option<PreparedLaunch>,
+}
+
+/// Role of one seeded message carried by [`PreparedLaunch`] or [`PrepareInput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreparedRole {
+    User,
+    Assistant,
+}
+
+/// One ordered text message preceding the current prompt (`ADR-0015`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedHistoryMessage {
+    pub role: PreparedRole,
+    pub text: String,
+}
+
+/// Launch-time binding for an `ADR-0015` prepared execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedLaunch {
+    pub session_id: String,
+    pub history: Vec<PreparedHistoryMessage>,
+    pub expected_request_body_sha256: String,
+    pub hide_built_in_tools: bool,
+}
+
+/// Keyless, networkless request sent to [`Runtime::prepare`] (`ADR-0015`).
+///
+/// Intentionally carries no `ProviderKey`, no `SearchKeys`, and no `resume`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrepareInput {
+    #[serde(with = "pipe::path")]
+    pub cwd: PathBuf,
+    #[serde(with = "pipe::path")]
+    pub scratch: PathBuf,
+    #[serde(with = "pipe::path")]
+    pub records: PathBuf,
+    /// Supplied by the device when it starts the worker, just as for a normal launch.
+    /// OS strings are not JSON object keys and the environment must stay off the pipe.
+    #[serde(skip)]
+    pub env: BTreeMap<OsString, OsString>,
+    #[serde(default, with = "pipe::opt_path")]
+    pub executable: Option<PathBuf>,
+    pub instructions: Option<String>,
+    pub provider: Provider,
+    pub mcp_servers: Vec<McpServer>,
+    pub images: bool,
+    pub session_id: String,
+    pub history: Vec<PreparedHistoryMessage>,
+    pub prompt: String,
+    pub hide_built_in_tools: bool,
+}
+
+/// Exact first-request body digest and tool surface returned by [`Runtime::prepare`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedOutput {
+    pub runtime_name: String,
+    pub runtime_version: String,
+    pub runtime_commit: String,
+    pub body_sha256: String,
+    pub body_bytes: u64,
+    pub tool_definitions_json: String,
+    pub tool_names: Vec<String>,
+}
+
+/// Non-secret rate-limit window snapshot reported by a model response (`pi-runtime#42`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_after_seconds: Option<f64>,
+}
+
+impl RateLimitWindow {
+    pub fn is_empty(&self) -> bool {
+        self.limit.is_none()
+            && self.remaining.is_none()
+            && self.reset_at.is_none()
+            && self.reset_after_seconds.is_none()
+    }
+}
+
+/// Non-secret response rate-limit headers carried by [`Event::RateLimits`] (`pi-runtime#42`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub general: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<f64>,
+}
+
+impl RateLimits {
+    pub fn is_empty(&self) -> bool {
+        self.requests.as_ref().is_none_or(RateLimitWindow::is_empty)
+            && self.tokens.as_ref().is_none_or(RateLimitWindow::is_empty)
+            && self
+                .input_tokens
+                .as_ref()
+                .is_none_or(RateLimitWindow::is_empty)
+            && self
+                .output_tokens
+                .as_ref()
+                .is_none_or(RateLimitWindow::is_empty)
+            && self.general.as_ref().is_none_or(RateLimitWindow::is_empty)
+            && self.retry_after_seconds.is_none()
+    }
 }
 
 /// One verified local skill projected into [`Launch::scratch`] for a single execution.
@@ -593,6 +895,163 @@ pub struct MagpieSearch {
     pub max_calls: Option<u32>,
 }
 
+/// Reserved MCP server name used when exposing the device HTTP search API pool as a read-only
+/// tool (`ADR-0024` Channel 3).
+pub const BYOK_WEB_SEARCH_SERVER: &str = "byokwebsearch";
+/// Tool name exposed by [`BYOK_WEB_SEARCH_SERVER`]. Avoids `web_read` and `web_search` reserved by
+/// `pi-runtime`.
+pub const BYOK_WEB_SEARCH_TOOL: &str = "byok_web_search";
+
+/// Cost classification of a web search channel (`ADR-0024`, `ADR-0023`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchCostClass {
+    IncludedInSubscription,
+    MeteredApi,
+    SelfHosted,
+    #[default]
+    Unknown,
+}
+
+impl SearchCostClass {
+    /// Whether calling this channel can incur charges beyond the user's existing subscription.
+    pub fn may_incur_extra_fee(self) -> bool {
+        matches!(self, Self::MeteredApi | Self::Unknown)
+    }
+}
+
+/// Compliant execution channel that answered a web search request (`ADR-0024` §3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchChannelKind {
+    NativeCli,
+    DelegatedNative,
+    HttpPool,
+    ApiSearcher,
+    LoopbackGateway,
+}
+
+/// Vendor-neutral search capability declared on [`Descriptor`] (`ADR-0024` §3.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchCapability {
+    pub native_search: bool,
+    pub tool_channel: bool,
+    pub domain_filter: bool,
+    pub time_filter: bool,
+    pub verifiable_citations: bool,
+    #[serde(default)]
+    pub cost_class: SearchCostClass,
+}
+
+/// Full search routing and fee-gating policy (`ADR-0024` §3.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPolicy {
+    pub route: SearchRoute,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_searches: Option<u32>,
+    /// Whether falling back to potentially metered channels (`HttpPool` / `ApiSearcher`) is allowed.
+    #[serde(default)]
+    pub allow_extra_fee: bool,
+    /// Whether local `oar`-managed ChatGPT native search delegation (Channel 2) is allowed.
+    #[serde(default)]
+    pub allow_delegated_native: bool,
+}
+
+impl From<WebSearch> for SearchPolicy {
+    fn from(search: WebSearch) -> Self {
+        Self {
+            route: search.route,
+            max_searches: search.max_searches,
+            allow_extra_fee: false,
+            allow_delegated_native: false,
+        }
+    }
+}
+
+/// One structured source citation returned by a search channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchCitation {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+}
+
+/// Source and fee attribution carried by every search result (`ADR-0024` §3.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchProvenance {
+    pub channel: SearchChannelKind,
+    pub extra_fee_possible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_from: Option<SearchChannelKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub citations: Vec<SearchCitation>,
+}
+
+/// Validated search query parameters shared across Channel 2 and Channel 3.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchQuery {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recency_days: Option<u32>,
+}
+
+impl SearchQuery {
+    /// Checks query bounds matching `pi-runtime`'s `web_search` schema contract (`pi-runtime#41`).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let len = self.query.trim().len();
+        if len == 0 || self.query.len() > 10_000 {
+            return Err("query must be 1 to 10000 bytes and not blank");
+        }
+        if self.count.is_some_and(|n| !(1..=20).contains(&n)) {
+            return Err("count must be between 1 and 20");
+        }
+        if self.allowed_domains.len() > 20 || self.blocked_domains.len() > 20 {
+            return Err("domain filters must contain at most 20 entries");
+        }
+        if self
+            .allowed_domains
+            .iter()
+            .chain(&self.blocked_domains)
+            .any(|domain| domain.trim().is_empty() || domain.len() > 256)
+        {
+            return Err("domain filter entries must be non-empty and at most 256 bytes");
+        }
+        if self
+            .recency_days
+            .is_some_and(|days| !(1..=3650).contains(&days))
+        {
+            return Err("recencyDays must be between 1 and 3650");
+        }
+        Ok(())
+    }
+}
+
+/// Normalized result returned by a search execution channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub provenance: SearchProvenance,
+}
+
 /// Fallback backend selected when the primary model route lacks native web search.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -600,6 +1059,8 @@ pub enum SearchFallback {
     Tool(SearchToolBackend),
     Searcher(SearcherModel),
     Magpie(MagpieSearch),
+    /// Delegates `web_search` requests back to the host/worker (Channel 2 / gated fallback).
+    Host,
 }
 
 /// Explicit search routing policy (non-secret; keys travel in [`SearchKeys`]).
@@ -674,7 +1135,7 @@ impl WebSearch {
                 ..
             } => add(model.credential_slot(), !model.local),
             SearchRoute::Auto {
-                fallback: SearchFallback::Magpie(_),
+                fallback: SearchFallback::Magpie(_) | SearchFallback::Host,
                 ..
             } => {}
         }
@@ -776,7 +1237,7 @@ impl ToolText {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     Text {
         delta: String,
@@ -805,6 +1266,8 @@ pub enum Event {
         /// What the service put into its cache.
         cache_write_tokens: Option<u64>,
     },
+    /// Non-secret rate-limit headers reported alongside a model request (`pi-runtime#42`).
+    RateLimits(Box<RateLimits>),
     /// Sent exactly once for every accepted prompt.
     TurnEnded(TurnEnd),
 }
@@ -948,6 +1411,24 @@ pub trait Runtime: Send + Sync {
         drop(ended);
         self.start(launch).await
     }
+
+    /// Reads the non-secret sign-in state for `launch.env` without starting a session or copying tokens.
+    async fn account_status(&self, _launch: Launch) -> Result<AccountStatus, OpenError> {
+        Err(OpenError::Unsupported("account_status".into()))
+    }
+
+    /// Reads the non-secret quota snapshot for `launch.env` without starting a session or copying tokens.
+    async fn account_usage(&self, _launch: Launch) -> Result<AccountUsage, OpenError> {
+        Ok(AccountUsage::Unsupported {
+            reason: "capability_unavailable".into(),
+        })
+    }
+
+    /// Computes the exact first-request body digest and tool definitions without keys, network,
+    /// or session persistence (`ADR-0015`).
+    async fn prepare(&self, _input: PrepareInput) -> Result<PreparedOutput, OpenError> {
+        Err(OpenError::Unsupported("prepare_input".into()))
+    }
 }
 
 /// No call waits until somebody takes an event, so a caller that does not read can still interrupt
@@ -1033,6 +1514,11 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             launch.search.is_some() || !launch.search_keys.is_empty(),
             can.search && launch.tool_gate.is_none(),
             "search",
+        ),
+        (
+            launch.prepared.is_some(),
+            can.prepare_input,
+            "prepare_input",
         ),
     ] {
         if requested && !supported {

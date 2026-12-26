@@ -736,6 +736,7 @@ pub(super) fn search_config(
                     (obj, can_cap)
                 }
                 SearchFallback::Magpie(magpie) => (project_magpie(magpie)?, false),
+                SearchFallback::Host => (json!({ "type": "host" }), true),
             };
             if capped && !(native_can_cap && !force_fallback) && !fallback_can_cap {
                 return Err(OpenError::Unsupported("search".into()));

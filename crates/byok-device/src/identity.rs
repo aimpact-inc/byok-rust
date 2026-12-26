@@ -297,7 +297,37 @@ impl fmt::Debug for Identity {
 impl Identity {
     /// Keeps the lock of the root. It blocks while the key store answers.
     pub fn open(root: &DeviceRoot, settings: Settings, secrets: Box<dyn Secrets>) -> Result<Self> {
-        let host = Host::new(Client::new(&settings.server_url)?);
+        let client = Client::new(&settings.server_url)?;
+        Self::open_inner(root, settings, client, secrets)
+    }
+
+    /// Keeps the lock of the root with a caller-supplied [`Client`], such as
+    /// [`Client::in_process`].
+    ///
+    /// The enrollment binds to `client.origin()`, isolating in-process pairings from network Hosts
+    /// while sharing the same [`DeviceRoot`] single-writer lock.
+    pub fn open_with_client(
+        root: &DeviceRoot,
+        product_id: impl Into<String>,
+        client: Client,
+        secrets: Box<dyn Secrets>,
+    ) -> Result<Self> {
+        let device_name = DeviceName::new("byok").expect("static device name is valid");
+        let settings = Settings {
+            server_url: client.origin(),
+            product_id: product_id.into(),
+            device_name,
+        };
+        Self::open_inner(root, settings, client, secrets)
+    }
+
+    fn open_inner(
+        root: &DeviceRoot,
+        settings: Settings,
+        client: Client,
+        secrets: Box<dyn Secrets>,
+    ) -> Result<Self> {
+        let host = Host::new(client);
         let slot = slot(root.path()).map_err(IdentityError::Slot)?;
         let entry = read_entry(&*secrets, &slot)?;
         Ok(Self(Arc::new(Inner {

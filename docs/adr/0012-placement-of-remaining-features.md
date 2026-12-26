@@ -40,7 +40,7 @@ owner 在 2026-12-24 定下，同一天又改了一次：打开网页和子 Agen
 
 | 功能 | 怎么接 |
 | --- | --- |
-| 网页搜索 | 产品提供一个 MCP 工具集。用哪家搜索、谁付费是产品的事，SDK 不带默认的一家 |
+| 网页搜索 | 产品提供一个 MCP 工具集。用哪家搜索、谁付费是产品的事，SDK 不带默认的一家（已被 [ADR-0024](0024-cross-runtime-search-contract.md) 取代） |
 | 给扩展作者写 MCP server 的库 | 留在 TS。server 是单独的进程，用什么语言写都一样 |
 | 程序的升级和回滚 | 跟着产品的安装包走。两个下游都没有用 SDK 的这一份 |
 | 盯盘（`watch-worker`） | 产品插件提供（AiphaBee 配用户自己 Cloudflare 账号上的 watch Worker；TS 版也随 M5 移出核心放进 `watch-worker` 插件）。命中后经 `byok-bot-collaboration` 已公开的入口 `byok_bot_collaboration::store::Bots::execute` 提交 `Call { request: Some(Request { key, digest }), beside, intent: Intent::Trigger { .. }, .. }` 触发回合（按 `Request` 去重，`beside` 可与产品自己的游标行同事务提交；`Turns::command` 只收人的命令，Host 与插件事件走 `Bots::execute`，与 `Routines` 相同；外部数据用 `Authority::Outside`，命中送到主线程）。创建、暂停、删除盯盘和写 Cloudflare secret 的确认卡片，按普通动作注册到 `byok_host::extensions::Registry`。不需要在 M4 新增 SDK 工作包 |

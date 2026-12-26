@@ -299,7 +299,10 @@ fn push_wire_tool_events(
                     spill: None,
                 });
             }
-            Event::Text { .. } | Event::Usage { .. } | Event::TurnEnded(_) => {}
+            Event::Text { .. }
+            | Event::Usage { .. }
+            | Event::RateLimits(_)
+            | Event::TurnEnded(_) => {}
         }
     }
 }
@@ -519,7 +522,70 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
     let launch = rig.launch();
     let runtime = rig.runtime(&launch).await;
     let found = probe(&runtime, launch.clone()).await.unwrap();
-    assert_eq!(found.version.as_deref(), Some("0.1.1"));
+    let manifest: Value = serde_json::from_str(include_str!("../src/pi/manifest.json")).unwrap();
+    let version = manifest["version"].as_str().unwrap();
+    assert_eq!(found.version.as_deref(), Some(version));
+
+    #[cfg(target_os = "macos")]
+    {
+        let original = launch.executable.as_ref().unwrap();
+        let original_bytes = fs::read(original).unwrap();
+        let resigned = rig.stage.path("pi-resigned");
+        fs::copy(original, &resigned).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--options",
+                "runtime",
+                "--identifier",
+                "com.aimpact.byok.pi-runtime.test",
+                "--sign",
+                "-",
+            ])
+            .arg(&resigned)
+            .status()
+            .unwrap();
+        assert!(status.success(), "codesign re-sign failed");
+        let resigned_bytes = fs::read(&resigned).unwrap();
+        assert_ne!(
+            original_bytes, resigned_bytes,
+            "codesign did not mutate Mach-O bytes"
+        );
+        let mut ok_signed = launch.clone();
+        ok_signed.executable = Some(resigned.clone());
+        let found_signed = probe(&runtime, ok_signed.clone()).await.unwrap();
+        assert_eq!(found_signed.version.as_deref(), Some(version));
+        let session = open(&runtime, ok_signed).await.unwrap();
+        session.control.close().await.unwrap();
+
+        let tampered_signed = rig.stage.path("pi-tampered-signed");
+        let mut bytes = resigned_bytes;
+        bytes[0x4000] ^= 0x01;
+        fs::write(&tampered_signed, bytes).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&tampered_signed)
+            .status()
+            .unwrap();
+        assert!(status.success(), "codesign tampered binary failed");
+        let mut bad_signed = launch.clone();
+        bad_signed.executable = Some(tampered_signed);
+        for result in [
+            probe(&runtime, bad_signed.clone()).await.map(drop),
+            open(&runtime, bad_signed).await.map(drop),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(OpenError::Unavailable(Unavailable {
+                        cause: UnavailableCause::Unrecognized,
+                        ..
+                    }))
+                ),
+                "{result:?}"
+            );
+        }
+    }
 
     let tampered = rig.stage.path("pi-tampered");
     fs::copy(launch.executable.as_ref().unwrap(), &tampered).unwrap();
@@ -644,6 +710,7 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
                 ASK,
                 LOOK,
                 "read",
+                "subagent",
                 "todo",
                 "web_fetch",
                 "write"
@@ -1273,7 +1340,7 @@ mod with_a_fake {
         let tools = tools.next().unwrap();
         let names = tools["tools"].as_array().unwrap().iter();
         let names: Vec<_> = names.map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["read", "web_fetch", "todo", ASK, LOOK]);
+        assert_eq!(names, ["read", "web_fetch", "todo", "subagent", ASK, LOOK]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1681,13 +1748,14 @@ mod with_a_fake {
                 "write",
                 "web_fetch",
                 "todo",
+                "subagent",
                 ASK,
                 LOOK
             ]
         );
         assert_eq!(
             parallel,
-            [true, false, false, false, true, false, false, true]
+            [true, false, false, false, true, false, true, false, true]
         );
     }
 
@@ -1766,6 +1834,1218 @@ mod with_a_fake {
             );
         }
     }
+
+    fn subagent_launch(rig: &Rig) -> Launch {
+        let mut launch = rig.launch_of(FAKE.into());
+        launch.env.extend(tool_stage::launch(&rig.stage).env);
+        launch.env.insert(stage::FAKE_PI.into(), "1".into());
+        launch.provider_key = Some(ProviderKey::new(KEY.into()));
+        launch
+    }
+
+    async fn ask_many(session: &mut Session, calls: Value) -> (Vec<Event>, Vec<Value>) {
+        let (events, end) = ask(session, format!("use_many {calls}")).await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        let parsed: Vec<Value> = serde_json::from_str(&text(&events))
+            .unwrap_or_else(|err| panic!("expected JSON array, got {:?}: {err}", text(&events)));
+        (events, parsed)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subagents_run_in_parallel_extract_final_text_and_isolate_failures() {
+        let rig = Rig::new();
+        let mut launch = subagent_launch(&rig);
+        launch.without_asking = true;
+        let mut session = rig.open(launch).await.unwrap();
+
+        // 1. Real 3-way barrier server: ONLY completes if all 3 subagents run concurrently.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let barrier = Arc::new(Barrier::new(3));
+        let server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut id = String::new();
+                    reader.read_line(&mut id).unwrap();
+                    barrier.wait();
+                    writeln!(stream, "done-{}", id.trim()).unwrap();
+                    stream.flush().unwrap();
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        let calls = json!([
+            {"tool": "subagent", "args": {"task": format!("barrier {}", json!({"addr": addr, "id": "a"})), "label": "worker-a"}},
+            {"tool": "subagent", "args": {"task": format!("barrier {}", json!({"addr": addr, "id": "b"}))}},
+            {"tool": "subagent", "args": {"task": format!("barrier {}", json!({"addr": addr, "id": "c"})), "label": "worker-c"}},
+        ]);
+        let (_, results) = ask_many(&mut session, calls).await;
+        server.join().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["isError"], false);
+        assert_eq!(results[0]["text"], "[subagent: worker-a]\ndone-a");
+        assert_eq!(results[1]["isError"], false);
+        assert_eq!(results[1]["text"], "done-b");
+        assert_eq!(results[2]["isError"], false);
+        assert_eq!(results[2]["text"], "[subagent: worker-c]\ndone-c");
+
+        // 2. Final text extraction: after last tool call, fallback to all text, and empty placeholder.
+        fs::write(rig.stage.path("workspace/info.txt"), "hello").unwrap();
+        let after_calls = json!([
+            {"tool": "subagent", "args": {"task": format!("after_tool {}", json!({
+                "pre": "thinking before tool",
+                "tool": "read",
+                "args": {"path": "info.txt"},
+                "post": "final answer after tool"
+            }))}},
+            {"tool": "subagent", "args": {"task": format!("after_tool {}", json!({
+                "pre": "accumulated pre-tool answer",
+                "tool": "read",
+                "args": {"path": "info.txt"},
+                "post": ""
+            }))}},
+            {"tool": "subagent", "args": {"task": "empty"}},
+        ]);
+        let (_, extracted) = ask_many(&mut session, after_calls).await;
+        assert_eq!(extracted[0]["isError"], false);
+        assert_eq!(extracted[0]["text"], "final answer after tool");
+        assert_eq!(extracted[1]["isError"], false);
+        assert_eq!(extracted[1]["text"], "accumulated pre-tool answer");
+        assert_eq!(extracted[2]["isError"], false);
+        assert!(
+            extracted[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("without text output"),
+            "{}",
+            extracted[2]
+        );
+
+        // 3. Failure isolation: model error, crash, and invalid args return isError=true without
+        // disturbing healthy sibling subagents or failing the parent turn.
+        let mixed = json!([
+            {"tool": "subagent", "args": {"task": "say sibling-ok"}},
+            {"tool": "subagent", "args": {
+                "task": format!("fail_as {}", json!({
+                    "error": "rate limit for (key)",
+                    "failure": {"kind": "rate_limit", "httpStatus": 429}
+                })),
+                "label": "rate-limited"
+            }},
+            {"tool": "subagent", "args": {"task": "exit_now"}},
+            {"tool": "subagent", "args": {"task": "say bad", "maxTurns": 99}},
+        ]);
+        let (_, mixed_res) = ask_many(&mut session, mixed).await;
+        assert_eq!(mixed_res[0]["isError"], false);
+        assert_eq!(mixed_res[0]["text"], "sibling-ok");
+        assert_eq!(mixed_res[1]["isError"], true);
+        let rate_err = mixed_res[1]["text"].as_str().unwrap();
+        assert!(rate_err.contains("rate-limited"), "{rate_err}");
+        assert!(rate_err.contains("class=rate_limited"), "{rate_err}");
+        assert!(rate_err.contains("[redacted]"), "{rate_err}");
+        assert!(!rate_err.contains(KEY), "{rate_err}");
+        assert_eq!(mixed_res[2]["isError"], true);
+        assert!(
+            mixed_res[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("class=runtime_exited"),
+            "{}",
+            mixed_res[2]
+        );
+        assert_eq!(mixed_res[3]["isError"], true);
+        assert!(
+            mixed_res[3]["text"]
+                .as_str()
+                .unwrap()
+                .contains("class=invalid_request"),
+            "{}",
+            mixed_res[3]
+        );
+
+        session.control.close().await.unwrap();
+        // Ephemeral subagent dirs must be removed once each subagent ends.
+        let subagents_dir = rig.stage.path("scratch/subagents");
+        assert!(
+            !subagents_dir.exists() || is_empty(subagents_dir),
+            "leftover subagent scratch directories"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subagents_enforce_concurrency_cap_queue_limit_timeout_start_and_depth_one() {
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicUsize;
+
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("seen"));
+        let mut launch = subagent_launch(&rig);
+        launch.without_asking = true;
+        launch.instructions = Some("SECRET PARENT INSTRUCTIONS".into());
+        launch.mcp_servers = vec![host.server.clone()];
+        let mut session = rig.open(launch).await.unwrap();
+
+        // 1. 6 parallel subagents -> peak concurrency strictly == 4 and all 6 complete.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let first_four = Arc::new(Barrier::new(4));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (a_srv, p_srv, h_srv) = (active.clone(), peak.clone(), hits.clone());
+        let server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for index in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (active, peak, hits, barrier) = (
+                    a_srv.clone(),
+                    p_srv.clone(),
+                    h_srv.clone(),
+                    first_four.clone(),
+                );
+                handles.push(std::thread::spawn(move || {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut id = String::new();
+                    reader.read_line(&mut id).unwrap();
+                    if index < 4 {
+                        barrier.wait();
+                        std::thread::sleep(Duration::from_millis(80));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    writeln!(stream, "ok-{}", id.trim()).unwrap();
+                    stream.flush().unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let six_calls: Value = (0..6)
+            .map(|i| {
+                json!({
+                    "tool": "subagent",
+                    "args": {"task": format!("barrier {}", json!({"addr": addr, "id": format!("c{i}")}))}
+                })
+            })
+            .collect();
+        let (_, six_res) = ask_many(&mut session, six_calls).await;
+        server.join().unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+        assert!(six_res.iter().all(|r| r["isError"] == false), "{six_res:?}");
+
+        // 2. 18 parallel subagents -> > 16 rejected immediately with deterministic error and zero
+        // extra spawns.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let gate_pair = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        let (r_srv, g_srv) = (reached.clone(), gate_pair.clone());
+        let queue_server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (reached, gate_pair) = (r_srv.clone(), g_srv.clone());
+                handles.push(std::thread::spawn(move || {
+                    let count = reached.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut id = String::new();
+                    reader.read_line(&mut id).unwrap();
+                    if count <= 4 {
+                        let (lock, cvar) = &*gate_pair;
+                        let guard = lock.lock().unwrap();
+                        drop(cvar.wait_while(guard, |open| !*open).unwrap());
+                    }
+                    writeln!(stream, "q-{}", id.trim()).unwrap();
+                    stream.flush().unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let eighteen_calls: Value = (0..18)
+            .map(|i| {
+                json!({
+                    "tool": "subagent",
+                    "args": {"task": format!("barrier {}", json!({"addr": addr, "id": format!("q{i}")}))}
+                })
+            })
+            .collect();
+        session
+            .control
+            .prompt(format!("use_many {eighteen_calls}").into())
+            .await
+            .unwrap();
+        // Wait until the 2 overflow errors have been emitted AND all 4 active slots have reached
+        // the server before releasing the gate.
+        let mut early_events = Vec::new();
+        let mut queue_errors = 0usize;
+        while queue_errors < 2 {
+            let ev = next(&mut session.events).await.unwrap();
+            if let Event::ToolEnded {
+                failed: true,
+                output: Some(ToolText::Whole(ref text)),
+                ..
+            } = ev
+                && text
+                    .contains("subagent queue limit exceeded: at most 16 in-flight (4 concurrent)")
+            {
+                queue_errors += 1;
+            }
+            early_events.push(ev);
+        }
+        rig.stage
+            .until("all 4 active subagents reached server", || {
+                reached.load(Ordering::SeqCst) == 4
+            });
+        // Give any mistakenly-admitted 5th call a moment to appear; concurrency must stay == 4.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reached.load(Ordering::SeqCst), 4);
+        // Release the held slots so the 16 admitted subagents complete cleanly.
+        {
+            let (lock, cvar) = &*gate_pair;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (mut rest_events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        early_events.append(&mut rest_events);
+        queue_server.join().unwrap();
+        assert_eq!(reached.load(Ordering::SeqCst), 16);
+        let parsed: Vec<Value> = serde_json::from_str(&text(&early_events)).unwrap();
+        assert_eq!(parsed.iter().filter(|r| r["isError"] == false).count(), 16);
+        assert_eq!(parsed.iter().filter(|r| r["isError"] == true).count(), 2);
+
+        // 3. Timeout starts AFTER acquiring permit (not while queued), and fires once running.
+        // Use a ToolGate on a fresh session so calls t0..t3 deterministically occupy all 4 slots
+        // BEFORE t4 (`timeoutSeconds: 1`) is approved and enters the FIFO queue.
+        let qt_rig = Rig::new();
+        let (qt_gate, qt_questions) = gate();
+        let mut qt_launch = subagent_launch(&qt_rig);
+        qt_launch.without_asking = true;
+        qt_launch.tool_gate = Some(qt_gate);
+        let mut qt_session = qt_rig.open(qt_launch).await.unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let held = Arc::new(AtomicUsize::new(0));
+        let release_pair = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        let (held_srv, rel_srv) = (held.clone(), release_pair.clone());
+        let timer_server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (held, release_pair) = (held_srv.clone(), rel_srv.clone());
+                handles.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut id = String::new();
+                    reader.read_line(&mut id).unwrap();
+                    let id = id.trim().to_owned();
+                    if id != "t4" {
+                        held.fetch_add(1, Ordering::SeqCst);
+                        let (lock, cvar) = &*release_pair;
+                        let guard = lock.lock().unwrap();
+                        drop(cvar.wait_while(guard, |open| !*open).unwrap());
+                    }
+                    writeln!(stream, "ok-{id}").unwrap();
+                    stream.flush().unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let queued_timeout_calls: Value = (0..5)
+            .map(|i| {
+                json!({
+                    "tool": "subagent",
+                    "args": {
+                        "task": format!("barrier {}", json!({"addr": addr, "id": format!("t{i}")})),
+                        "timeoutSeconds": if i == 4 { 1 } else { 30 }
+                    }
+                })
+            })
+            .collect();
+        qt_session
+            .control
+            .prompt(format!("use_many {queued_timeout_calls}").into())
+            .await
+            .unwrap();
+        let mut t4_answer = None;
+        for _ in 0..5 {
+            let (call, answer) = question(&qt_questions).await;
+            assert_eq!(call.name, "subagent");
+            let parsed_args: Value = serde_json::from_str(&call.arguments).unwrap();
+            if parsed_args["timeoutSeconds"] == 1 {
+                t4_answer = Some(answer);
+            } else {
+                answer.send(Verdict::Allow).unwrap();
+            }
+        }
+        qt_rig
+            .stage
+            .until("all 4 slots occupied before queuing t4", || {
+                held.load(Ordering::SeqCst) == 4
+            });
+        // Now approve t4 (`timeoutSeconds: 1`): it must wait in the FIFO queue for > 1s without timing out.
+        t4_answer.unwrap().send(Verdict::Allow).unwrap();
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        {
+            let (lock, cvar) = &*release_pair;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (qt_events, qt_end) = turn(&mut qt_session.events).await;
+        assert_eq!(qt_end, TurnEnd::Completed);
+        timer_server.join().unwrap();
+        let qt_res: Vec<Value> = serde_json::from_str(&text(&qt_events)).unwrap();
+        assert!(
+            qt_res.iter().all(|r| r["isError"] == false),
+            "queued subagent timed out before starting: {qt_res:?}"
+        );
+        qt_session.control.close().await.unwrap();
+
+        let (_, timed_out) = ask_many(
+            &mut session,
+            json!([{"tool": "subagent", "args": {"task": "hang", "timeoutSeconds": 1}}]),
+        )
+        .await;
+        assert_eq!(timed_out[0]["isError"], true);
+        let msg = timed_out[0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("class=limit_reached") && msg.contains("timed out after 1 seconds"),
+            "{msg}"
+        );
+
+        // 4. Depth = 1, static system prompt isolation, unique sessionId, maxTurns, no search/skills,
+        // and structural rejection of subagent/todo/byokagentresult/byokagentmessage.
+        let (_, inspected) = ask_many(
+            &mut session,
+            json!([{"tool": "subagent", "args": {"task": "inspect", "maxTurns": 7}}]),
+        )
+        .await;
+        assert_eq!(inspected[0]["isError"], false);
+        let info: Value = serde_json::from_str(inspected[0]["text"].as_str().unwrap()).unwrap();
+        assert_ne!(info["sessionId"], session.control.session_ref().0);
+        assert_eq!(info["maxTurns"], 7);
+        assert_eq!(info["search"], false);
+        assert_eq!(info["hasSearch"], false);
+        assert_eq!(info["hasSkills"], false);
+        assert_eq!(info["hasSearchKeys"], false);
+        assert_eq!(info["hasKey"], true);
+        let sys = info["systemPrompt"].as_str().unwrap();
+        assert!(sys.contains("ephemeral subagent"), "{sys}");
+        assert!(!sys.contains("SECRET PARENT INSTRUCTIONS"), "{sys}");
+        let sub_tools: Vec<&str> = info["activeTools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(!sub_tools.contains(&"subagent"), "{sub_tools:?}");
+        assert!(!sub_tools.contains(&"todo"), "{sub_tools:?}");
+        assert!(sub_tools.contains(&ASK), "{sub_tools:?}");
+
+        for forbidden in [
+            ("subagent", json!({"task": "say nested"})),
+            ("todo", json!({"action": "list"})),
+            ("mcp__byokagentresult__submit_result", json!({})),
+            ("mcp__byokagentmessage__send_agent_message", json!({})),
+        ] {
+            let (_, res) = ask_many(
+                &mut session,
+                json!([{"tool": "subagent", "args": {"task": format!("use {} {}", forbidden.0, forbidden.1)}}]),
+            )
+            .await;
+            assert_eq!(res[0]["isError"], false);
+            assert!(
+                res[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not available inside a subagent"),
+                "{}: {}",
+                forbidden.0,
+                res[0]
+            );
+        }
+
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subagents_enforce_tool_gate_read_only_without_asking_and_file_scope() {
+        // 1. Parent ToolGate gates parent `subagent` call BEFORE enqueue AND every tool inside subagent.
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("seen"));
+        let (mut launch_cfg, questions) = launch(&rig, &host);
+        launch_cfg.env.extend(tool_stage::launch(&rig.stage).env);
+        launch_cfg.file_scope = Some(vec![FileRoot {
+            path: rig.stage.path("workspace"),
+            writable: true,
+        }]);
+        let mut session = rig.open(launch_cfg).await.unwrap();
+
+        // Deny parent `subagent` call at gate: child never spawns and nothing runs.
+        let marker_file = rig.stage.path("workspace/should_not_exist.txt");
+        let denied_call = json!([{"tool": "subagent", "args": {
+            "task": format!("use write {}", json!({"path": "should_not_exist.txt", "content": "nope"}))
+        }}]);
+        session
+            .control
+            .prompt(format!("use_many {denied_call}").into())
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "subagent");
+        answer
+            .send(Verdict::Deny {
+                reason: "subagent denied by gate".into(),
+            })
+            .unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        let parsed: Vec<Value> = serde_json::from_str(&text(&events)).unwrap();
+        assert_eq!(parsed[0]["isError"], true);
+        assert_eq!(parsed[0]["text"], "subagent denied by gate");
+        assert!(!marker_file.exists());
+
+        // Allow parent `subagent`, then deny subagent's internal `write`, `bash`, and `mcp__host__ask`.
+        for (inner_tool, inner_args) in [
+            ("write", json!({"path": "blocked.txt", "content": "x"})),
+            ("bash", json!({"command": "echo hi > blocked_bash.txt"})),
+            (ASK, json!({"text": "hi"})),
+        ] {
+            let sub_task = format!("use {inner_tool} {inner_args}");
+            session
+                .control
+                .prompt(
+                    format!(
+                        "use_many {}",
+                        json!([{"tool": "subagent", "args": {"task": sub_task}}])
+                    )
+                    .into(),
+                )
+                .await
+                .unwrap();
+            let (parent_call, parent_answer) = question(&questions).await;
+            assert_eq!(parent_call.name, "subagent");
+            parent_answer.send(Verdict::Allow).unwrap();
+
+            let (inner_call, inner_answer) = question(&questions).await;
+            assert_eq!(inner_call.name, inner_tool);
+            inner_answer
+                .send(Verdict::Deny {
+                    reason: format!("denied {inner_tool}"),
+                })
+                .unwrap();
+            let (events, end) = turn(&mut session.events).await;
+            assert_eq!(end, TurnEnd::Completed);
+            assert!(text(&events).contains(&format!("denied {inner_tool}")));
+        }
+        assert!(!rig.stage.path("workspace/blocked.txt").exists());
+        assert!(!rig.stage.path("workspace/blocked_bash.txt").exists());
+        assert_eq!(host.runs(), 0);
+
+        // Allow subagent `write` outside `file_scope` AND symlink escape -> both refused.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            rig.stage.path("home"),
+            rig.stage.path("workspace/escape_link"),
+        )
+        .unwrap();
+        let scope_paths = if cfg!(unix) {
+            vec!["../home/outside.txt", "escape_link/outside.txt"]
+        } else {
+            vec!["../home/outside.txt"]
+        };
+        for target in scope_paths {
+            let sub_task = format!("use write {}", json!({"path": target, "content": "escape"}));
+            session
+                .control
+                .prompt(
+                    format!(
+                        "use_many {}",
+                        json!([{"tool": "subagent", "args": {"task": sub_task}}])
+                    )
+                    .into(),
+                )
+                .await
+                .unwrap();
+            question(&questions).await.1.send(Verdict::Allow).unwrap();
+            let (inner_call, inner_answer) = question(&questions).await;
+            assert_eq!(inner_call.name, "write");
+            inner_answer.send(Verdict::Allow).unwrap();
+            let (events, end) = turn(&mut session.events).await;
+            assert_eq!(end, TurnEnd::Completed);
+            assert!(
+                text(&events).contains("file_scope_denied:"),
+                "{target}: {}",
+                text(&events)
+            );
+        }
+        assert!(is_empty(rig.stage.path("home")));
+
+        // Writable parent narrowed with `readOnly: true` -> ONLY `read` + `web_fetch`, ZERO MCP tools!
+        session
+            .control
+            .prompt(
+                format!(
+                    "use_many {}",
+                    json!([
+                        {"tool": "subagent", "args": {"task": "inspect", "readOnly": true}},
+                        {"tool": "subagent", "args": {"task": format!("use {ASK} {{}}"), "readOnly": true}},
+                    ])
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        // Approve both parent `subagent` calls plus the inner hallucinated `ASK` gate check.
+        let mut saw_subagents = 0;
+        let mut inner_ask_allowed = false;
+        while saw_subagents < 2 || !inner_ask_allowed {
+            let (call, answer) = question(&questions).await;
+            if call.name == "subagent" {
+                saw_subagents += 1;
+            } else if call.name == ASK {
+                inner_ask_allowed = true;
+            }
+            answer.send(Verdict::Allow).unwrap();
+        }
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        let parsed: Vec<Value> = serde_json::from_str(&text(&events)).unwrap();
+        let info: Value = serde_json::from_str(parsed[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info["activeTools"], json!(["read", "web_fetch"]));
+        assert!(
+            parsed[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("there is no such tool"),
+            "{}",
+            parsed[1]
+        );
+        assert_eq!(host.runs(), 0);
+        session.control.close().await.unwrap();
+
+        // 2. Read-only parent (`launch.read_only = true`): subagent omits write tools and rejects `readOnly: false`.
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("seen"));
+        let mut ro_launch = subagent_launch(&rig);
+        ro_launch.read_only = true;
+        ro_launch.mcp_servers = vec![host.server.clone()];
+        let mut ro_session = rig.open(ro_launch).await.unwrap();
+        let (_, ro_res) = ask_many(
+            &mut ro_session,
+            json!([
+                {"tool": "subagent", "args": {"task": "inspect"}},
+                {"tool": "subagent", "args": {"task": "say nope", "readOnly": false}},
+            ]),
+        )
+        .await;
+        assert_eq!(ro_res[0]["isError"], false);
+        let ro_info: Value = serde_json::from_str(ro_res[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            ro_info["activeTools"],
+            json!([ASK, LOOK, "read", "web_fetch"])
+        );
+        assert_eq!(ro_res[1]["isError"], true);
+        assert!(
+            ro_res[1]["text"].as_str().unwrap().contains("readOnly"),
+            "{}",
+            ro_res[1]
+        );
+        ro_session.control.close().await.unwrap();
+
+        // 3. `Launch::without_asking` inheritance (PR #291): subagent honors `without_asking = false`!
+        for without_asking in [false, true] {
+            let rig = Rig::new();
+            let mut launch = subagent_launch(&rig);
+            launch.without_asking = without_asking;
+            let mut session = rig.open(launch).await.unwrap();
+            let calls = json!([
+                {"tool": "subagent", "args": {"task": format!("use bash {}", json!({"command": "echo sub | tee ../home/sub_ran"}))}},
+                {"tool": "subagent", "args": {"task": format!("use write {}", json!({"path": "../home/sub_outside", "content": "x"}))}},
+                {"tool": "subagent", "args": {"task": format!("use write {}", json!({"path": "inside.txt", "content": "ok"}))}},
+            ]);
+            let (_, res) = ask_many(&mut session, calls).await;
+            let refusal = "The user of this device does not let agents";
+            assert_eq!(
+                res[0]["text"].as_str().unwrap().starts_with(refusal),
+                !without_asking,
+                "{}",
+                res[0]
+            );
+            assert_eq!(
+                res[1]["text"].as_str().unwrap().starts_with(refusal),
+                !without_asking,
+                "{}",
+                res[1]
+            );
+            assert_eq!(rig.stage.path("home/sub_ran").exists(), without_asking);
+            assert_eq!(rig.stage.path("home/sub_outside").exists(), without_asking);
+            // Writing inside `cwd` works even when `without_asking = false`.
+            assert_eq!(
+                fs::read_to_string(rig.stage.path("workspace/inside.txt")).unwrap(),
+                "ok"
+            );
+            session.control.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subagents_clean_up_all_trees_on_interrupt_and_close_within_budget() {
+        let rig = Rig::new();
+        let mut launch = subagent_launch(&rig);
+        launch.without_asking = true;
+        // Run driver directly in-process (without outer `byok-device` killing the worker) so this
+        // test proves `byok-worker` itself reaps every subagent and bash grandchild (I8).
+        let driver = byok_worker::unpinned_pi_driver();
+        let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
+        let runtime = (driver.runtime)(Arc::new(trees));
+        let mut session = timeout(LONG, open(&*runtime, launch))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let assert_dead = |actors: &[&str]| {
+            let dead = || actors.iter().all(|actor| rig.stage.is_dead(actor));
+            if cfg!(windows) {
+                rig.stage.until("subagent actors are gone", dead);
+            }
+            assert!(dead(), "a process of {actors:?} still runs");
+        };
+
+        // 1. Interrupt with running subagent + bash child/grandchild -> all dead before TurnEnded,
+        // and session stays usable for the next turn.
+        let sub_bash = json!([
+            {"tool": "subagent", "args": {"task": format!("appear_and_bash {}", json!({
+                "actor": "sub_int",
+                "command": tool_stage::run_actor("parent")
+            }))}}
+        ]);
+        session
+            .control
+            .prompt(format!("use_many {sub_bash}").into())
+            .await
+            .unwrap();
+        rig.stage.until("subagent and bash grandchild are up", || {
+            rig.stage.is_up("sub_int") && rig.stage.is_up("parent") && rig.stage.is_up("child")
+        });
+        session.control.interrupt().await.unwrap();
+        let (_, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Interrupted);
+        assert_dead(&["sub_int", "parent", "child"]);
+        assert!(
+            !rig.stage.path("scratch/subagents").exists()
+                || is_empty(rig.stage.path("scratch/subagents"))
+        );
+
+        let (events, end) = ask(&mut session, "say still-alive").await;
+        assert_eq!(
+            (text(&events).as_str(), end),
+            ("still-alive", TurnEnd::Completed)
+        );
+
+        // 2. Concurrent close with 4 hanging `freeze` subagents (ignoring EOF!) + 2 queued calls:
+        // must finish inside `CLOSE_WITHIN = 4s`, kill all 4 active subagents, and never spawn the
+        // 2 queued calls.
+        let freeze_calls: Value = (0..6)
+            .map(|i| json!({"tool": "subagent", "args": {"task": format!("freeze sub_f{i}")}}))
+            .collect();
+        session
+            .control
+            .prompt(format!("use_many {freeze_calls}").into())
+            .await
+            .unwrap();
+        let names: Vec<String> = (0..6).map(|i| format!("sub_f{i}")).collect();
+        rig.stage.until("4 frozen subagents are up", || {
+            names.iter().filter(|name| rig.stage.is_up(name)).count() == 4
+        });
+        let active: Vec<&str> = names
+            .iter()
+            .filter(|name| rig.stage.is_up(name))
+            .map(String::as_str)
+            .collect();
+        let queued: Vec<&str> = names
+            .iter()
+            .filter(|name| !rig.stage.is_up(name))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(active.len(), 4);
+        assert_eq!(queued.len(), 2);
+        let started = std::time::Instant::now();
+        session.control.close().await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "concurrent close took too long: {elapsed:?}"
+        );
+        assert_dead(&active);
+        for name in queued {
+            assert!(!rig.stage.is_up(name), "queued subagent {name} spawned");
+        }
+        assert!(
+            !rig.stage.path("scratch/subagents").exists()
+                || is_empty(rig.stage.path("scratch/subagents"))
+        );
+    }
+
+    /// Regression for I8 finding #1: when a subagent `pi-runtime` exits while its `bash` tool is
+    /// still actively running inside `sub_tools`, teardown must stop & prove the `bash` tree dead
+    /// before releasing the concurrency slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subagent_exit_while_bash_runs_still_reaps_bash_and_releases_slot() {
+        let rig = Rig::new();
+        let mut launch = subagent_launch(&rig);
+        launch.without_asking = true;
+        let driver = byok_worker::unpinned_pi_driver();
+        let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
+        let runtime = (driver.runtime)(Arc::new(trees));
+        let mut session = timeout(LONG, open(&*runtime, launch))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let call = json!([
+            {"tool": "subagent", "args": {"task": format!("bash_then_exit {}", json!({
+                "waitActor": "parent",
+                "command": tool_stage::run_actor("parent")
+            }))}}
+        ]);
+        let (_, res) = ask_many(&mut session, call).await;
+        assert_eq!(res[0]["isError"], true);
+        assert!(
+            res[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("class=runtime_exited"),
+            "{}",
+            res[0]
+        );
+        if cfg!(windows) {
+            rig.stage.until("bash actors dead after subagent exit", || {
+                rig.stage.is_dead("parent")
+                    && (!rig.stage.is_up("child") || rig.stage.is_dead("child"))
+            });
+        }
+        assert!(rig.stage.is_dead("parent"), "bash parent still runs");
+        if rig.stage.is_up("child") {
+            assert!(rig.stage.is_dead("child"), "bash child still runs");
+        }
+        assert!(
+            !rig.stage.path("scratch/subagents").exists()
+                || is_empty(rig.stage.path("scratch/subagents"))
+        );
+
+        // Verify all 4 concurrency slots are cleanly available afterward using a 4-way barrier.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let barrier = Arc::new(Barrier::new(4));
+        let srv = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut id = String::new();
+                    reader.read_line(&mut id).unwrap();
+                    barrier.wait();
+                    writeln!(stream, "ok-{}", id.trim()).unwrap();
+                    stream.flush().unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let four: Value = (0..4)
+            .map(|i| {
+                json!({
+                    "tool": "subagent",
+                    "args": {"task": format!("barrier {}", json!({"addr": addr, "id": format!("s{i}")}))}
+                })
+            })
+            .collect();
+        let (_, four_res) = ask_many(&mut session, four).await;
+        srv.join().unwrap();
+        assert!(
+            four_res.iter().all(|r| r["isError"] == false),
+            "{four_res:?}"
+        );
+        session.control.close().await.unwrap();
+    }
+
+    /// Runnable `SIGKILL` hard-kill test (I8 + I7): kills a real `byok-worker` process while a
+    /// subagent and its `bash` grandchild are running, verifies `close()` reaps every process via
+    /// shared `ProcessTrees` records with zero survivors, and verifies resume discards pending ops.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subagents_do_not_outlive_killed_worker_and_resume_discards_pending() {
+        let rig = Rig::new();
+        let worker_link = rig.stage.path("byok-worker-fake");
+        std::os::unix::fs::symlink(FAKE, &worker_link).unwrap();
+
+        let mut launch_cfg = subagent_launch(&rig);
+        launch_cfg.without_asking = true;
+        let workers = Workers::open(worker_link.clone(), &rig.stage.path("records")).unwrap();
+        let runtime = workers
+            .runtimes(launch_cfg.env.clone())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.descriptor().id.as_str() == "pi")
+            .unwrap();
+        let mut session = timeout(LONG, open(&runtime, launch_cfg.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let sub_bash = json!([
+            {"tool": "subagent", "args": {"task": format!("appear_and_bash {}", json!({
+                "actor": "sub_kill",
+                "command": tool_stage::run_actor("parent")
+            }))}}
+        ]);
+        session
+            .control
+            .prompt(format!("use_many {sub_bash}").into())
+            .await
+            .unwrap();
+        rig.stage.until("subagent and bash actors are up", || {
+            rig.stage.is_up("sub_kill") && rig.stage.is_up("parent") && rig.stage.is_up("child")
+        });
+
+        // Locate and SIGKILL the real worker process.
+        let pids = std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg(&worker_link)
+            .output()
+            .unwrap();
+        let found: Vec<String> = String::from_utf8_lossy(&pids.stdout)
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        stage::kill(&found[0]);
+
+        let (_, end) = turn(&mut session.events).await;
+        assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
+        let session_ref = session.control.session_ref();
+        session.control.close().await.unwrap();
+
+        assert!(
+            rig.stage.is_dead("sub_kill"),
+            "subagent survived worker SIGKILL"
+        );
+        assert!(
+            rig.stage.is_dead("parent"),
+            "bash parent survived worker SIGKILL"
+        );
+        assert!(
+            rig.stage.is_dead("child"),
+            "bash child survived worker SIGKILL"
+        );
+
+        // Record a pending `subagent` operation in the killed session and verify resume discards
+        // it without re-running any subagent (I7).
+        let pending_file = rig
+            .stage
+            .path(&format!("state/{}/left.json", session_ref.0));
+        fs::write(
+            &pending_file,
+            json!([{
+                "operationId": "sub-killed",
+                "toolName": "subagent",
+                "argumentsSha256": "",
+                "dispatched": true
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let mut resumed_launch = launch_cfg;
+        resumed_launch.resume = Some(session_ref);
+        let mut resumed = timeout(LONG, open(&runtime, resumed_launch))
+            .await
+            .unwrap()
+            .unwrap();
+        let (ev, end) = ask(&mut resumed, "say after-sigkill").await;
+        assert_eq!(
+            (text(&ev).as_str(), end),
+            ("after-sigkill", TurnEnd::Completed)
+        );
+        resumed.control.close().await.unwrap();
+        let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
+        assert!(heard.contains("\"type\":\"discard_turn\""), "{heard}");
+        assert!(!heard.contains("\"type\":\"resume_pending\""), "{heard}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subagents_forward_live_usage_and_preserve_partial_usage_without_double_count() {
+        let rig = Rig::new();
+        let mut launch = subagent_launch(&rig);
+        launch.without_asking = true;
+        // OpenAiResponses preserves `input`/`output` directly and passes `cacheRead`/`cacheWrite` verbatim.
+        launch.provider.as_mut().unwrap().protocol = Protocol::OpenAiResponses;
+        let mut session = rig.open(launch).await.unwrap();
+
+        // 1. Normal: parent emits 2 request_usage + 1 ignored turn_usage; 3 subagents each emit
+        // 2 request_usage (including null vs 0) + 1 ignored turn_usage -> exactly 8 Usage events.
+        let sub_work = |base: u64| {
+            format!(
+                "usage_work {}",
+                json!({
+                    "steps": [
+                        {"input": base, "output": 2, "cacheRead": null, "cacheWrite": 0},
+                        {"input": base + 1, "output": 3, "cacheRead": 5, "cacheWrite": null}
+                    ],
+                    "turnUsage": {"input": 9999, "output": 9999},
+                    "reply": format!("u-{base}")
+                })
+            )
+        };
+        let parent_spec = json!({
+            "steps": [
+                {"input": 100, "output": 10, "cacheRead": null, "cacheWrite": null},
+                {"input": 101, "output": 11, "cacheRead": 0, "cacheWrite": null}
+            ],
+            "turnUsage": {"input": 8888, "output": 8888},
+            "calls": [
+                {"tool": "subagent", "args": {"task": sub_work(10)}},
+                {"tool": "subagent", "args": {"task": sub_work(20)}},
+                {"tool": "subagent", "args": {"task": sub_work(30)}},
+            ]
+        });
+        let (events, end) = ask(&mut session, format!("usage_work {parent_spec}")).await;
+        assert_eq!(end, TurnEnd::Completed);
+        let usages: Vec<_> = events
+            .iter()
+            .filter(|ev| matches!(ev, Event::Usage { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(usages.len(), 8, "{usages:?}");
+        // Verify none of the ignored turn_usage values leaked in, and None vs Some(0) survived.
+        assert!(
+            usages.iter().all(|u| !matches!(
+                u,
+                Event::Usage {
+                    input_tokens: Some(8888 | 9999),
+                    ..
+                }
+            )),
+            "{usages:?}"
+        );
+        assert!(usages.contains(&Event::Usage {
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            cache_read_tokens: None,
+            cache_write_tokens: Some(0),
+        }));
+        assert!(usages.contains(&Event::Usage {
+            input_tokens: Some(11),
+            output_tokens: Some(3),
+            cache_read_tokens: Some(5),
+            cache_write_tokens: None,
+        }));
+
+        // 2. Partial failure: subagent emits 2 request_usage then fails -> both counted, no duplicates.
+        let fail_sub = format!(
+            "usage_work {}",
+            json!({
+                "steps": [
+                    {"input": 40, "output": 4, "cacheRead": null, "cacheWrite": null},
+                    {"input": 41, "output": 5, "cacheRead": null, "cacheWrite": null}
+                ],
+                "turnUsage": {"input": 7777, "output": 7777},
+                "error": "upstream 429",
+                "failure": {"kind": "rate_limit", "httpStatus": 429}
+            })
+        );
+        let (events, res) = ask_many(
+            &mut session,
+            json!([{"tool": "subagent", "args": {"task": fail_sub}}]),
+        )
+        .await;
+        assert_eq!(res[0]["isError"], true);
+        let fail_usages: Vec<_> = events
+            .iter()
+            .filter(|ev| matches!(ev, Event::Usage { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            fail_usages,
+            vec![
+                Event::Usage {
+                    input_tokens: Some(40),
+                    output_tokens: Some(4),
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                },
+                Event::Usage {
+                    input_tokens: Some(41),
+                    output_tokens: Some(5),
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                },
+            ]
+        );
+
+        // 3. Cancelled mid-run: subagent emits 2 request_usage then hangs -> interrupt preserves both live.
+        let hang_sub = format!(
+            "usage_work {}",
+            json!({
+                "steps": [
+                    {"input": 50, "output": 6, "cacheRead": null, "cacheWrite": null},
+                    {"input": 51, "output": 7, "cacheRead": null, "cacheWrite": null}
+                ],
+                "hang": true
+            })
+        );
+        session
+            .control
+            .prompt(
+                format!(
+                    "use_many {}",
+                    json!([{"tool": "subagent", "args": {"task": hang_sub}}])
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        let mut cancel_usages = Vec::new();
+        while cancel_usages.len() < 2 {
+            let ev = next(&mut session.events).await.unwrap();
+            if matches!(ev, Event::Usage { .. }) {
+                cancel_usages.push(ev);
+            }
+        }
+        session.control.interrupt().await.unwrap();
+        let (rest, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Interrupted);
+        cancel_usages.extend(
+            rest.into_iter()
+                .filter(|ev| matches!(ev, Event::Usage { .. })),
+        );
+        assert_eq!(cancel_usages.len(), 2, "{cancel_usages:?}");
+
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subagents_isolate_keys_redact_spill_logs_and_discard_pending_on_resume() {
+        const SEARCH_KEY: &str = "tvly-subagent-secret-8888";
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("seen"));
+        let mut launch_cfg = subagent_launch(&rig);
+        launch_cfg.without_asking = true;
+        launch_cfg.mcp_servers = vec![host.server.clone()];
+        launch_cfg.env.insert("COPY_KEY".into(), KEY.into());
+        launch_cfg
+            .env
+            .insert("COPY_SEARCH".into(), SEARCH_KEY.into());
+        let mut search_keys = SearchKeys::default();
+        search_keys.insert("tavily".into(), vec![ProviderKey::new(SEARCH_KEY.into())]);
+        launch_cfg.search_keys = search_keys;
+        launch_cfg.search = Some(WebSearch {
+            route: SearchRoute::Tool(SearchToolBackend::Single {
+                target: SearchToolTarget {
+                    provider: SearchToolProvider::Tavily,
+                    endpoint: None,
+                    credential: None,
+                },
+                count: Some(3),
+            }),
+            max_searches: Some(2),
+        });
+
+        let mut session = rig.open(launch_cfg.clone()).await.unwrap();
+
+        // 1. Subagent `bash` env has neither ProviderKey nor SearchKeys nor MCP capability URL.
+        let (env_events, env_res) = ask_many(
+            &mut session,
+            json!([{"tool": "subagent", "args": {"task": format!("use bash {}", json!({"command": "env"}))}}]),
+        )
+        .await;
+        assert_eq!(env_res[0]["isError"], false);
+        let env_out = env_res[0]["text"].as_str().unwrap();
+        assert!(!env_out.contains(KEY), "{env_out}");
+        assert!(!env_out.contains(SEARCH_KEY), "{env_out}");
+        assert!(!env_out.contains("COPY_KEY"), "{env_out}");
+        assert!(!env_out.contains("COPY_SEARCH"), "{env_out}");
+        assert!(!format!("{env_events:?}").contains(KEY));
+        assert!(!format!("{env_events:?}").contains(SEARCH_KEY));
+
+        // 2. Oversized subagent output (> 2000 lines) with secret -> redacted BEFORE spill log!
+        let (spill_events, spill_res) = ask_many(
+            &mut session,
+            json!([{"tool": "subagent", "args": {"task": format!("long_text {}", json!({"lines": 2100, "secret": true}))}}]),
+        )
+        .await;
+        assert_eq!(spill_res[0]["isError"], false);
+        let truncated = spill_res[0]["text"].as_str().unwrap();
+        assert!(
+            truncated.contains("Showing lines 1-2000 of 2100"),
+            "{truncated}"
+        );
+        assert!(truncated.contains("pi-subagent-"), "{truncated}");
+        assert!(truncated.contains("[redacted]"), "{truncated}");
+        assert!(!truncated.contains(KEY), "{truncated}");
+        assert!(!format!("{spill_events:?}").contains(KEY));
+
+        let spill_files: Vec<_> = fs::read_dir(rig.stage.path("scratch"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("pi-subagent-") && n.ends_with(".log"))
+            })
+            .collect();
+        assert_eq!(spill_files.len(), 1, "{spill_files:?}");
+        let spilled = fs::read_to_string(&spill_files[0]).unwrap();
+        assert!(spilled.contains("row 2100 token=[redacted]"));
+        assert!(!spilled.contains(KEY));
+
+        // 3. Zero occurrences of either secret anywhere on disk under stage (scratch, state, workspace).
+        assert_eq!(rig.stage.files_with(KEY), Vec::<String>::new());
+        assert_eq!(rig.stage.files_with(SEARCH_KEY), Vec::<String>::new());
+
+        // 4. I7 recovery: parent dies with a pending `subagent` operation -> resume discards it
+        // without re-running it and keeps I12 tool definitions intact.
+        let (_, end) = ask(&mut session, "die_subagent").await;
+        assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
+        let session_ref = session.control.session_ref();
+        session.control.close().await.unwrap();
+
+        launch_cfg.resume = Some(session_ref);
+        let mut resumed = rig.open(launch_cfg).await.unwrap();
+        let (events, end) = ask(&mut resumed, "say recovered").await;
+        assert_eq!(
+            (text(&events).as_str(), end),
+            ("recovered", TurnEnd::Completed)
+        );
+        resumed.control.close().await.unwrap();
+
+        let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
+        assert!(heard.contains("\"type\":\"discard_turn\""), "{heard}");
+        assert!(!heard.contains("\"type\":\"resume_pending\""), "{heard}");
+    }
 }
 
 #[cfg(unix)]
@@ -1779,7 +3059,7 @@ mod on_unix {
         text.lines().map(|line| line.trim().to_owned()).collect()
     }
 
-    fn worker(rig: &Rig) -> String {
+    pub(super) fn worker(rig: &Rig) -> String {
         let path = rig.stage.path("byok-worker");
         let found = lines(Command::new("pgrep").arg("-f").arg(path));
         assert_eq!(found.len(), 1, "{found:?}");
@@ -1796,7 +3076,7 @@ mod on_unix {
         lines(Command::new("ps").args(["eww", "-o", "command=", "-p", pid])).concat()
     }
 
-    fn kill(pid: &str) {
+    pub(super) fn kill(pid: &str) {
         let status = Command::new("kill").args(["-9", pid]).status().unwrap();
         assert!(status.success());
     }
@@ -2431,6 +3711,1531 @@ async fn executes_tavily_tool_search_with_separate_startup_credential() {
         vec![format!("Bearer {SEARCH_KEY}")]
     );
     assert_eq!(rig.stage.files_with(SEARCH_KEY), Vec::<String>::new());
+}
+
+/// Real `pi-runtime` acceptance tests for ADR-0016 (all 6 acceptance criteria + `without_asking`
+/// inheritance). Run with:
+/// `BYOK_TEST_PI=/path/to/pi-runtime cargo test -p byok-worker --test pi real_pi_subagents -- --ignored --test-threads=1`
+mod real_pi_subagents {
+    use super::*;
+    use std::sync::Condvar;
+    use std::sync::atomic::AtomicUsize;
+
+    enum ModelReply {
+        Text {
+            text: String,
+            input_tokens: u64,
+            output_tokens: u64,
+        },
+        ToolCalls {
+            calls: Vec<(String, Value)>,
+            input_tokens: u64,
+            output_tokens: u64,
+        },
+        Error {
+            status: u16,
+            message: String,
+            kind: &'static str,
+        },
+        Hold {
+            release: Arc<(std::sync::Mutex<bool>, Condvar)>,
+        },
+    }
+
+    struct MockModel {
+        base_url: String,
+        recorded: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl MockModel {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&Value, &str, usize) -> ModelReply + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let counter = Arc::new(AtomicUsize::new(0));
+            let handler = Arc::new(handler);
+            let rec_srv = recorded.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let handler = handler.clone();
+                    let recorded = rec_srv.clone();
+                    let counter = counter.clone();
+                    std::thread::spawn(move || {
+                        let _ = serve_anthropic(stream, &*handler, &recorded, &counter);
+                    });
+                }
+            });
+            Self { base_url, recorded }
+        }
+
+        fn recorded(&self) -> Vec<(String, Value)> {
+            self.recorded.lock().unwrap().clone()
+        }
+    }
+
+    fn serve_anthropic<F>(
+        mut stream: TcpStream,
+        handler: &F,
+        recorded: &std::sync::Mutex<Vec<(String, Value)>>,
+        counter: &AtomicUsize,
+    ) -> io::Result<()>
+    where
+        F: Fn(&Value, &str, usize) -> ModelReply,
+    {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let (mut length, mut key) = (0usize, String::new());
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? <= 2 {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap_or(0),
+                    "authorization" | "x-api-key" => {
+                        key = value.trim().trim_start_matches("Bearer ").to_owned();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut raw = vec![0; length];
+        reader.read_exact(&mut raw)?;
+        let body: Value = serde_json::from_slice(&raw).unwrap_or_default();
+        let num = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        recorded.lock().unwrap().push((key.clone(), body.clone()));
+
+        let write_ev = |stream: &mut TcpStream, event: &Value| -> io::Result<()> {
+            writeln!(stream, "event: {}", event["type"].as_str().unwrap())?;
+            write!(stream, "data: {event}\n\n")?;
+            stream.flush()
+        };
+
+        match handler(&body, &key, num) {
+            ModelReply::Error {
+                status,
+                message,
+                kind,
+            } => {
+                let payload = json!({"type": "error", "error": {"type": kind, "message": message}})
+                    .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Error\r\ncontent-type: application/json\r\n\
+                     connection: close\r\ncontent-length: {}\r\n\r\n{payload}",
+                    payload.len()
+                )
+            }
+            ModelReply::Text {
+                text,
+                input_tokens,
+                output_tokens,
+            } => {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+                )?;
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "message_start", "message": {
+                        "id": format!("m{num}"), "type": "message", "role": "assistant", "content": [],
+                        "model": "test-model", "stop_reason": null, "stop_sequence": null,
+                        "usage": {"input_tokens": input_tokens, "output_tokens": 1}
+                    }}),
+                )?;
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                )?;
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+                )?;
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "content_block_stop", "index": 0}),
+                )?;
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                        "usage": {"output_tokens": output_tokens}}),
+                )?;
+                write_ev(&mut stream, &json!({"type": "message_stop"}))
+            }
+            ModelReply::ToolCalls {
+                calls,
+                input_tokens,
+                output_tokens,
+            } => {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+                )?;
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "message_start", "message": {
+                        "id": format!("m{num}"), "type": "message", "role": "assistant", "content": [],
+                        "model": "test-model", "stop_reason": null, "stop_sequence": null,
+                        "usage": {"input_tokens": input_tokens, "output_tokens": 1}
+                    }}),
+                )?;
+                for (idx, (name, args)) in calls.into_iter().enumerate() {
+                    let id = format!("call-{num}-{idx}");
+                    write_ev(
+                        &mut stream,
+                        &json!({"type": "content_block_start", "index": idx,
+                            "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+                    )?;
+                    write_ev(
+                        &mut stream,
+                        &json!({"type": "content_block_delta", "index": idx,
+                            "delta": {"type": "input_json_delta", "partial_json": args.to_string()}}),
+                    )?;
+                    write_ev(
+                        &mut stream,
+                        &json!({"type": "content_block_stop", "index": idx}),
+                    )?;
+                }
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                        "usage": {"output_tokens": output_tokens}}),
+                )?;
+                write_ev(&mut stream, &json!({"type": "message_stop"}))
+            }
+            ModelReply::Hold { release } => {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+                )?;
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "message_start", "message": {
+                        "id": format!("m{num}"), "type": "message", "role": "assistant", "content": [],
+                        "model": "test-model", "stop_reason": null, "stop_sequence": null,
+                        "usage": {"input_tokens": 5, "output_tokens": 1}
+                    }}),
+                )?;
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                )?;
+                write_ev(
+                    &mut stream,
+                    &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "holding"}}),
+                )?;
+                let (lock, cvar) = &*release;
+                let guard = lock.lock().unwrap();
+                drop(cvar.wait_while(guard, |done| !*done));
+                let _ = write_ev(
+                    &mut stream,
+                    &json!({"type": "content_block_stop", "index": 0}),
+                );
+                let _ = write_ev(
+                    &mut stream,
+                    &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                        "usage": {"output_tokens": 2}}),
+                );
+                write_ev(&mut stream, &json!({"type": "message_stop"}))
+            }
+        }
+    }
+
+    fn is_subagent_request(body: &Value) -> bool {
+        body["system"].to_string().contains("ephemeral subagent")
+    }
+
+    fn last_user_text(body: &Value) -> String {
+        let Some(messages) = body["messages"].as_array() else {
+            return String::new();
+        };
+        for message in messages.iter().rev() {
+            if message["role"] != "user" {
+                continue;
+            }
+            if let Some(s) = message["content"].as_str() {
+                return s.to_owned();
+            }
+            if let Some(parts) = message["content"].as_array() {
+                let mut out = Vec::new();
+                for part in parts {
+                    if let Some(t) = part["text"].as_str() {
+                        out.push(t.to_owned());
+                    } else if part["type"] == "tool_result" {
+                        out.push(part["content"].to_string());
+                    }
+                }
+                return out.join("\n");
+            }
+        }
+        String::new()
+    }
+
+    fn tool_results(body: &Value) -> Vec<(String, bool)> {
+        let Some(messages) = body["messages"].as_array() else {
+            return Vec::new();
+        };
+        let Some(last) = messages.last() else {
+            return Vec::new();
+        };
+        let Some(parts) = last["content"].as_array() else {
+            return Vec::new();
+        };
+        parts
+            .iter()
+            .filter(|part| part["type"] == "tool_result")
+            .map(|part| {
+                let text = part["content"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|p| p["text"].as_str())
+                    .or_else(|| part["content"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                (text, part["is_error"] == true)
+            })
+            .collect()
+    }
+
+    /// ADR-0016 Acceptance #1: 3 parallel subagents verified by barrier, ordered results, and I12
+    /// byte-for-byte prefix stability across turns and resume.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn real_pi_subagents_parallel_execution_and_i12_prefix() {
+        let rig = Rig::new();
+        let barrier = Arc::new(Barrier::new(3));
+        let b_srv = barrier.clone();
+        let model = MockModel::start(move |body, _, _| {
+            if is_subagent_request(body) {
+                let prompt = last_user_text(body);
+                b_srv.wait();
+                return ModelReply::Text {
+                    text: format!("sub-done:{prompt}"),
+                    input_tokens: 11,
+                    output_tokens: 3,
+                };
+            }
+            let results = tool_results(body);
+            if !results.is_empty() {
+                let joined: Vec<String> = results.into_iter().map(|(t, _)| t).collect();
+                return ModelReply::Text {
+                    text: format!("summary:{}", joined.join("|")),
+                    input_tokens: 20,
+                    output_tokens: 5,
+                };
+            }
+            let prompt = last_user_text(body);
+            if prompt == "fanout" {
+                ModelReply::ToolCalls {
+                    calls: vec![
+                        ("subagent".into(), json!({"task": "t1", "label": "one"})),
+                        ("subagent".into(), json!({"task": "t2", "label": "two"})),
+                        ("subagent".into(), json!({"task": "t3", "label": "three"})),
+                    ],
+                    input_tokens: 15,
+                    output_tokens: 4,
+                }
+            } else {
+                ModelReply::Text {
+                    text: format!("echo:{prompt}"),
+                    input_tokens: 25,
+                    output_tokens: 4,
+                }
+            }
+        });
+
+        let mut launch = rig.launch();
+        launch.provider = Some(provider(model.base_url.clone()));
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let (events, end) = ask(&mut session, "fanout").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert_eq!(
+            text(&events),
+            "summary:[subagent: one]\nsub-done:t1|[subagent: two]\nsub-done:t2|[subagent: three]\nsub-done:t3"
+        );
+        let (events2, end2) = ask(&mut session, "turn-two").await;
+        assert_eq!(
+            (text(&events2).as_str(), end2),
+            ("echo:turn-two", TurnEnd::Completed)
+        );
+        let session_ref = session.control.session_ref();
+        session.control.close().await.unwrap();
+
+        // Resume and verify I12 prefix holds across all parent requests.
+        launch.resume = Some(session_ref);
+        let mut resumed = rig.open(launch).await.unwrap();
+        let (events3, end3) = ask(&mut resumed, "after-resume").await;
+        assert_eq!(
+            (text(&events3).as_str(), end3),
+            ("echo:after-resume", TurnEnd::Completed)
+        );
+        resumed.control.close().await.unwrap();
+
+        let parent_bodies: Vec<Value> = model
+            .recorded()
+            .into_iter()
+            .map(|(_, body)| body)
+            .filter(|body| !is_subagent_request(body))
+            .collect();
+        assert_eq!(parent_bodies.len(), 4);
+        go_on(&parent_bodies);
+    }
+
+    /// ADR-0016 Acceptance #2: peak concurrency strictly == 4 for 6 calls, >16 rejected immediately,
+    /// and depth = 1 excludes parent-only tools.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn real_pi_subagents_concurrency_cap_queue_limit_and_depth_one() {
+        let rig = Rig::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let six_barrier = Arc::new(Barrier::new(4));
+        let six_seen = Arc::new(AtomicUsize::new(0));
+        let overflow_seen = Arc::new(AtomicUsize::new(0));
+        let sub_tool_names = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let (a_srv, p_srv, sb_srv, ss_srv, os_srv, st_srv) = (
+            active.clone(),
+            peak.clone(),
+            six_barrier.clone(),
+            six_seen.clone(),
+            overflow_seen.clone(),
+            sub_tool_names.clone(),
+        );
+        let model = MockModel::start(move |body, _, _| {
+            if is_subagent_request(body) {
+                let prompt = last_user_text(body);
+                if prompt == "check-tools" {
+                    let names: Vec<String> = body["tools"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| t["name"].as_str().map(ToOwned::to_owned))
+                        .collect();
+                    *st_srv.lock().unwrap() = names;
+                    return ModelReply::Text {
+                        text: "checked".into(),
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    };
+                }
+                if prompt.starts_with("six-") {
+                    let cur = a_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    p_srv.fetch_max(cur, Ordering::SeqCst);
+                    let idx = ss_srv.fetch_add(1, Ordering::SeqCst);
+                    if idx < 4 {
+                        sb_srv.wait();
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    a_srv.fetch_sub(1, Ordering::SeqCst);
+                    return ModelReply::Text {
+                        text: format!("done-{prompt}"),
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    };
+                }
+                if prompt.starts_with("ov-") {
+                    os_srv.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(250));
+                    return ModelReply::Text {
+                        text: format!("done-{prompt}"),
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    };
+                }
+            }
+            let results = tool_results(body);
+            if !results.is_empty() {
+                let ok = results.iter().filter(|(_, err)| !*err).count();
+                let queue_err = results
+                    .iter()
+                    .filter(|(txt, err)| {
+                        *err && txt.contains(
+                            "subagent queue limit exceeded: at most 16 in-flight (4 concurrent)",
+                        )
+                    })
+                    .count();
+                return ModelReply::Text {
+                    text: format!("ok={ok},queue_err={queue_err}"),
+                    input_tokens: 10,
+                    output_tokens: 3,
+                };
+            }
+            match last_user_text(body).as_str() {
+                "run-six" => ModelReply::ToolCalls {
+                    calls: (0..6)
+                        .map(|i| ("subagent".into(), json!({"task": format!("six-{i}")})))
+                        .collect(),
+                    input_tokens: 10,
+                    output_tokens: 3,
+                },
+                "run-eighteen" => ModelReply::ToolCalls {
+                    calls: (0..18)
+                        .map(|i| ("subagent".into(), json!({"task": format!("ov-{i}")})))
+                        .collect(),
+                    input_tokens: 10,
+                    output_tokens: 3,
+                },
+                "check-depth" => ModelReply::ToolCalls {
+                    calls: vec![("subagent".into(), json!({"task": "check-tools"}))],
+                    input_tokens: 10,
+                    output_tokens: 3,
+                },
+                other => panic!("unexpected prompt: {other}"),
+            }
+        });
+
+        let mut launch = rig.launch();
+        launch.provider = Some(provider(model.base_url.clone()));
+        let mut session = rig.open(launch).await.unwrap();
+
+        let (ev6, end6) = ask(&mut session, "run-six").await;
+        assert_eq!(
+            (text(&ev6).as_str(), end6),
+            ("ok=6,queue_err=0", TurnEnd::Completed)
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+
+        let (ev18, end18) = ask(&mut session, "run-eighteen").await;
+        assert_eq!(
+            (text(&ev18).as_str(), end18),
+            ("ok=16,queue_err=2", TurnEnd::Completed)
+        );
+        assert_eq!(overflow_seen.load(Ordering::SeqCst), 16);
+
+        let (evd, endd) = ask(&mut session, "check-depth").await;
+        assert_eq!(
+            (text(&evd).as_str(), endd),
+            ("ok=1,queue_err=0", TurnEnd::Completed)
+        );
+        let names = sub_tool_names.lock().unwrap().clone();
+        assert!(!names.contains(&"subagent".to_owned()), "{names:?}");
+        assert!(!names.contains(&"todo".to_owned()), "{names:?}");
+        session.control.close().await.unwrap();
+    }
+
+    /// ADR-0016 Acceptance #3 + PR #291: ToolGate, read_only, narrowed readOnly=true zero-MCP,
+    /// file_scope, and `without_asking = false` inheritance.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn real_pi_subagents_tool_gate_read_only_without_asking_and_file_scope() {
+        let rig = Rig::new();
+        let host = Host::start(&rig, plain(), Some("seen"));
+        let (tool_gate, questions) = gate();
+        let narrowed_tools = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let nt_srv = narrowed_tools.clone();
+
+        let model = MockModel::start(move |body, _, _| {
+            if is_subagent_request(body) {
+                let results = tool_results(body);
+                if !results.is_empty() {
+                    return ModelReply::Text {
+                        text: results[0].0.clone(),
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    };
+                }
+                match last_user_text(body).as_str() {
+                    "write-blocked" => ModelReply::ToolCalls {
+                        calls: vec![(
+                            "write".into(),
+                            json!({"path": "gated.txt", "content": "nope"}),
+                        )],
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    },
+                    "write-outside" => ModelReply::ToolCalls {
+                        calls: vec![(
+                            "write".into(),
+                            json!({"path": "../home/escape.txt", "content": "nope"}),
+                        )],
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    },
+                    "narrow-check" => {
+                        *nt_srv.lock().unwrap() = body["tools"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|t| t["name"].as_str().map(ToOwned::to_owned))
+                            .collect();
+                        ModelReply::Text {
+                            text: "narrow-ok".into(),
+                            input_tokens: 5,
+                            output_tokens: 2,
+                        }
+                    }
+                    other => panic!("unexpected sub prompt: {other}"),
+                }
+            } else {
+                let results = tool_results(body);
+                if !results.is_empty() {
+                    return ModelReply::Text {
+                        text: results[0].0.clone(),
+                        input_tokens: 10,
+                        output_tokens: 2,
+                    };
+                }
+                match last_user_text(body).as_str() {
+                    "gated" => ModelReply::ToolCalls {
+                        calls: vec![("subagent".into(), json!({"task": "write-blocked"}))],
+                        input_tokens: 10,
+                        output_tokens: 2,
+                    },
+                    "scope" => ModelReply::ToolCalls {
+                        calls: vec![("subagent".into(), json!({"task": "write-outside"}))],
+                        input_tokens: 10,
+                        output_tokens: 2,
+                    },
+                    "narrow" => ModelReply::ToolCalls {
+                        calls: vec![(
+                            "subagent".into(),
+                            json!({"task": "narrow-check", "readOnly": true}),
+                        )],
+                        input_tokens: 10,
+                        output_tokens: 2,
+                    },
+                    other => panic!("unexpected parent prompt: {other}"),
+                }
+            }
+        });
+
+        let mut launch = rig.launch();
+        launch.provider = Some(provider(model.base_url.clone()));
+        launch.mcp_servers = vec![host.server.clone()];
+        launch.tool_gate = Some(tool_gate);
+        launch.file_scope = Some(vec![FileRoot {
+            path: rig.stage.path("workspace"),
+            writable: true,
+        }]);
+        let mut session = rig.open(launch).await.unwrap();
+
+        // Deny inner `write` at ToolGate -> file not written.
+        session.control.prompt("gated".into()).await.unwrap();
+        let (parent_call, parent_ans) = question(&questions).await;
+        assert_eq!(parent_call.name, "subagent");
+        parent_ans.send(Verdict::Allow).unwrap();
+        let (inner_call, inner_ans) = question(&questions).await;
+        assert_eq!(inner_call.name, "write");
+        inner_ans
+            .send(Verdict::Deny {
+                reason: "write denied".into(),
+            })
+            .unwrap();
+        let (ev, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert!(text(&ev).contains("write denied"));
+        assert!(!rig.stage.path("workspace/gated.txt").exists());
+
+        // Allow inner `write` outside file_scope -> file_scope_denied.
+        session.control.prompt("scope".into()).await.unwrap();
+        question(&questions).await.1.send(Verdict::Allow).unwrap();
+        question(&questions).await.1.send(Verdict::Allow).unwrap();
+        let (ev, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert!(text(&ev).contains("file_scope_denied:"));
+        assert!(is_empty(rig.stage.path("home")));
+
+        // Narrowed `readOnly: true` exposes ONLY `read` and `web_fetch` (zero MCP tools).
+        session.control.prompt("narrow".into()).await.unwrap();
+        question(&questions).await.1.send(Verdict::Allow).unwrap();
+        let (ev, end) = turn(&mut session.events).await;
+        assert_eq!((text(&ev).as_str(), end), ("narrow-ok", TurnEnd::Completed));
+        assert_eq!(*narrowed_tools.lock().unwrap(), vec!["read", "web_fetch"]);
+        session.control.close().await.unwrap();
+
+        // Verify `Launch::without_asking = false` is inherited by real-pi subagent.
+        let rig = Rig::new();
+        let model = MockModel::start(|body, _, _| {
+            if is_subagent_request(body) {
+                let results = tool_results(body);
+                if !results.is_empty() {
+                    return ModelReply::Text {
+                        text: results[0].0.clone(),
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    };
+                }
+                return ModelReply::ToolCalls {
+                    calls: vec![(
+                        "bash".into(),
+                        json!({"command": "echo no > ../home/sub_cmd"}),
+                    )],
+                    input_tokens: 5,
+                    output_tokens: 2,
+                };
+            }
+            let results = tool_results(body);
+            if !results.is_empty() {
+                return ModelReply::Text {
+                    text: results[0].0.clone(),
+                    input_tokens: 5,
+                    output_tokens: 2,
+                };
+            }
+            ModelReply::ToolCalls {
+                calls: vec![("subagent".into(), json!({"task": "run-bash"}))],
+                input_tokens: 5,
+                output_tokens: 2,
+            }
+        });
+        let mut launch = rig.launch();
+        launch.provider = Some(provider(model.base_url.clone()));
+        launch.without_asking = false;
+        let mut session = rig.open(launch).await.unwrap();
+        let (ev, end) = ask(&mut session, "go").await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert!(
+            text(&ev).contains("The user of this device does not let agents"),
+            "{}",
+            text(&ev)
+        );
+        assert!(!rig.stage.path("home/sub_cmd").exists());
+        session.control.close().await.unwrap();
+    }
+
+    /// ADR-0016 Acceptance #4: active `Control::interrupt()`, active `Control::close()`, and
+    /// real `SIGKILL` of `byok-worker` zero-orphan cleanup + I7 no-replay on resume.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn real_pi_subagents_cancel_close_and_hard_kill_cleanup() {
+        let rig = Rig::new();
+        let release = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        let rel_srv = release.clone();
+        let bash_cmd = tool_stage::run_actor("parent");
+        let cmd_srv = bash_cmd.clone();
+        let model = MockModel::start(move |body, _, _| {
+            if is_subagent_request(body) {
+                let prompt = last_user_text(body);
+                if prompt == "run-bash" {
+                    return ModelReply::ToolCalls {
+                        calls: vec![("bash".into(), json!({"command": cmd_srv}))],
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    };
+                }
+                return ModelReply::Hold {
+                    release: rel_srv.clone(),
+                };
+            }
+            let results = tool_results(body);
+            if !results.is_empty() {
+                return ModelReply::Text {
+                    text: "after".into(),
+                    input_tokens: 5,
+                    output_tokens: 2,
+                };
+            }
+            match last_user_text(body).as_str() {
+                "start" => ModelReply::ToolCalls {
+                    calls: vec![
+                        ("subagent".into(), json!({"task": "run-bash"})),
+                        ("subagent".into(), json!({"task": "hold-1"})),
+                    ],
+                    input_tokens: 5,
+                    output_tokens: 2,
+                },
+                "after-resume" => ModelReply::Text {
+                    text: "resumed-clean".into(),
+                    input_tokens: 5,
+                    output_tokens: 2,
+                },
+                other => panic!("unexpected prompt: {other}"),
+            }
+        });
+
+        let mut launch = rig.launch();
+        launch.env.extend(tool_stage::launch(&rig.stage).env);
+        launch.provider = Some(provider(model.base_url.clone()));
+        launch.without_asking = true;
+
+        // 1. Active `Control::interrupt()` with running subagents + bash grandchild.
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        session.control.prompt("start".into()).await.unwrap();
+        rig.stage
+            .until("subagent bash actor is up (interrupt)", || {
+                rig.stage.is_up("parent") && rig.stage.is_up("child")
+            });
+        session.control.interrupt().await.unwrap();
+        let (_, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Interrupted);
+        if cfg!(windows) {
+            rig.stage.until("bash actors dead after interrupt", || {
+                rig.stage.is_dead("parent") && rig.stage.is_dead("child")
+            });
+        }
+        assert!(rig.stage.is_dead("parent"));
+        assert!(rig.stage.is_dead("child"));
+        assert!(
+            !rig.stage.path("scratch/subagents").exists()
+                || is_empty(rig.stage.path("scratch/subagents"))
+        );
+
+        // 2. Active `Control::close()` while real `pi-runtime` subagents + bash grandchild run.
+        for actor in ["parent.pid", "child.pid"] {
+            let _ = fs::remove_file(rig.stage.path(actor));
+        }
+        session.control.prompt("start".into()).await.unwrap();
+        rig.stage.until("subagent bash actor is up (close)", || {
+            rig.stage.is_up("parent") && rig.stage.is_up("child")
+        });
+        session.control.close().await.unwrap();
+        if cfg!(windows) {
+            rig.stage.until("bash actors dead after close", || {
+                rig.stage.is_dead("parent") && rig.stage.is_dead("child")
+            });
+        }
+        assert!(rig.stage.is_dead("parent"));
+        assert!(rig.stage.is_dead("child"));
+        assert!(
+            !rig.stage.path("scratch/subagents").exists()
+                || is_empty(rig.stage.path("scratch/subagents"))
+        );
+
+        // 3. Real `SIGKILL` of `byok-worker` while real `pi-runtime` subagents + bash grandchild
+        // run -> `close()` reaps every child & grandchild, and resume discards pending ops (I7).
+        #[cfg(unix)]
+        {
+            for actor in ["parent.pid", "child.pid"] {
+                let _ = fs::remove_file(rig.stage.path(actor));
+            }
+            let mut killed_session = rig.open(launch.clone()).await.unwrap();
+            killed_session.control.prompt("start".into()).await.unwrap();
+            rig.stage.until("subagent bash actor is up (SIGKILL)", || {
+                rig.stage.is_up("parent") && rig.stage.is_up("child")
+            });
+            let worker_pid = on_unix::worker(&rig);
+            on_unix::kill(&worker_pid);
+            let (_, end) = turn(&mut killed_session.events).await;
+            assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
+            let session_ref = killed_session.control.session_ref();
+            killed_session.control.close().await.unwrap();
+            assert!(rig.stage.is_dead("parent"), "bash parent survived SIGKILL");
+            assert!(rig.stage.is_dead("child"), "bash child survived SIGKILL");
+
+            // Resume verifies no subagent is replayed after hard-kill (I7).
+            let mut resumed_launch = launch;
+            resumed_launch.resume = Some(session_ref);
+            let mut resumed = rig.open(resumed_launch).await.unwrap();
+            let (ev, end) = ask(&mut resumed, "after-resume").await;
+            assert_eq!(
+                (text(&ev).as_str(), end),
+                ("resumed-clean", TurnEnd::Completed)
+            );
+            resumed.control.close().await.unwrap();
+        }
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    /// ADR-0016 Acceptance #5: exact live `Event::Usage` count (normal + partial failure).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn real_pi_subagents_live_usage_accounting() {
+        let rig = Rig::new();
+        let fail_steps = Arc::new(AtomicUsize::new(0));
+        let fs_srv = fail_steps.clone();
+
+        let model = MockModel::start(move |body, _, _| {
+            if is_subagent_request(body) {
+                let prompt = last_user_text(body);
+                let results = tool_results(body);
+                if prompt.contains("partial-fail")
+                    || !results.is_empty() && body["messages"].to_string().contains("partial-fail")
+                {
+                    let step = fs_srv.fetch_add(1, Ordering::SeqCst);
+                    if step < 2 {
+                        return ModelReply::ToolCalls {
+                            calls: vec![("read".into(), json!({"path": "data.txt"}))],
+                            input_tokens: 30 + step as u64,
+                            output_tokens: 4,
+                        };
+                    }
+                    return ModelReply::Error {
+                        status: 400,
+                        message: "bad request on step 3".into(),
+                        kind: "invalid_request_error",
+                    };
+                }
+                if results.is_empty() {
+                    return ModelReply::ToolCalls {
+                        calls: vec![("read".into(), json!({"path": "data.txt"}))],
+                        input_tokens: 12,
+                        output_tokens: 3,
+                    };
+                }
+                return ModelReply::Text {
+                    text: "sub-read-ok".into(),
+                    input_tokens: 13,
+                    output_tokens: 4,
+                };
+            }
+            let results = tool_results(body);
+            if !results.is_empty() {
+                return ModelReply::Text {
+                    text: "done".into(),
+                    input_tokens: 22,
+                    output_tokens: 5,
+                };
+            }
+            match last_user_text(body).as_str() {
+                "normal-8" => ModelReply::ToolCalls {
+                    calls: vec![
+                        ("subagent".into(), json!({"task": "s1"})),
+                        ("subagent".into(), json!({"task": "s2"})),
+                        ("subagent".into(), json!({"task": "s3"})),
+                    ],
+                    input_tokens: 21,
+                    output_tokens: 5,
+                },
+                "partial" => ModelReply::ToolCalls {
+                    calls: vec![("subagent".into(), json!({"task": "partial-fail"}))],
+                    input_tokens: 40,
+                    output_tokens: 5,
+                },
+                other => panic!("unexpected prompt: {other}"),
+            }
+        });
+
+        let mut launch = rig.launch();
+        fs::write(rig.stage.path("workspace/data.txt"), "hello").unwrap();
+        launch.provider = Some(provider(model.base_url.clone()));
+        let mut session = rig.open(launch).await.unwrap();
+
+        // Parent 2 requests + 3 subagents x 2 requests = 8 Event::Usage events.
+        let (ev1, end1) = ask(&mut session, "normal-8").await;
+        assert_eq!(end1, TurnEnd::Completed);
+        let mut u1_inputs: Vec<Option<u64>> = ev1
+            .iter()
+            .filter_map(|e| {
+                if let Event::Usage { input_tokens, .. } = e {
+                    Some(*input_tokens)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        u1_inputs.sort_unstable();
+        assert_eq!(
+            u1_inputs,
+            vec![
+                Some(12),
+                Some(12),
+                Some(12),
+                Some(13),
+                Some(13),
+                Some(13),
+                Some(21),
+                Some(22),
+            ]
+        );
+
+        // Parent 2 requests + failing subagent's 2 billed requests + 1 failed HTTP 400 physical
+        // request (`pi-runtime` emits one `request_usage` with all-`None` fields per failed
+        // attempt, preserving `StepGranularity::Step` and `None` vs `Some(0)` without duplicates).
+        let (ev2, end2) = ask(&mut session, "partial").await;
+        assert_eq!(end2, TurnEnd::Completed);
+        let u2: Vec<Event> = ev2
+            .iter()
+            .filter(|e| matches!(e, Event::Usage { .. }))
+            .cloned()
+            .collect();
+        let step = |input: Option<u64>, output: Option<u64>| Event::Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+        };
+        assert_eq!(
+            u2,
+            vec![
+                step(Some(40), Some(5)),
+                step(Some(30), Some(4)),
+                step(Some(31), Some(4)),
+                step(None, None),
+                step(Some(22), Some(5)),
+            ]
+        );
+        session.control.close().await.unwrap();
+    }
+
+    /// ADR-0016 Acceptance #6: I9 key isolation across subagent env, args, scratch, state, gate,
+    /// errors, and wire events.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn real_pi_subagents_i9_key_isolation() {
+        const MARKER: &str = "sk-subagent-marker-9f2b-0000000000";
+        let rig = Rig::new();
+        let model = MockModel::start(|body, key, _| {
+            assert_eq!(key, MARKER);
+            if is_subagent_request(body) {
+                let results = tool_results(body);
+                if !results.is_empty() {
+                    return ModelReply::Text {
+                        text: format!("env-checked:{}", results[0].0),
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    };
+                }
+                let prompt = last_user_text(body);
+                if prompt == "echo-err" {
+                    return ModelReply::Error {
+                        status: 401,
+                        message: format!("invalid key {key}"),
+                        kind: "authentication_error",
+                    };
+                }
+                return ModelReply::ToolCalls {
+                    calls: vec![("bash".into(), json!({"command": "env"}))],
+                    input_tokens: 5,
+                    output_tokens: 2,
+                };
+            }
+            let results = tool_results(body);
+            if !results.is_empty() {
+                return ModelReply::Text {
+                    text: results
+                        .into_iter()
+                        .map(|(t, _)| t)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    input_tokens: 10,
+                    output_tokens: 2,
+                };
+            }
+            ModelReply::ToolCalls {
+                calls: vec![
+                    ("subagent".into(), json!({"task": "check-env"})),
+                    ("subagent".into(), json!({"task": "echo-err"})),
+                ],
+                input_tokens: 10,
+                output_tokens: 2,
+            }
+        });
+
+        let mut launch = rig.launch();
+        launch.provider = Some(provider(model.base_url.clone()));
+        launch.provider_key = Some(ProviderKey::new(MARKER.into()));
+        launch.without_asking = true;
+        let mut session = rig.open(launch).await.unwrap();
+        let (events, end) = ask(&mut session, "audit-keys").await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert!(!format!("{events:?}").contains(MARKER));
+        session.control.close().await.unwrap();
+        assert_eq!(rig.stage.files_with(MARKER), Vec::<String>::new());
+    }
+}
+
+mod track_2a {
+    use super::*;
+    use byok_platform::process_tree::ProcessTrees;
+    use byok_runtime::{
+        PrepareInput, PreparedHistoryMessage, PreparedLaunch, PreparedRole, RateLimitWindow,
+        RateLimits,
+    };
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    use std::process::Stdio;
+    use tokio::io::{
+        AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader as AsyncBufReader,
+    };
+    use tokio::net::TcpListener as AsyncTcpListener;
+    use tokio::process::Command as AsyncCommand;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn fake_prepare_input(rig: &Rig, session_id: &str, prompt: &str) -> PrepareInput {
+        let _ = rig.stage.launch();
+        let mut env = rig.stage.env();
+        env.insert(stage::FAKE_PI.into(), "1".into());
+        for name in ["HOME", "USERPROFILE"] {
+            env.insert(name.into(), rig.stage.path("home").into());
+        }
+        PrepareInput {
+            cwd: rig.stage.path("workspace"),
+            scratch: rig.stage.path("scratch"),
+            records: rig.stage.path("records"),
+            env,
+            executable: Some(FAKE.into()),
+            instructions: Some("prepared-system".into()),
+            provider: provider(rig.model.url("")),
+            mcp_servers: Vec::new(),
+            images: false,
+            session_id: session_id.into(),
+            history: vec![
+                PreparedHistoryMessage {
+                    role: PreparedRole::User,
+                    text: "earlier user".into(),
+                },
+                PreparedHistoryMessage {
+                    role: PreparedRole::Assistant,
+                    text: "earlier assistant".into(),
+                },
+            ],
+            prompt: prompt.into(),
+            hide_built_in_tools: true,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_pi_prepare_seed_digest_and_rate_limits() {
+        let rig = Rig::new();
+        let session_id = "11111111-1111-4111-8111-111111111111";
+        let driver = byok_worker::unpinned_pi_driver();
+        assert!(driver.descriptor.prepare_input);
+        let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
+        let runtime = (driver.runtime)(Arc::new(trees));
+
+        let mut bad_input = fake_prepare_input(&rig, session_id, "inspect");
+        bad_input.scratch = PathBuf::from("relative-scratch");
+        assert!(runtime.prepare(bad_input).await.is_err());
+
+        let input = fake_prepare_input(&rig, session_id, "inspect");
+        let prepared = runtime.prepare(input.clone()).await.unwrap();
+        assert_eq!(prepared.runtime_name, "pi-runtime");
+        assert_eq!(prepared.runtime_version, "0.0.0");
+        assert_eq!(prepared.runtime_commit, "0".repeat(40));
+        assert!(prepared.tool_names.is_empty());
+        assert!(!rig.stage.path("state").join(session_id).exists());
+
+        // Matching digest + seeded history + hidden built-ins succeeds.
+        let mut launch = rig.launch_of(FAKE.into());
+        launch.env.insert(stage::FAKE_PI.into(), "1".into());
+        launch.instructions = Some("prepared-system".into());
+        launch.prepared = Some(PreparedLaunch {
+            session_id: session_id.into(),
+            history: input.history.clone(),
+            expected_request_body_sha256: prepared.body_sha256.clone(),
+            hide_built_in_tools: true,
+        });
+        let mut session = open(&*runtime, launch.clone()).await.unwrap();
+        let (events, end) = ask(&mut session, "inspect").await;
+        assert_eq!(end, TurnEnd::Completed);
+        let info: Value = serde_json::from_str(&text(&events)).unwrap();
+        assert_eq!(info["activeTools"], json!([]));
+        assert_eq!(info["seededHistory"].as_array().unwrap().len(), 2);
+        session.control.close().await.unwrap();
+
+        // Pre-existing session directory is rejected.
+        assert!(open(&*runtime, launch.clone()).await.is_err());
+
+        // Resume combined with prepared launch is rejected.
+        let mut resume_launch = launch;
+        resume_launch.resume = Some(SessionRef(session_id.into()));
+        assert!(open(&*runtime, resume_launch).await.is_err());
+
+        // Digest mismatch fails with FailureClass::InvalidRequest and preserves code text.
+        let mismatch_id = "22222222-2222-4222-8222-222222222222";
+        let mut mismatch_launch = rig.launch_of(FAKE.into());
+        mismatch_launch
+            .env
+            .insert(stage::FAKE_PI.into(), "1".into());
+        mismatch_launch.instructions = Some("prepared-system".into());
+        mismatch_launch.prepared = Some(PreparedLaunch {
+            session_id: mismatch_id.into(),
+            history: input.history,
+            expected_request_body_sha256: "f".repeat(64),
+            hide_built_in_tools: true,
+        });
+        let mut mismatch_session = open(&*runtime, mismatch_launch).await.unwrap();
+        let (_, end) = ask(&mut mismatch_session, "inspect").await;
+        match end {
+            TurnEnd::Failed {
+                message,
+                evidence,
+                class,
+            } => {
+                assert!(message.contains("request_digest_mismatch"), "{message}");
+                assert_eq!(evidence, Evidence::Structured);
+                assert_eq!(class, FailureClass::InvalidRequest);
+            }
+            other @ (TurnEnd::Completed | TurnEnd::Interrupted) => {
+                panic!("expected request_digest_mismatch failure, got {other:?}")
+            }
+        }
+        mismatch_session.control.close().await.unwrap();
+
+        // Non-empty rateLimits emits Event::RateLimits; empty omits it.
+        let mut rl_launch = rig.launch_of(FAKE.into());
+        rl_launch.env.insert(stage::FAKE_PI.into(), "1".into());
+        let mut rl_session = open(&*runtime, rl_launch).await.unwrap();
+        let sample = json!({
+            "requests": {"limit": 100, "remaining": 42, "resetAfterSeconds": 12.5},
+            "retryAfterSeconds": 3.0
+        });
+        let (events, end) = ask(&mut rl_session, format!("rate_limits {sample}")).await;
+        assert_eq!(end, TurnEnd::Completed);
+        let emitted: Vec<RateLimits> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::RateLimits(limits) => Some(*limits),
+                Event::Text { .. }
+                | Event::ToolStarted { .. }
+                | Event::ToolEnded { .. }
+                | Event::Usage { .. }
+                | Event::TurnEnded(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            emitted,
+            vec![RateLimits {
+                requests: Some(RateLimitWindow {
+                    limit: Some(100),
+                    remaining: Some(42),
+                    reset_at: None,
+                    reset_after_seconds: Some(12.5),
+                }),
+                retry_after_seconds: Some(3.0),
+                ..RateLimits::default()
+            }]
+        );
+        let (events, end) = ask(&mut rl_session, "rate_limits {}").await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::RateLimits(_)))
+        );
+        rl_session.control.close().await.unwrap();
+    }
+
+    async fn read_http_post_body(listener: &AsyncTcpListener) -> (tokio::net::TcpStream, Vec<u8>) {
+        let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("expected HTTP request")
+            .unwrap();
+        let mut reader = AsyncBufReader::new(stream);
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = val.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).await.unwrap();
+        (reader.into_inner(), body)
+    }
+
+    async fn reply_chat_sse(mut stream: tokio::net::TcpStream, headers: &str, body: &str) {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+
+    fn chat_text_sse(text: &str) -> String {
+        let c1 = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":"stop"}]});
+        let c2 = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}});
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn real_pi_prepare_rate_limits_and_host_search() {
+        let rig = Rig::new();
+        let mut launch = rig.launch();
+        let runtime = rig.runtime(&launch).await;
+        // The raw RPC leg must use the same verified executable as the worker.
+        let found = probe(&runtime, launch.clone()).await.unwrap();
+        let executable = found.executable;
+
+        // 1. Mode::Host web_search filters + structuredContent -> hostReceipt.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("cwd")).unwrap();
+            fs::create_dir(dir.path().join("home")).unwrap();
+            fs::create_dir(dir.path().join("state")).unwrap();
+            let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg_path = dir.path().join("pi-search.json");
+            let cfg = json!({
+                "api": "openai-completions",
+                "provider": "ollama",
+                "local": true,
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "fixture",
+                "sessionDir": dir.path().join("state"),
+                "sessionId": "host-search-e2e",
+                "contextWindow": 32000,
+                "maxTokens": 2048,
+                "search": {
+                    "mode": "auto",
+                    "fallback": { "type": "host" },
+                    "maxSearches": 1
+                }
+            });
+            fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+            let server = tokio::spawn(async move {
+                let (s1, _b1) = read_http_post_body(&listener).await;
+                let args = json!({
+                    "query": "rust 2026",
+                    "allowedDomains": ["rust-lang.org"],
+                    "blockedDomains": ["spam.example"],
+                    "recencyDays": 30
+                });
+                let tc = json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_ws_1",
+                                "type": "function",
+                                "function": {"name": "web_search", "arguments": args.to_string()}
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                let u1 = json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}});
+                reply_chat_sse(
+                    s1,
+                    "",
+                    &format!("data: {tc}\n\ndata: {u1}\n\ndata: [DONE]\n\n"),
+                )
+                .await;
+                let (s2, _b2) = read_http_post_body(&listener).await;
+                reply_chat_sse(s2, "", &chat_text_sse("done")).await;
+            });
+
+            let mut child = AsyncCommand::new(&executable)
+                .current_dir(dir.path().join("cwd"))
+                .env("HOME", dir.path().join("home"))
+                .args(["--mode", "rpc", "--host-config"])
+                .arg(&cfg_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut lines = AsyncBufReader::new(child.stdout.take().unwrap()).lines();
+            let mut saw_sources = None;
+            stdin
+                .write_all(b"{\"id\":1,\"type\":\"prompt\",\"message\":\"search\"}\n")
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+            while let Some(line) = timeout(Duration::from_secs(30), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                match frame["type"].as_str() {
+                    Some("external_tool_request") => {
+                        assert_eq!(frame["toolName"], "web_search");
+                        assert_eq!(
+                            frame["arguments"]["allowedDomains"],
+                            json!(["rust-lang.org"])
+                        );
+                        assert_eq!(
+                            frame["arguments"]["blockedDomains"],
+                            json!(["spam.example"])
+                        );
+                        assert_eq!(frame["arguments"]["recencyDays"], 30);
+                        let reply = json!({
+                            "id": 2,
+                            "type": "external_tool_response",
+                            "requestId": frame["requestId"],
+                            "result": {
+                                "content": [{"type": "text", "text": "found"}],
+                                "isError": false,
+                                "structuredContent": {
+                                    "provider": "codex-delegated",
+                                    "searches": 1,
+                                    "sources": [{
+                                        "url": "https://www.rust-lang.org/",
+                                        "title": "Rust",
+                                        "snippet": "fast and safe"
+                                    }]
+                                }
+                            }
+                        });
+                        stdin
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        stdin.flush().await.unwrap();
+                    }
+                    Some("search_sources") => {
+                        saw_sources = Some(frame);
+                    }
+                    Some("agent_settled") => {
+                        assert_eq!(frame["outcome"], "completed", "{frame}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            stdin
+                .write_all(b"{\"id\":3,\"type\":\"stop\"}\n")
+                .await
+                .unwrap();
+            stdin.flush().await.unwrap();
+            let _ = child.wait().await.unwrap();
+            server.await.unwrap();
+            let sources = saw_sources.expect("expected search_sources frame");
+            assert_eq!(sources["data"]["provider"], "codex-delegated");
+            assert_eq!(
+                sources["data"]["sources"][0]["provenance"],
+                json!("hostReceipt")
+            );
+        }
+
+        // 2 & 3. RateLimits + prepare + seed_history + byte-identical digest + tamper rejection.
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let session_id = "33333333-3333-4333-8333-333333333333";
+
+        let prep_input = PrepareInput {
+            cwd: rig.stage.path("workspace"),
+            scratch: rig.stage.path("scratch"),
+            records: rig.stage.path("records"),
+            env: launch.env.clone(),
+            executable: Some(executable.clone()),
+            instructions: Some("prepared-system".into()),
+            provider: Provider {
+                protocol: Protocol::OpenAiChat,
+                vendor: None,
+                plan: None,
+                base_url: base_url.clone(),
+                model: "fixture".into(),
+                context_tokens: 32000,
+                output_tokens: 2048,
+                cache_retention: Some(CacheRetention::Off),
+                allow_lan_http: false,
+                ca_cert_path: None,
+                headers: std::collections::BTreeMap::new(),
+            },
+            mcp_servers: Vec::new(),
+            images: false,
+            session_id: session_id.into(),
+            history: vec![
+                PreparedHistoryMessage {
+                    role: PreparedRole::User,
+                    text: "earlier q".into(),
+                },
+                PreparedHistoryMessage {
+                    role: PreparedRole::Assistant,
+                    text: "earlier a".into(),
+                },
+            ],
+            prompt: "final question".into(),
+            hide_built_in_tools: true,
+        };
+        let prepared = runtime.prepare(prep_input.clone()).await.unwrap();
+        assert_eq!(prepared.runtime_name, "pi-runtime");
+        let manifest: Value =
+            serde_json::from_str(include_str!("../src/pi/manifest.json")).unwrap();
+        assert_eq!(prepared.runtime_version, manifest["version"]);
+        assert_eq!(prepared.runtime_commit, manifest["commit"]);
+        assert_eq!(prepared.runtime_commit.len(), 40);
+        assert!(
+            prepared
+                .runtime_commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+
+        let listener_arc = Arc::new(listener);
+        let srv_listener = listener_arc.clone();
+        let server = tokio::spawn(async move {
+            let (stream, body) = read_http_post_body(&srv_listener).await;
+            reply_chat_sse(
+                stream,
+                "x-ratelimit-limit-requests: 120\r\nx-ratelimit-remaining-requests: 119\r\n",
+                &chat_text_sse("matched"),
+            )
+            .await;
+            body
+        });
+
+        let mut tamper_launch = launch.clone();
+        launch.provider = Some(prep_input.provider.clone());
+        launch.instructions = prep_input.instructions.clone();
+        launch.prepared = Some(PreparedLaunch {
+            session_id: session_id.into(),
+            history: prep_input.history.clone(),
+            expected_request_body_sha256: prepared.body_sha256.clone(),
+            hide_built_in_tools: true,
+        });
+        let mut session = open(&runtime, launch).await.unwrap();
+        let (events, end) = ask(&mut session, "final question").await;
+        assert_eq!(end, TurnEnd::Completed);
+        let posted = server.await.unwrap();
+        assert_eq!(sha256_hex(&posted), prepared.body_sha256);
+        assert_eq!(posted.len() as u64, prepared.body_bytes);
+        let rl = events.iter().find_map(|event| match event {
+            Event::RateLimits(limits) => Some(limits.as_ref()),
+            Event::Text { .. }
+            | Event::ToolStarted { .. }
+            | Event::ToolEnded { .. }
+            | Event::Usage { .. }
+            | Event::TurnEnded(_) => None,
+        });
+        let rl = rl.expect("expected Event::RateLimits from response headers");
+        assert_eq!(rl.requests.as_ref().and_then(|w| w.remaining), Some(119));
+        session.control.close().await.unwrap();
+
+        // Tampered digest produces request_digest_mismatch with zero HTTP requests.
+        tamper_launch.provider = Some(prep_input.provider);
+        tamper_launch.instructions = prep_input.instructions;
+        tamper_launch.prepared = Some(PreparedLaunch {
+            session_id: "44444444-4444-4444-8444-444444444444".into(),
+            history: prep_input.history,
+            expected_request_body_sha256: "0".repeat(64),
+            hide_built_in_tools: true,
+        });
+        let mut tamper_session = open(&runtime, tamper_launch).await.unwrap();
+        let (_, end) = ask(&mut tamper_session, "final question").await;
+        match end {
+            TurnEnd::Failed {
+                message,
+                evidence,
+                class,
+            } => {
+                assert!(message.contains("request_digest_mismatch"), "{message}");
+                assert_eq!(evidence, Evidence::Structured);
+                assert_eq!(class, FailureClass::InvalidRequest);
+            }
+            other @ (TurnEnd::Completed | TurnEnd::Interrupted) => {
+                panic!("expected request_digest_mismatch failure, got {other:?}")
+            }
+        }
+        assert!(
+            timeout(Duration::from_millis(200), listener_arc.accept())
+                .await
+                .is_err(),
+            "tampered digest must send zero HTTP requests"
+        );
+        tamper_session.control.close().await.unwrap();
+    }
 }
 
 #[test]

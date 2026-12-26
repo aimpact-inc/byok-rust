@@ -17,8 +17,9 @@ pub use ear::{Answer, Profile};
 use crate::content::{self, Account, Model, name};
 use crate::routine;
 use crate::rules::{
-    Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan, QuotaNow,
-    Refusal, Replaced, Reply, Scope, Setup, Step, Thread, Title, Turn,
+    Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan,
+    ProviderAvailability, QuotaNow, Refusal, Replaced, Reply, Scope, Setup, Step, Thread, Title,
+    Turn,
 };
 use crate::store::rows::{Record as _, change, load};
 use crate::store::{
@@ -37,7 +38,7 @@ use byok_store::actions::ActionStore;
 use byok_store::blobs::BlobStore;
 use byok_store::runs::{RowCheck, RunError, RunStore, WakingRow, write_rows};
 use byok_wire::v9::UniqueList;
-use byok_wire::v9::common::ToolsetId;
+use byok_wire::v9::common::{SkillId, ToolsetId};
 use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget};
 use ear::{Context, Ear, Told};
 use std::collections::BTreeSet;
@@ -62,6 +63,17 @@ const LATER_MS: u64 = 60 * 60 * 1000;
 /// What a product decides about its Bots.
 #[async_trait]
 pub trait Product: Send + Sync {
+    /// Called before publishing a successful coordinated main-thread answer. Products with
+    /// mutable assignments return their conditional writes or withhold the answer. No external
+    /// effects here: a write conflict repeats this decision against the latest assignment.
+    async fn lead_answer(
+        &self,
+        _ended: crate::store::Ended<'_>,
+        _made: &[crate::rules::Row],
+    ) -> Result<crate::store::LeadAnswer, StoreError> {
+        Ok(crate::store::LeadAnswer::Publish(Vec::new()))
+    }
+
     /// Where the next turn of a thread runs. [`Thread::provider`] is the model that the thread
     /// keeps, and [`Thread::account`] the sign-in that can go on with its session.
     async fn place(&self, tenant: &TenantId, thread: &Thread) -> Result<Placed, StoreError>;
@@ -93,6 +105,8 @@ pub struct Place {
     pub can_resume: bool,
     pub target: ExecutionTarget,
     pub toolsets: Option<UniqueList<ToolsetId, 1, 17>>,
+    /// Required local skills projected into the execution workspace; changes start a fresh session.
+    pub skills: Option<UniqueList<SkillId, 1, 16>>,
     /// See [`Opening::tools_version`](crate::content::Opening::tools_version).
     pub tools_version: String,
     /// The registered actions that the Bot can propose. A change of them starts a new session.
@@ -128,6 +142,8 @@ impl DeviceLimit {
 #[derive(Clone, Debug, Default)]
 pub struct Choice {
     pub models: Vec<Model>,
+    /// Models withheld because this device's tool-authorization policy blocks unattended runs.
+    pub withheld: Vec<String>,
     /// The model that the owner picked for new threads, when it can take no work and so is not among
     /// `models`. A thread that gets its model now shows the owner this for as long as it keeps it.
     pub replaces: Option<Replaced>,
@@ -316,6 +332,19 @@ impl Turns {
         said: Said,
         now: u64,
     ) -> Result<Reply, Error> {
+        self.say_with_audience(tenant, by, said, crate::rules::Audience::DirectOwner, now)
+            .await
+    }
+
+    /// Takes a message of `by` with an explicit [`Audience`](crate::rules::Audience).
+    pub async fn say_with_audience(
+        &self,
+        tenant: &TenantId,
+        by: &PersonId,
+        said: Said,
+        audience: crate::rules::Audience,
+        now: u64,
+    ) -> Result<Reply, Error> {
         let call = Call {
             request: Some(said.request),
             basis: Vec::new(),
@@ -324,6 +353,7 @@ impl Turns {
                 thread: said.thread,
                 new: said.new,
                 sender: by.to_string(),
+                audience,
                 message: said.message,
                 coalesce: Some(said.coalesce),
             },
@@ -365,6 +395,24 @@ impl Turns {
         }
         if let Intent::Forward { what, .. } = &mut call.intent {
             *what = self.passed_on(tenant, by, what).await?;
+        }
+        if let Intent::OpenThread {
+            bot,
+            routine: false,
+            provider: Some(provider),
+            availability,
+            ..
+        } = &mut call.intent
+        {
+            let choice = self.product.choice(tenant, bot).await?;
+            call.basis.extend(choice.basis);
+            *availability = if choice.models.iter().any(|model| model.id == *provider) {
+                ProviderAvailability::Available
+            } else if choice.withheld.iter().any(|id| id == provider) {
+                ProviderAvailability::ToolAuthorizationUnsupported
+            } else {
+                ProviderAvailability::Unavailable
+            };
         }
         if let Intent::CloseThread {
             thread,
@@ -498,6 +546,12 @@ impl Turns {
             effects.first().map(|effect| effect.row.at),
             rooms.first().map(|room| room.row.at),
             first(self.bots.reports_due(u64::MAX, None, 1).await?),
+            first(
+                self.runs
+                    .store()
+                    .waking_rows(crate::rules::OutboxItem::AREA, u64::MAX, None, 1)
+                    .await?,
+            ),
             Some(self.clean_at.load(Relaxed)),
         ];
         Ok(times.into_iter().flatten().min())
@@ -520,6 +574,13 @@ impl Turns {
         self.report(now, &mut failed).await?;
         self.fill_rooms(now, &mut failed).await?;
         self.wake_threads(now, &mut failed, &mut approved).await?;
+        for (row, error) in crate::outbox::advance_store(self.runs.store(), now).await? {
+            failed.push(Trouble {
+                tenant: row.tenant,
+                what: format!("outbox item {}", row.key),
+                error: error.into(),
+            });
+        }
         self.clean(now, &mut failed).await?;
         Ok(Round { failed, approved })
     }
@@ -1007,6 +1068,7 @@ impl Turns {
             turn.authority,
             &place.target,
             &place.toolsets,
+            &place.skills,
             tools_version,
             actions,
         );
@@ -1041,7 +1103,13 @@ impl Turns {
             let fresh = matches!(plan, Plan::Fresh { .. });
             let state = state.as_ref().filter(|_| fresh || !knows);
             let text = context.message(&request, state);
-            let offer = opening.offer(plan, &context.earlier, &text, &envelope);
+            let offer = opening.offer(
+                plan,
+                &context.earlier,
+                context.working_state.as_ref(),
+                &text,
+                &envelope,
+            );
             offer.map_err(|error| {
                 *unfit.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
                 backend(error)

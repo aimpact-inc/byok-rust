@@ -347,6 +347,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -392,8 +393,11 @@ dependencies = [
  "byok-runtime",
  "byok-store",
  "byok-wire",
+ "bytes",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "http",
+ "http-body",
  "http-body-util",
  "httpdate",
  "hyper",
@@ -406,6 +410,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "unicode-normalization",
  "url",
  "uuid",
  "zeroize",

@@ -54,6 +54,7 @@ async fn routine(stage: &Stage, name: &str) {
         bot: bot(),
         schedule: serde_json::from_value::<Schedule>(schedule).unwrap(),
         prompt: Prompt::new("Report").unwrap(),
+        work_class: None,
     };
     let (routines, now) = (stage.routines(), stage.now());
     let made = routines.create(&tenant(), &owner(), &new, now).await;
@@ -67,6 +68,7 @@ async fn open(stage: &Stage, name: &str) {
         routine: false,
         title: Title::new(name).unwrap(),
         provider: None,
+        availability: ProviderAvailability::Available,
     };
     command(stage, intent).await;
 }
@@ -237,6 +239,8 @@ async fn wants_a_thread(stage: &mut Stage, name: &str) {
         new: turn(name),
         request: "It is time.".into(),
         authority: Authority::Owner,
+        audience: byok_bot_collaboration::rules::Audience::DirectOwner,
+        work_class: byok_bot_collaboration::rules::WorkClass::Maintenance,
     };
     // The Host does this itself.
     let bots = Bots::new(stage.host().runs().clone());

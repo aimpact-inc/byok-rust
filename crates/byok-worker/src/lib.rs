@@ -11,6 +11,7 @@ mod cli;
 mod gate;
 mod pi;
 mod redact;
+mod search;
 mod skills;
 pub mod tools;
 
@@ -247,6 +248,82 @@ async fn session(
             }
             return Ok(());
         }
+        Some(ToWorker::AccountStatus {
+            runtime,
+            records,
+            cwd,
+            executable,
+        }) => {
+            let redactor = Redactor::new(None, &[]);
+            let launch = probe_launch(cwd, executable);
+            let query = async {
+                let driver = find_driver(&drivers, &runtime, &records)?;
+                driver.account_status(launch).await
+            };
+            let answer = tokio::select! {
+                answer = query => answer,
+                frame = frames.recv() => return match frame.transpose()? {
+                    None => Ok(()),
+                    Some(_) => Err(PipeError::Unexpected("no session is open")),
+                },
+            };
+            match answer {
+                Ok(status) => send(out, ToDevice::AccountStatus(status)).await,
+                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
+            }
+            return Ok(());
+        }
+        Some(ToWorker::AccountUsage {
+            runtime,
+            records,
+            cwd,
+            executable,
+        }) => {
+            let redactor = Redactor::new(None, &[]);
+            let launch = probe_launch(cwd, executable);
+            let query = async {
+                let driver = find_driver(&drivers, &runtime, &records)?;
+                driver.account_usage(launch).await
+            };
+            let answer = tokio::select! {
+                answer = query => answer,
+                frame = frames.recv() => return match frame.transpose()? {
+                    None => Ok(()),
+                    Some(_) => Err(PipeError::Unexpected("no session is open")),
+                },
+            };
+            match answer {
+                Ok(usage) => send(out, ToDevice::AccountUsage(usage)).await,
+                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
+            }
+            return Ok(());
+        }
+        Some(ToWorker::Prepare(mut input)) => {
+            input.env = std::env::vars_os().collect();
+            let redactor = Redactor::new(None, &input.mcp_servers);
+            let query = async {
+                let driver = drivers
+                    .iter()
+                    .find(|driver| driver.descriptor.prepare_input)
+                    .ok_or_else(|| OpenError::Unsupported("prepare_input".into()))?;
+                let trees = ProcessTrees::open(&input.records)
+                    .map_err(|error| OpenError::Failed(error.to_string()))?;
+                let runtime = (driver.runtime)(Arc::new(trees));
+                runtime.prepare(*input).await
+            };
+            let answer = tokio::select! {
+                answer = query => answer,
+                frame = frames.recv() => return match frame.transpose()? {
+                    None => Ok(()),
+                    Some(_) => Err(PipeError::Unexpected("no session is open")),
+                },
+            };
+            match answer {
+                Ok(prepared) => send(out, ToDevice::Prepared(prepared)).await,
+                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
+            }
+            return Ok(());
+        }
         Some(_) => return Err(PipeError::Unexpected("the launch comes first")),
     };
     let provider_key = if launch.provider_key {
@@ -305,6 +382,7 @@ async fn session(
             skills: launch.skills,
             search: launch.search,
             search_keys,
+            prepared: launch.prepared,
         };
         if is_probe {
             let found = byok_runtime::probe(&*runtime, launch).await;
@@ -379,6 +457,9 @@ async fn session(
                 | ToWorker::Probe(_)
                 | ToWorker::ListProviders { .. }
                 | ToWorker::ListModels { .. }
+                | ToWorker::AccountStatus { .. }
+                | ToWorker::AccountUsage { .. }
+                | ToWorker::Prepare(_)
                 | ToWorker::Key(_)
                 | ToWorker::SearchKeys(_),
             ) => {
@@ -389,18 +470,54 @@ async fn session(
 }
 
 fn find(drivers: &[Driver], launch: &pipe::Launch) -> Result<Box<dyn Runtime>, OpenError> {
+    find_driver(drivers, &launch.runtime, &launch.records)
+}
+
+fn find_driver(
+    drivers: &[Driver],
+    runtime: &byok_kernel::Executor,
+    records: &std::ffi::OsStr,
+) -> Result<Box<dyn Runtime>, OpenError> {
     let driver = drivers
         .iter()
-        .find(|driver| driver.descriptor.id == launch.runtime)
+        .find(|driver| driver.descriptor.id == *runtime)
         .ok_or_else(|| {
             OpenError::Unavailable(Unavailable {
                 cause: UnavailableCause::NotInstalled,
                 reason: "this worker does not have it".into(),
             })
         })?;
-    let trees = ProcessTrees::open(Path::new(&launch.records))
+    let trees = ProcessTrees::open(Path::new(records))
         .map_err(|error| OpenError::Failed(error.to_string()))?;
     Ok((driver.runtime)(Arc::new(trees)))
+}
+
+fn probe_launch(cwd: std::ffi::OsString, executable: Option<std::ffi::OsString>) -> Launch {
+    let cwd = std::path::PathBuf::from(cwd);
+    Launch {
+        scratch: cwd.clone(),
+        state: cwd.clone(),
+        cwd,
+        env: std::env::vars_os().collect(),
+        executable: executable.map(Into::into),
+        model: None,
+        effort: None,
+        instructions: None,
+        provider: None,
+        subscription: false,
+        resume: None,
+        provider_key: None,
+        mcp_servers: Vec::new(),
+        tool_gate: None,
+        file_scope: None,
+        read_only: false,
+        without_asking: false,
+        images: false,
+        skills: Vec::new(),
+        search: None,
+        search_keys: byok_runtime::SearchKeys::default(),
+        prepared: None,
+    }
 }
 
 fn refusal(error: OpenError, redactor: &Redactor) -> OpenError {

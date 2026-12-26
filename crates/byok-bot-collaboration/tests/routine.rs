@@ -41,6 +41,7 @@ fn new(name: &str) -> New {
         bot: bot(),
         schedule: daily(),
         prompt: Prompt::new("Daily report\nShort.").unwrap(),
+        work_class: None,
     }
 }
 

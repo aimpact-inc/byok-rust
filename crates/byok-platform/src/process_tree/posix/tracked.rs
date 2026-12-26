@@ -33,6 +33,9 @@ pub(super) struct Tracked {
     pub quiet: u32,
     /// The same for all looks, without the trees that its processes own.
     empty: u32,
+    /// Monotonic table sequence when the tree entered `OWNED`, and the latest table applied to it.
+    pub born_seq: u64,
+    pub last_table_seq: u64,
 }
 
 impl Tracked {
@@ -53,6 +56,8 @@ impl Tracked {
             stopped_before: false,
             quiet: 0,
             empty: 0,
+            born_seq: 0,
+            last_table_seq: 0,
         }
     }
 

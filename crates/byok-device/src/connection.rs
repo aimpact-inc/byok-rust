@@ -16,6 +16,7 @@ use crate::blobs::Blobs;
 use crate::http::{Answer, Ask, Client, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, StoredPairing};
 use crate::mailbox::{Halt, Lost, Transport};
+use crate::preparations::{INPUT_PREPARATION_CAPABILITY, PreparationReceipts};
 use crate::profiles::Profiles;
 use crate::runtimes::Scan;
 use crate::skills::SKILL_SELECTION_CAPABILITY;
@@ -177,6 +178,21 @@ impl Introduction {
             ..self
         })
     }
+
+    /// Announces that this device handles `agent.input.preparation` and prepared offers (`ADR-0015`).
+    pub fn with_input_preparation(self) -> Result<Self, PayloadError> {
+        let mut capabilities = self.capabilities.to_vec();
+        if !capabilities
+            .iter()
+            .any(|cap| cap == INPUT_PREPARATION_CAPABILITY)
+        {
+            capabilities.push(INPUT_PREPARATION_CAPABILITY.to_owned());
+        }
+        Ok(Self {
+            capabilities: List::new(capabilities)?,
+            ..self
+        })
+    }
 }
 
 /// Asks in the name of one installation, and of no later one of the same identity.
@@ -289,6 +305,11 @@ impl HttpTransport {
     /// The profiles that this installation gets. `store` is the one of [`Self::profiles_file`].
     pub fn profiles(&self, store: Arc<dyn ProfileStore>) -> Profiles {
         Profiles::new(store, Arc::new(self.session.clone()))
+    }
+
+    /// The HTTP client for `agent.input.preparation` completion uploads and readbacks.
+    pub fn preparation_receipts(&self) -> Arc<dyn PreparationReceipts> {
+        Arc::new(self.session.clone())
     }
 
     fn introduced(&self) -> MutexGuard<'_, watch::Receiver<Introduction>> {

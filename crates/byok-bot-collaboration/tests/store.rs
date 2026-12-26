@@ -198,6 +198,7 @@ fn opens(id: &str) -> Intent {
         routine: false,
         title: Title::new("Work").unwrap(),
         provider: None,
+        availability: ProviderAvailability::Available,
     }
 }
 
@@ -206,6 +207,7 @@ fn send(to: &str, new: &str) -> Intent {
         thread: thread(to),
         new: turn(new),
         sender: "owner".into(),
+        audience: Audience::DirectOwner,
         message: Message {
             id: new.into(),
             text: "text".into(),
@@ -367,6 +369,7 @@ fn result(attempt: &'static str, session: &str, asks: Vec<NewAsk>, deeds: Vec<De
             note: None,
             asks,
             deeds,
+            working_state: None,
         },
         session: Some(session.into()),
         used: None,
@@ -387,12 +390,18 @@ fn hands_out(to: &str, new: &str) -> Deed {
         provider: "provider".into(),
         reason: "reason".into(),
         request: "request".into(),
+        work_class: None,
     }
 }
 
 fn tells(to: &str, new: &str) -> Deed {
     let (thread, turn, text) = (thread(to), turn(new), "text".into());
-    Deed::Message { thread, turn, text }
+    Deed::Message {
+        thread,
+        turn,
+        text,
+        work_class: None,
+    }
 }
 
 fn forwards(to: &str, new: &str, message: &str) -> Deed {
@@ -401,6 +410,7 @@ fn forwards(to: &str, new: &str, message: &str) -> Deed {
         turn: turn(new),
         message: message.into(),
         note: None,
+        work_class: None,
     }
 }
 
@@ -418,6 +428,7 @@ fn passes_on(said: &str, new: &str) -> Intent {
     Intent::Forward {
         thread: thread("main"),
         new: turn(new),
+        audience: Audience::DirectOwner,
         what: PassOn::Reply {
             turn: turn(said),
             text: "Done".into(),
@@ -502,6 +513,8 @@ fn story() -> Vec<Do> {
         new: turn("t6"),
         request: "event".into(),
         authority: Authority::Owner,
+        audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
     };
     let (main, work) = (thread("main"), thread("work"));
     vec![
@@ -1719,6 +1732,7 @@ async fn a_stored_message_keeps_its_images() {
     let quote = Intent::Forward {
         thread: thread("side"),
         new: turn("f1"),
+        audience: Audience::DirectOwner,
         what: PassOn::Message {
             turn: turn("t1"),
             id: "t1".into(),

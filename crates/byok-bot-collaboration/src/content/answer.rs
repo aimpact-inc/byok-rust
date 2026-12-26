@@ -3,7 +3,7 @@
 use super::{data, name};
 use crate::rules::{
     AnswerOption, Answers, Choices, Deed, DefaultAnswer, Edit, Message, NewAsk, Prompt, Source,
-    Title, Turn,
+    Title, Turn, WorkingStateInput,
 };
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use byok_host::schedule::Schedule;
@@ -51,6 +51,7 @@ struct Requests {
     #[serde(default)]
     confirmable_action: Vec<ConfirmableAction>,
     propose_rule: Option<ProposeRule>,
+    working_state: Option<WorkingStateInput>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +76,7 @@ pub struct Asked {
     pub question: Option<NewAsk>,
     pub proposals: Vec<Proposed>,
     pub deeds: Vec<Deed>,
+    pub working_state: Option<WorkingStateInput>,
     /// Requests that name nothing, for the Bot.
     pub unfit: Vec<String>,
 }
@@ -219,6 +221,7 @@ pub fn read_answer(
         note: requests.status_note.take(),
         question: question.transpose()?,
         proposals: proposals(&turn.id, &mut requests)?,
+        working_state: requests.working_state.take(),
         deeds: deeds(turn, requests, &mut unfit)?,
         unfit,
     })
@@ -291,6 +294,7 @@ fn deeds(of: &Turn, requests: Requests, unfit_items: &mut Vec<String>) -> Result
             provider: open.provider,
             reason: open.reason,
             request: open.request,
+            work_class: None,
         });
     }
     let mut planned = Vec::new();
@@ -354,6 +358,7 @@ fn deeds(of: &Turn, requests: Requests, unfit_items: &mut Vec<String>) -> Result
                 turn: new_turn("forward", index)?,
                 message,
                 note: item.note,
+                work_class: None,
             });
         }
     }
@@ -371,6 +376,7 @@ fn deeds(of: &Turn, requests: Requests, unfit_items: &mut Vec<String>) -> Result
             thread: named(item.thread_id)?,
             turn: new_turn("message", index)?,
             text: item.text,
+            work_class: None,
         });
     }
     if let Some(next) = requests.continue_thread {

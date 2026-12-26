@@ -1,3 +1,5 @@
+use super::channel::Audience;
+use super::work::WorkClass;
 use super::{Quote, Refusal, Refused, Said};
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -5,6 +7,7 @@ use serde::{Deserialize, Serialize};
 /// What was asked for. It is written once, except that a turn of the owner that still waits can
 /// take more messages. [`TurnEnd`] says how it ended.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "TurnRaw")]
 pub struct Turn {
     pub id: TurnId,
     pub thread: ThreadId,
@@ -13,7 +16,41 @@ pub struct Turn {
     /// The position in the thread, from 1. It stays when older turns are removed.
     pub ordinal: u64,
     pub authority: Authority,
+    #[serde(default)]
+    pub audience: Audience,
+    pub work_class: WorkClass,
     pub source: Source,
+}
+
+#[derive(Deserialize)]
+struct TurnRaw {
+    id: TurnId,
+    thread: ThreadId,
+    root: TurnId,
+    ordinal: u64,
+    authority: Authority,
+    #[serde(default)]
+    audience: Audience,
+    work_class: Option<WorkClass>,
+    source: Source,
+}
+
+impl From<TurnRaw> for Turn {
+    fn from(raw: TurnRaw) -> Self {
+        let work_class = raw
+            .work_class
+            .unwrap_or_else(|| super::work::default_for_source(&raw.source));
+        Self {
+            id: raw.id,
+            thread: raw.thread,
+            root: raw.root,
+            ordinal: raw.ordinal,
+            authority: raw.authority,
+            audience: raw.audience,
+            work_class,
+            source: raw.source,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,6 +120,9 @@ pub struct TurnEnd {
     pub turn: TurnId,
     pub at: u64,
     pub ending: Ending,
+    /// Whether a device had claimed the run before the turn ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claimed: bool,
     /// What the turn asked for and did not get.
     pub refused: Vec<Refused>,
 }
@@ -217,7 +257,13 @@ impl Turn {
     }
 
     /// This turn with one more message, or `None` when the message needs a turn of its own.
-    pub(super) fn join(&self, from: &str, message: &Message, limits: &Coalesce) -> Option<Self> {
+    pub(super) fn join(
+        &self,
+        from: &str,
+        audience: Audience,
+        message: &Message,
+        limits: &Coalesce,
+    ) -> Option<Self> {
         let Source::Owner { sender, messages } = &self.source else {
             return None;
         };
@@ -226,6 +272,7 @@ impl Turn {
         let images: usize = all().map(|m| m.images.len()).sum();
         // Words that weigh nothing do not get weight from the company that they are in.
         if sender != from
+            || self.audience != audience
             || message.authority() != self.authority
             || messages.len() >= limits.max_messages
             || bytes > limits.max_bytes

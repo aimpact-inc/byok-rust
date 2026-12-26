@@ -1,5 +1,6 @@
 //! One installation of a product on a machine.
 
+pub mod accounts;
 pub mod admission;
 pub mod assertions;
 pub mod blobs;
@@ -13,7 +14,9 @@ pub mod identity;
 pub mod images;
 pub mod mailbox;
 pub mod memory;
+pub mod pace;
 pub mod plugins;
+pub mod preparations;
 pub mod profiles;
 pub mod providers;
 pub mod restart;

@@ -14,6 +14,8 @@ mod card;
 pub mod channel;
 mod deed;
 pub mod dream;
+pub mod memory;
+pub mod outbox;
 mod question;
 mod quote;
 mod report;
@@ -23,6 +25,8 @@ mod rule;
 mod slots;
 mod thread;
 mod turn;
+pub mod work;
+pub mod working_state;
 
 pub use ask::{ASKS_MAX, About, Ask, NewAsk, Refused, Wanted, WhyNot};
 pub use bot::{Bot, Mode, Standing};
@@ -32,11 +36,27 @@ pub use card::{
     CardEnding, ERROR_MAX_CHARS, Gone, Later, Lost, NotRun, Offer, OfferError, OnCard, Proposal,
     Step, Verdict,
 };
+pub use channel::{
+    Attention, Audience, BlockKind, DeliveryPolicy, OutputDecision, OutputKind, attention,
+    decide_output,
+};
 pub use deed::{
     ACTIVE_THREADS_MAX, CONTINUED_PER_ROOT, CONTINUED_PER_THREAD, Deed, FORWARDS_PER_TURN,
     MESSAGES_PER_ROOT, OPENED_PER_ROOT, REACTIONS_PER_MESSAGE, REACTIONS_PER_TURN, Reach, Reacted,
     Reactions,
 };
+pub use dream::{
+    ConsolidationAction, ConsolidationOp, ConsolidationPlan, ConsolidationSnapshot,
+    ConsolidationSnapshotFile, PlanConflict, RollbackConflict, RollbackEntry, RollbackOutcome,
+    build_consolidation_plan, plan_rollback,
+};
+pub use memory::{
+    AnchorError, DedupDecision, MOST_RESIDENT_BYTES, MemoryEntryRef, MemoryOriginAnchor,
+    MemoryPartition, MemoryScope, PromotionDecision, ReviewCandidate, ReviewCandidateKind,
+    ScopeError, VerifiedOrigin, build_owner_anchor, can_auto_merge, can_auto_promote_global,
+    exact_dedup_key, origin_of, verify_owner_anchor,
+};
+pub use outbox::{OutboxEvent, OutboxHead, OutboxItem, OutboxPage, OutboxState, Subject};
 pub use question::{
     AnswerOption, Answerer, Answers, Choices, ChoicesError, DefaultAnswer, OnQuestion, Question,
     QuestionEnd, QuestionEnding,
@@ -58,6 +78,13 @@ pub use thread::{
 pub use turn::{
     Authority, Coalesce, CoalesceError, Ending, Failure, Message, Quota, Source, Turn, TurnEnd,
 };
+pub use work::{
+    AdmissionDenial, AdmissionInput, AuthDenial, CollaborationAdmission, NecessityDenial,
+    WorkClass, check_admission, event_work_class, inherit_work_class,
+};
+pub use working_state::{
+    MAX_WORKING_STATE_BYTES, WorkingState, WorkingStateError, WorkingStateInput, WorkingStateRow,
+};
 
 use crate::{BotId, CardId, PersonId, ThreadId, TurnId};
 use ask::Asking;
@@ -67,6 +94,16 @@ use thread::New;
 
 /// How long "later" puts a result off.
 pub const LATER_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether a named provider can take work when opening a non-routine thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAvailability {
+    #[default]
+    Available,
+    ToolAuthorizationUnsupported,
+    Unavailable,
+}
 
 #[derive(Clone, Debug)]
 pub enum Command<'a> {
@@ -93,6 +130,7 @@ pub enum Command<'a> {
         routine: bool,
         title: Title,
         provider: Option<String>,
+        availability: ProviderAvailability,
     },
     /// The owner writes. The message joins a turn that waits, or gets the turn `new`.
     Send {
@@ -102,6 +140,7 @@ pub enum Command<'a> {
         joinable: Option<&'a Turn>,
         new: TurnId,
         sender: String,
+        audience: Audience,
         message: Message,
         /// Without it, each message has its own turn.
         coalesce: Option<&'a Coalesce>,
@@ -111,6 +150,7 @@ pub enum Command<'a> {
         bot: &'a Bot,
         thread: &'a Thread,
         new: TurnId,
+        audience: Audience,
         what: Forwarded<'a>,
         note: Option<String>,
     },
@@ -123,6 +163,9 @@ pub enum Command<'a> {
         /// Of whoever set up a schedule, and [`Authority::Outside`] when the request holds content
         /// from outside.
         authority: Authority,
+        audience: Audience,
+        /// Elasticity class (defaults to [`WorkClass::Maintenance`] via [`event_work_class`]).
+        work_class: WorkClass,
     },
     /// Nightly memory consolidation on the Bot's main thread.
     Dream {
@@ -286,6 +329,10 @@ pub enum Choice {
 
 /// What the Host says about a run that ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one report carries one turn outcome"
+)]
 pub enum Report {
     /// The device did not start the run, and with a new offer it may. The turn waits again, once.
     NotStarted {
@@ -308,6 +355,7 @@ pub enum Outcome {
         note: Option<String>,
         asks: Vec<NewAsk>,
         deeds: Vec<Deed>,
+        working_state: Option<WorkingStateInput>,
     },
     Failed(Failure),
     Cancelled,
@@ -341,6 +389,7 @@ pub enum Row {
     CardEnd(CardEnd),
     Rule(Rule),
     Receipt(Receipt),
+    WorkingState(WorkingStateRow),
 }
 
 /// Work outside of these rows. It is stored in the same commit and done at least once.
@@ -453,6 +502,10 @@ pub enum Refusal {
     ClaimedByAnother,
     #[error("the owner has to be asked about this every time")]
     AlwaysAsk,
+    #[error("the selected provider is not available")]
+    ProviderUnavailable,
+    #[error("the user on this device does not let agents run without asking")]
+    ToolAuthorizationUnsupported,
     #[error("the request was already used for something else")]
     RequestReused,
     /// It was carried out. See [`Receipt::forget`].
@@ -603,8 +656,20 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             routine,
             title,
             provider,
+            availability,
         } => {
             bot.takes_work()?;
+            if !routine && provider.is_some() {
+                match availability {
+                    ProviderAvailability::Available => {}
+                    ProviderAvailability::ToolAuthorizationUnsupported => {
+                        return Err(Refusal::ToolAuthorizationUnsupported);
+                    }
+                    ProviderAvailability::Unavailable => {
+                        return Err(Refusal::ProviderUnavailable);
+                    }
+                }
+            }
             let origin = if routine {
                 Origin::Routine
             } else {
@@ -619,6 +684,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             joinable,
             new,
             sender,
+            audience,
             message,
             coalesce,
         } => {
@@ -634,7 +700,7 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             if let (Some(coalesce), Some(id)) = (coalesce, waiting) {
                 let turn = joinable.ok_or(Refusal::WrongRow)?;
                 turn.is(id)?;
-                if let Some(joined) = turn.join(&sender, &message, coalesce) {
+                if let Some(joined) = turn.join(&sender, audience, &message, coalesce) {
                     let reply = Reply::Turn(joined.id.clone());
                     return Ok(commit(vec![Row::Thread(next), Row::Turn(joined)], reply));
                 }
@@ -647,6 +713,8 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 id: new,
                 lane: Lane::Foreground,
                 authority,
+                audience,
+                work_class: WorkClass::Required,
                 source: Source::Owner { sender, messages },
                 joins_until: window.map(|coalesce| now.saturating_add(coalesce.window_ms())),
             };
@@ -656,9 +724,10 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             bot,
             thread,
             new,
+            audience,
             what,
             note,
-        } => quote::forward(bot, thread, new, what, note, now),
+        } => quote::forward(bot, thread, new, audience, what, note, now),
         Command::Report {
             bot,
             main,
@@ -673,6 +742,8 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             new,
             request,
             authority,
+            audience,
+            work_class,
         } => {
             thread.belongs_to(&bot.id)?;
             bot.takes_work()?;
@@ -683,6 +754,8 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 id: new,
                 lane: Lane::Background,
                 authority,
+                audience,
+                work_class,
                 source: Source::Event { request },
                 joins_until: None,
             };
@@ -706,6 +779,8 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 id: new,
                 lane: Lane::Background,
                 authority: Authority::Bot,
+                audience: Audience::DirectOwner,
+                work_class: WorkClass::Maintenance,
                 source: Source::Dream { request },
                 joins_until: None,
             };
@@ -902,8 +977,12 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             let Some(effects) = next.clear(now)? else {
                 return Ok(Decision::Unchanged(Reply::Done));
             };
+            let cleared = WorkingStateRow {
+                thread: thread.id().clone(),
+                state: None,
+            };
             Ok(Decision::Commit {
-                rows: vec![Row::Thread(next)],
+                rows: vec![Row::Thread(next), Row::WorkingState(cleared)],
                 effects,
                 reply: Reply::Done,
             })
@@ -971,9 +1050,11 @@ fn new_root(
     now: u64,
     mut rows: Vec<Row>,
 ) -> Result<Decision, Refusal> {
+    let audience = new.audience;
+    let work_class = new.work_class;
     let turn = thread.add(new, now)?;
     let id = turn.id.clone();
-    let root = Root::new(id.clone(), thread.is_main());
+    let root = Root::new_with_context(id.clone(), thread.is_main(), audience, work_class);
     rows.extend([Row::Thread(thread), Row::Turn(turn), Row::Root(root)]);
     Ok(commit(rows, Reply::Turn(id)))
 }
@@ -1050,9 +1131,18 @@ fn end(
     };
     let mut settled = root.settle(run, used, now);
     effects.extend(retry_blocked(root, &settled, now));
-    let (asks, deeds) = match &mut outcome {
-        Outcome::Succeeded { asks, deeds, .. } => (std::mem::take(asks), std::mem::take(deeds)),
-        Outcome::Failed(_) | Outcome::Cancelled => (Vec::new(), Vec::new()),
+    let (asks, deeds, working_state) = match &mut outcome {
+        Outcome::Succeeded {
+            asks,
+            deeds,
+            working_state,
+            ..
+        } => (
+            std::mem::take(asks),
+            std::mem::take(deeds),
+            working_state.take(),
+        ),
+        Outcome::Failed(_) | Outcome::Cancelled => (Vec::new(), Vec::new(), None),
     };
     let stopped = asking.stopped(&thread);
     // The owner sees the answer of a turn that he stopped, and wants nothing more to come of it.
@@ -1063,6 +1153,27 @@ fn end(
     let (asked, mut refused) = asking.open(&mut thread, &settled, asks, now);
     let (done, not_done) = asking.carry_out(&mut thread, &mut settled, deeds, now);
     refused.extend(not_done);
+    let mut working_state_row = None;
+    if let Some(input) = working_state
+        && !asking.turn.is_dream()
+        && stopped.is_none()
+        && thread.remembers(&asking.turn.id, asking.turn.ordinal)
+    {
+        match input.into_state(asking.turn.id.clone(), now) {
+            Ok(state) => {
+                working_state_row = Some(Row::WorkingState(WorkingStateRow {
+                    thread: thread.id().clone(),
+                    state: Some(state),
+                }));
+            }
+            Err(error) => refused.push(Refused {
+                wanted: Wanted::WorkingState {
+                    reason: error.reason,
+                },
+                why: error.why,
+            }),
+        }
+    }
     let next = done.iter().find_map(|row| {
         if let Row::Turn(turn) = row
             && turn.thread == thread.id
@@ -1085,6 +1196,7 @@ fn end(
     }
     rows.extend(asked);
     rows.extend(done);
+    rows.extend(working_state_row);
     rows.extend([Row::Thread(thread), Row::Root(settled)]);
     rows.extend(free);
     Ok(Decision::Commit {

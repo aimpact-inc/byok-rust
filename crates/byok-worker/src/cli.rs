@@ -21,8 +21,9 @@ use app_server::Rules;
 use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_runtime::{
-    Control, ControlError, Descriptor, FailureClass, Found, Launch, OpenError, ProviderKey,
-    Runtime, Session, SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput,
+    AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, FailureClass,
+    Found, Launch, OpenError, ProviderKey, Runtime, SearchCapability, SearchCostClass, Session,
+    SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput,
 };
 use oar::{
     ConfigurationCategory, ControlOutcome, EventBody, Installation, InstallationCode, McpServer,
@@ -103,9 +104,32 @@ struct Agent {
     /// See [`Turns`].
     counts_cache_apart: bool,
     account: Account,
+    /// Multi-account configuration directory isolation and login metadata (`ADR-0066`).
+    accounts: AccountSpec,
     /// The agent reports the start of each MCP server, and a prompt before that misses its tools.
     reports_mcp: bool,
     skills: SkillsMode,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AccountSpec {
+    config_dir_env: &'static str,
+    keychain_service_prefix: Option<&'static str>,
+    login_args: &'static [&'static str],
+    login_origins: &'static [&'static str],
+    usage_probe: bool,
+}
+
+impl AccountSpec {
+    fn to_config(self) -> AccountConfig {
+        AccountConfig {
+            config_dir_env: self.config_dir_env.into(),
+            keychain_service_prefix: self.keychain_service_prefix.map(Into::into),
+            login_args: self.login_args.iter().copied().map(Into::into).collect(),
+            login_origins: self.login_origins.iter().copied().map(Into::into).collect(),
+            usage_probe: self.usage_probe,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,6 +211,13 @@ const CODEX: Agent = Agent {
     names_inputs: false,
     counts_cache_apart: false,
     account: Account::AppServer,
+    accounts: AccountSpec {
+        config_dir_env: "CODEX_HOME",
+        keychain_service_prefix: None,
+        login_args: &["login"],
+        login_origins: &["https://auth.openai.com"],
+        usage_probe: true,
+    },
     reports_mcp: true,
     skills: SkillsMode::WorkspaceAgentsDir,
 };
@@ -235,6 +266,17 @@ const CLAUDE: Agent = Agent {
     names_inputs: true,
     counts_cache_apart: true,
     account: Account::AuthStatus,
+    accounts: AccountSpec {
+        config_dir_env: "CLAUDE_CONFIG_DIR",
+        keychain_service_prefix: Some("Claude Code-credentials-"),
+        login_args: &["auth", "login", "--claudeai"],
+        login_origins: &[
+            "https://claude.ai",
+            "https://console.anthropic.com",
+            "https://platform.claude.com",
+        ],
+        usage_probe: true,
+    },
     reports_mcp: false,
     skills: SkillsMode::ClaudePluginDir,
 };
@@ -262,6 +304,16 @@ impl Agent {
             images: true,
             skills: true,
             search: false,
+            search_capability: Some(SearchCapability {
+                native_search: true,
+                tool_channel: true,
+                domain_filter: true,
+                time_filter: false,
+                verifiable_citations: true,
+                cost_class: SearchCostClass::IncludedInSubscription,
+            }),
+            accounts: Some(self.accounts.to_config()),
+            prepare_input: false,
         }
     }
 
@@ -327,6 +379,8 @@ impl Agent {
     fn question(&self, found: &Installation, launch: &Launch) -> Result<Command, OpenError> {
         let mut question = Command::new(command(found)?);
         question
+            .env_clear()
+            .envs(&launch.env)
             .args((self.without_project)(&launch.cwd))
             .current_dir(&launch.cwd)
             .stderr(Stdio::null())
@@ -411,6 +465,17 @@ impl Agent {
         for (name, value) in permissions.env {
             options.env.insert((*name).into(), Some((*value).into()));
         }
+        // Forward the isolated account directory explicitly in addition to the worker process env.
+        if let Some((_, value)) = launch
+            .env
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(self.accounts.config_dir_env))
+            && let Some(value) = value.to_str()
+        {
+            options
+                .env
+                .insert(self.accounts.config_dir_env.into(), Some(value.into()));
+        }
         if launch.read_only && matches!(self.user_servers, UserServers::None) {
             options.user_configuration = Some(UserConfiguration::Partial {
                 exclude: vec![ConfigurationCategory::Mcp],
@@ -468,6 +533,31 @@ impl Runtime for Cli {
             executable: command(&found)?.to_owned(),
             version: found.version().map(Into::into),
         })
+    }
+
+    async fn account_status(&self, launch: Launch) -> Result<AccountStatus, OpenError> {
+        let found = self.agent.installation(&launch).await?;
+        let asked = self
+            .agent
+            .account
+            .status(self.agent.question(&found, &launch)?);
+        match timeout(ASKED_WITHIN, asked).await {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(error)) => Err(self
+                .agent
+                .unavailable(UnavailableCause::Unrecognized, &error.to_string())),
+            Err(_) => Err(self
+                .agent
+                .unavailable(UnavailableCause::TimedOut, "it did not tell its account")),
+        }
+    }
+
+    async fn account_usage(&self, launch: Launch) -> Result<AccountUsage, OpenError> {
+        let found = self.agent.installation(&launch).await?;
+        self.agent
+            .account
+            .usage(self.agent.id, &found, &launch, ASKED_WITHIN)
+            .await
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
@@ -764,5 +854,84 @@ impl Control for CliControl {
             Ok(Err(error)) => error.to_string(),
             Err(_) => "the agent did not end in time".into(),
         }))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn drivers_declare_multi_account_isolation_while_pi_stays_oauth_free() {
+        let codex = CODEX.descriptor();
+        assert!(codex.subscription);
+        let codex_accounts = codex.accounts.as_ref().unwrap();
+        assert_eq!(codex_accounts.config_dir_env, "CODEX_HOME");
+        assert_eq!(codex_accounts.keychain_service_prefix, None);
+        assert!(codex_accounts.usage_probe);
+        assert!(codex.search_capability.as_ref().unwrap().native_search);
+        assert_eq!(
+            codex.search_capability.as_ref().unwrap().cost_class,
+            SearchCostClass::IncludedInSubscription
+        );
+
+        let claude = CLAUDE.descriptor();
+        assert!(claude.subscription);
+        let claude_accounts = claude.accounts.as_ref().unwrap();
+        assert_eq!(claude_accounts.config_dir_env, "CLAUDE_CONFIG_DIR");
+        assert_eq!(
+            claude_accounts.keychain_service_prefix.as_deref(),
+            Some("Claude Code-credentials-")
+        );
+        assert!(claude_accounts.usage_probe);
+        assert!(claude.search_capability.as_ref().unwrap().native_search);
+        assert_eq!(
+            claude.search_capability.as_ref().unwrap().cost_class,
+            SearchCostClass::IncludedInSubscription
+        );
+
+        let pi = crate::pi::driver().descriptor;
+        assert!(!pi.subscription);
+        assert_eq!(pi.accounts, None);
+        assert!(!pi.search_capability.as_ref().unwrap().native_search);
+        assert!(pi.search_capability.as_ref().unwrap().tool_channel);
+    }
+
+    #[test]
+    fn options_forwards_isolated_config_dir_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("CLAUDE_CONFIG_DIR".into(), "/isolated/claude-1".into());
+        let launch = Launch {
+            cwd: dir.path().to_path_buf(),
+            scratch: dir.path().to_path_buf(),
+            state: dir.path().to_path_buf(),
+            env,
+            executable: None,
+            model: None,
+            effort: None,
+            instructions: None,
+            provider: None,
+            subscription: true,
+            resume: None,
+            provider_key: None,
+            mcp_servers: Vec::new(),
+            tool_gate: None,
+            file_scope: None,
+            read_only: false,
+            without_asking: false,
+            images: false,
+            skills: Vec::new(),
+            search: None,
+            search_keys: byok_runtime::SearchKeys::default(),
+            prepared: None,
+        };
+        let options = CLAUDE.options(launch, Vec::new(), Vec::new()).unwrap();
+        assert_eq!(
+            options.env.get("CLAUDE_CONFIG_DIR"),
+            Some(&Some("/isolated/claude-1".into()))
+        );
     }
 }
