@@ -527,8 +527,9 @@ pub struct SelectionRefusal {
 ///
 /// Call [`Self::abort_unsent`] when the request was definitively never sent, [`Self::settle`]
 /// once with the actual charge after response, or [`Self::retain_unknown`] when the outcome is
-/// unknown. Dropping an unsettled reservation retains the hold until an authoritative snapshot
-/// with `observed_at` strictly after its anchor reconciles it (`ADR-0023` §4.3).
+/// unknown. Implicit drop has no caller timestamp. The next snapshot delivery for the account
+/// (or reopening the router) establishes a boundary, and only a snapshot sampled strictly
+/// after that boundary can reconcile the hold. Use `retain_unknown` for immediate anchoring.
 #[derive(Debug)]
 pub struct Reservation {
     state: Arc<Mutex<RouterState>>,
@@ -677,29 +678,14 @@ impl Drop for Reservation {
             return;
         }
         let mut state = lock(&self.state);
-        let current_obs = snapshot_observed_at(state.snapshots.get(&self.account));
-        let prev_last = state
-            .meta
-            .get(&self.account)
-            .map_or(0, |meta| meta.last_event_at);
-        let anchor = self
-            .reserved_at
-            .max(current_obs.unwrap_or(0))
-            .max(prev_last);
-        state
-            .meta
-            .entry(self.account.clone())
-            .or_default()
-            .last_event_at = prev_last.max(anchor);
-        if let Some(entries) = state.holds.get_mut(&self.account)
-            && let Some(entry) = entries.get_mut(&self.id)
+        if let Some(entry) = state
+            .holds
+            .get_mut(&self.account)
+            .and_then(|entries| entries.get_mut(&self.id))
+            && let HoldState::Active { dropped, .. } = &mut entry.state
         {
-            entry.state = HoldState::RetainedUnknown {
-                unknown_since: anchor,
-            };
+            *dropped = true;
         }
-        let _ = state.persist();
-        recompute_bucket(&mut state, &self.account, anchor);
     }
 }
 
@@ -719,9 +705,19 @@ struct AccountMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum HoldState {
-    Active { reserved_at: u64 },
-    Settled { settled_at: u64 },
-    RetainedUnknown { unknown_since: u64 },
+    Active {
+        reserved_at: u64,
+        // Until we have a timestamp, keep the durable hold Active. A restart then
+        // applies the same recovery boundary as for a process that exited mid-call.
+        #[serde(skip)]
+        dropped: bool,
+    },
+    Settled {
+        settled_at: u64,
+    },
+    RetainedUnknown {
+        unknown_since: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -961,7 +957,7 @@ impl PaceRouter {
             }
             for hold in stored.holds {
                 let mut entry = hold.entry;
-                if let HoldState::Active { reserved_at } = entry.state {
+                if let HoldState::Active { reserved_at, .. } = entry.state {
                     let current_obs = snapshot_observed_at(snapshots.get(&hold.account));
                     let account_meta = meta.entry(hold.account.clone()).or_default();
                     let unknown_since = now
@@ -1018,6 +1014,21 @@ impl PaceRouter {
         let prev_meta = state.meta.get(&account).copied().unwrap_or_default();
         let mut next_meta = prev_meta;
         next_meta.last_event_at = next_meta.last_event_at.max(now);
+        if let QuotaKnowledge::Known { observed_at, .. } = snapshot.quota {
+            next_meta.last_event_at = next_meta.last_event_at.max(observed_at);
+        }
+
+        // A probe in flight at Drop may finish after it. Its delivery time is the
+        // first safe boundary in the caller's clock, never the probe's start time.
+        if let Some(entries) = state.holds.get_mut(&account) {
+            for entry in entries.values_mut() {
+                if matches!(entry.state, HoldState::Active { dropped: true, .. }) {
+                    entry.state = HoldState::RetainedUnknown {
+                        unknown_since: next_meta.last_event_at,
+                    };
+                }
+            }
+        }
 
         match snapshot.quota {
             QuotaKnowledge::Unknown => {
@@ -1044,7 +1055,6 @@ impl PaceRouter {
                 observed_at,
                 max_age_ms,
             } => {
-                next_meta.last_event_at = next_meta.last_event_at.max(observed_at);
                 let merged_exhausted = max_opt(
                     prev_snapshot.as_ref().and_then(|s| s.exhausted_until),
                     snapshot.exhausted_until,
@@ -1359,7 +1369,10 @@ impl PaceRouter {
                 amount: reserved_cost,
                 class: request.class,
                 uses_overage_budget,
-                state: HoldState::Active { reserved_at: now },
+                state: HoldState::Active {
+                    reserved_at: now,
+                    dropped: false,
+                },
             },
         );
         if state.persist().is_err() {
