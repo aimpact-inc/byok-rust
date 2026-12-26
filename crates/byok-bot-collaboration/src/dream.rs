@@ -36,6 +36,8 @@ Keep `MEMORY.md` short and within its size limit: hold only durable facts that e
 session needs and an index to details under `notes/`. \
 Auto-merge only UTF-8 byte-identical duplicates inside the same `(tenant, bot_id, scope)` \
 partition; never merge semantically similar entries or negation pairs automatically. \
+Move entries word for word. Never add a long-term preference or rule that memory does not hold \
+yet, and never reword one: report it for the owner to confirm. \
 Never delete an entry backed by a verified `RealOwnerMessage` anchor, and never remove note \
 files automatically by saving empty content; report suspected stale, near-duplicate, or \
 conflicting items as `ReviewCandidate` entries for owner review. \
