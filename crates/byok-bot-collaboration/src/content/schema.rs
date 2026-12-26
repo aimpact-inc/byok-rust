@@ -1,23 +1,26 @@
 //! The schema of the result of a turn.
 //!
 //! A runtime can show it as the definition of a tool, which stands before the whole history. So it
-//! is the same in every turn of a role: identifiers are plain text, and the rules say whether they
-//! name something.
+//! is frozen before computing the session digest. A changed catalog starts another session.
 
 use super::quoted;
-use super::{Proposable, Role};
+use super::{OfferError, OutcomeOffer, Proposable, Role};
 use crate::rules::Prompt;
+use byok_wire::v9::ResultSchema;
 use byok_wire::v9::json::Json;
 
 /// What a model can do for each kind in one result.
 const ITEMS: usize = 4;
 
-///
-/// # Errors
-///
-/// The schema of an action is not JSON.
-pub(super) fn of(role: Role, actions: &[Proposable]) -> Result<Json, serde_json::Error> {
-    let mut kinds = match role {
+pub(super) const CONFIRM: &str = "confirmable_action";
+pub(super) const RULE: &str = "propose_rule";
+
+fn is_action(name: &str) -> bool {
+    !matches!(name, "working_state" | "status_note")
+}
+
+fn fields(role: Role, zones: Option<&[String]>) -> Vec<(&'static str, String)> {
+    match role {
         Role::Main => vec![
             ("ask_user", ask_user()),
             (
@@ -61,7 +64,7 @@ pub(super) fn of(role: Role, actions: &[Proposable]) -> Result<Json, serde_json:
                     &closed(
                         &[
                             ("localId", text(24)),
-                            ("schedule", schedule()),
+                            ("schedule", schedule(zones)),
                             ("prompt", text(Prompt::MAX_CHARS)),
                         ],
                         &[],
@@ -75,7 +78,7 @@ pub(super) fn of(role: Role, actions: &[Proposable]) -> Result<Json, serde_json:
                     &closed(
                         &[("routineId", text(160))],
                         &[
-                            ("schedule", schedule()),
+                            ("schedule", schedule(zones)),
                             ("prompt", text(Prompt::MAX_CHARS)),
                         ],
                     ),
@@ -95,16 +98,46 @@ pub(super) fn of(role: Role, actions: &[Proposable]) -> Result<Json, serde_json:
             ("status_note", text(120)),
             ("working_state", working_state()),
         ],
-    };
+    }
+}
+
+pub(super) fn of(
+    role: Role,
+    actions: &[Proposable],
+    policy: Option<&OutcomeOffer>,
+) -> Result<ResultSchema, OfferError> {
+    let mut kinds = fields(role, policy.map(|offer| offer.time_zones.as_slice()));
     if role == Role::Worker && !actions.is_empty() {
         kinds.extend(proposals(actions));
+    }
+    if let Some(offer) = policy
+        && let Some(names) = &offer.actions
+    {
+        let other = fields(
+            match role {
+                Role::Main => Role::Worker,
+                Role::Worker => Role::Main,
+            },
+            None,
+        );
+        for name in names {
+            if !is_action(name)
+                || !(matches!(name.as_str(), CONFIRM | RULE)
+                    || kinds.iter().chain(&other).any(|(kind, _)| kind == name))
+            {
+                return Err(OfferError::InvalidOutcome(format!(
+                    "unknown turn action {name}"
+                )));
+            }
+        }
+        kinds.retain(|(name, _)| !is_action(name) || offer.allows(name));
     }
     let about = "Requests to the Host. Leave out what you do not request.";
     let schema = format!(
         r#"{{"type":"object","additionalProperties":false,"description":"{about}","properties":{{{}}}}}"#,
         members(&kinds)
     );
-    Json::parse(&schema)
+    Ok(ResultSchema::new(Json::parse(&schema)?)?)
 }
 
 /// Every action has a branch of its own, because each has its own draft.
@@ -122,7 +155,7 @@ fn proposals(actions: &[Proposable]) -> Vec<(&'static str, String)> {
     let list = format!(
         r#"{{"type":"array","minItems":1,"maxItems":{ITEMS},"items":{{"oneOf":[{branches}]}}}}"#
     );
-    let mut kinds = vec![("confirmable_action", list)];
+    let mut kinds = vec![(CONFIRM, list)];
     let repeatable = actions.iter().filter(|action| action.is_repeatable);
     let rules = repeatable.map(|action| {
         let mut fields = vec![("action", constant(&action.name))];
@@ -132,10 +165,7 @@ fn proposals(actions: &[Proposable]) -> Vec<(&'static str, String)> {
     });
     let rules: Vec<_> = rules.collect();
     if !rules.is_empty() {
-        kinds.push((
-            "propose_rule",
-            format!(r#"{{"oneOf":[{}]}}"#, rules.join(",")),
-        ));
+        kinds.push((RULE, format!(r#"{{"oneOf":[{}]}}"#, rules.join(","))));
     }
     kinds
 }
@@ -184,14 +214,20 @@ fn up_to(most: usize, item: &str) -> String {
 }
 
 /// The fields of a [`Schedule`](byok_host::schedule::Schedule), which knows what fits together.
-fn schedule() -> String {
+fn schedule(zones: Option<&[String]>) -> String {
     let number = |from, to| format!(r#"{{"type":"integer","minimum":{from},"maximum":{to}}}"#);
     let days = r#"{"enum":["mon","tue","wed","thu","fri","sat","sun"]}"#;
     closed(
         &[
             ("minute", number(0, 59)),
             ("hour", number(0, 23)),
-            ("tz", text(64)),
+            (
+                "tz",
+                zones.map_or_else(
+                    || text(64),
+                    |zones| serde_json::json!({"enum":zones}).to_string(),
+                ),
+            ),
         ],
         &[
             ("daysOfWeek", up_to(7, days)),

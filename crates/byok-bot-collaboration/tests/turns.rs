@@ -59,6 +59,7 @@ fn main_thread() -> ThreadId {
 /// What the owner has set.
 #[derive(Clone, Debug)]
 struct Settings {
+    outcome: Option<content::OutcomeOffer>,
     nowhere: bool,
     nowhere_reason: &'static str,
     /// The product cannot read its settings.
@@ -86,6 +87,18 @@ struct Fixed(Arc<Mutex<Settings>>, Meanwhile);
 
 #[async_trait]
 impl Product for Fixed {
+    async fn outcome_offer(
+        &self,
+        _: &TenantId,
+        thread: &Thread,
+        _: &Turn,
+    ) -> Result<Option<content::OutcomeOffer>, StoreError> {
+        if !thread.is_main() && thread.bot().as_str() == "bot" {
+            return Ok(self.0.lock().unwrap().outcome.clone());
+        }
+        Ok(None)
+    }
+
     async fn place(&self, _: &TenantId, _: &Thread) -> Result<Placed, StoreError> {
         let meanwhile = self.1.lock().unwrap().take();
         if let Some(meanwhile) = meanwhile {
@@ -152,6 +165,7 @@ const SEND: &str = "mail/send";
 /// The mails that went out.
 #[derive(Clone, Default)]
 struct Mails {
+    schema: Option<String>,
     sent: Arc<Mutex<Vec<String>>>,
     /// Sends and never says so.
     is_mute: Arc<Mutex<bool>>,
@@ -164,7 +178,10 @@ impl Action for Mails {
             about: Definition {
                 name: SEND.into(),
                 description: "Sends a mail".into(),
-                input_schema: r#"{"type":"object"}"#.into(),
+                input_schema: self
+                    .schema
+                    .clone()
+                    .unwrap_or_else(|| r#"{"type":"object"}"#.into()),
             },
             connector: Some("mail".into()),
             repeatable: true,
@@ -305,6 +322,7 @@ struct Stage {
 impl Stage {
     async fn new() -> Self {
         let settings = Settings {
+            outcome: None,
             nowhere: false,
             nowhere_reason: "no model",
             is_down: false,
@@ -1367,6 +1385,12 @@ fn proposes(account: &str, draft: &str) -> Value {
 impl Stage {
     /// A thread beside the main one works, and its result is this.
     async fn worker(&mut self, document: Value) -> Offered {
+        let work = self.open_worker().await;
+        self.complete(&work, "please", "s2", Some(document)).await;
+        work
+    }
+
+    async fn open_worker(&mut self) -> Offered {
         self.say("do it").await;
         let main = self.offer().await;
         let open = json!({"open_thread": [{
@@ -1374,9 +1398,7 @@ impl Stage {
             "reason": "x",
         }]});
         self.complete(&main, "ok", "s1", Some(open)).await;
-        let work = self.offer().await;
-        self.complete(&work, "please", "s2", Some(document)).await;
-        work
+        self.offer().await
     }
 
     /// The one card that waits for the owner.
@@ -1413,6 +1435,41 @@ impl Stage {
             CardEnding::Rejected | CardEnding::Expired => panic!(),
         })
     }
+}
+
+#[tokio::test]
+async fn the_stored_offer_decides_after_the_product_catalog_changes() {
+    let mut stage = Stage::new().await;
+    stage.mails.schema = Some(
+        json!({
+            "type":"object", "additionalProperties":false, "required":["text"],
+            "properties":{"text":{"type":"string","enum":["placeholder"]}}
+        })
+        .to_string(),
+    );
+    let policy = |text: &str| content::OutcomeOffer {
+        draft_choices: [(SEND.into(), [("text".into(), vec![text.to_owned()])].into())].into(),
+        ..Default::default()
+    };
+    stage.settings.lock().unwrap().outcome = Some(policy("Hello"));
+    let work = stage.open_worker().await;
+    stage.settings.lock().unwrap().outcome = Some(policy("Later"));
+    let document = proposes("a", r#"{"text":"Hello"}"#);
+    stage.complete(&work, "please", "s2", Some(document)).await;
+    let card = stage.card().await;
+    let Proposal::Action(action) = &card.proposal else {
+        panic!()
+    };
+    assert_eq!(action.draft, r#"{"text":"Hello"}"#);
+    stage.decide(&owner(), &card).await.unwrap();
+    let approved = stage.advance().await;
+    stage.host().act(&approved[0]).await.unwrap();
+    let next = stage.offer().await;
+    assert_eq!(next.session(), None);
+    assert_ne!(
+        next.offer.terms().terminal_projection,
+        work.offer.terms().terminal_projection
+    );
 }
 
 #[tokio::test]
