@@ -1375,4 +1375,120 @@ fn a_cold_start_needs_permission_for_unknown_billing_and_respects_provider_refus
         .try_acquire(&req, NOW + DAY_MS)
         .unwrap()
         .abort_unsent();
+    let mut unavailable = AccountCapacitySnapshot::unknown(key("cold"));
+    unavailable.unavailable = true;
+    router.update_snapshot(unavailable, NOW + DAY_MS);
+    router.update_snapshot(
+        AccountCapacitySnapshot::unknown(key("cold")),
+        NOW + DAY_MS + 1,
+    );
+    assert_eq!(
+        router
+            .try_acquire(&req, NOW + DAY_MS + 2)
+            .unwrap_err()
+            .reason,
+        CostGateReason::Unavailable
+    );
+}
+
+#[test]
+fn a_model_window_does_not_reduce_the_capacity_of_the_whole_account() {
+    use byok_runtime::AccountUsageScope;
+    for scope in [
+        AccountUsageScope::Model { name: "a".into() },
+        AccountUsageScope::Models {
+            name: "group".into(),
+        },
+    ] {
+        let full = AccountUsageWindow {
+            label: "limited".into(),
+            used_ratio: 1.0,
+            resets_at: Some("2027-01-20T08:00:00Z".into()),
+            id: None,
+            duration_ms: Some(WEEK_MS),
+            scope: Some(scope),
+        };
+        let usage = AccountUsage::Available {
+            plan: None,
+            email: None,
+            display_name: None,
+            rate_limited: false,
+            credits: None,
+            windows: vec![
+                full.clone(),
+                AccountUsageWindow {
+                    duration_ms: None,
+                    ..full.clone()
+                },
+                AccountUsageWindow {
+                    scope: Some(AccountUsageScope::Account),
+                    used_ratio: 0.5,
+                    ..full
+                },
+            ],
+        };
+        let snapshot =
+            AccountCapacitySnapshot::from_usage(key("a"), &usage, Some(&account_cfg()), NOW);
+        assert!(matches!(
+            snapshot.quota,
+            QuotaKnowledge::Known {
+                cycle_remaining: 500,
+                ..
+            }
+        ));
+        assert_eq!(snapshot.short_window, ShortWindowState::Clear);
+    }
+}
+
+#[test]
+fn depleted_account_windows_are_enforced_even_when_not_used_for_cycle_ranking() {
+    let window = |used_ratio| AccountUsageWindow {
+        label: "week".into(),
+        used_ratio,
+        resets_at: Some("2027-01-20T08:00:00Z".into()),
+        id: None,
+        duration_ms: Some(WEEK_MS),
+        scope: None,
+    };
+    for windows in [vec![window(1.1)], vec![window(0.3), window(1.0)]] {
+        let usage = AccountUsage::Available {
+            plan: None,
+            email: None,
+            display_name: None,
+            rate_limited: false,
+            credits: None,
+            windows,
+        };
+        let snap = AccountCapacitySnapshot::from_usage(key("a"), &usage, Some(&account_cfg()), NOW);
+        assert!(matches!(snap.short_window, ShortWindowState::Throttled { until } if until > NOW));
+    }
+}
+
+#[test]
+fn a_known_hard_cap_is_reserved_even_without_a_cycle_ranking_config() {
+    let router = PaceRouter::new(base_config()).unwrap();
+    router.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 150, DAY_MS, NOW),
+        NOW,
+    );
+    let req = RouteRequest {
+        class: PaceClass::Required,
+        allowed_accounts: vec![key("a")],
+        previous_account: None,
+        retarget: false,
+        allow_overage: None,
+        estimated_cost: None,
+        hard_cap: Some(HardCapProof {
+            maximum_charge: 100,
+            shared_pool_atomic: true,
+        }),
+    };
+    let hold = router.try_acquire(&req, NOW).unwrap();
+    assert_eq!(router.reserved_for(&key("a")), 100);
+    assert_eq!(
+        router.try_acquire(&req, NOW).unwrap_err().rejected[&key("a")],
+        CostGateReason::BelowMargin
+    );
+    hold.abort_unsent();
+    assert_eq!(router.reserved_for(&key("a")), 0);
 }

@@ -7,7 +7,9 @@
 //! [`AccountCapacitySnapshot`]. Missing usage telemetry never grants permission for extra fees.
 
 use byok_platform::directory::{Directory, FileVersion, ReplaceError};
-use byok_runtime::{AccountUsage, AccountUsageWindow, RateLimitWindow, RateLimits};
+use byok_runtime::{
+    AccountUsage, AccountUsageScope, AccountUsageWindow, RateLimitWindow, RateLimits,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -301,13 +303,15 @@ impl AccountCapacitySnapshot {
             } => {
                 let quota = config
                     .and_then(|cfg| {
-                        let window = windows
-                            .iter()
-                            .find(|window| window.duration_ms == Some(cfg.cycle_duration_ms))?;
+                        let window = windows.iter().find(|window| {
+                            account_window(window)
+                                && window.duration_ms == Some(cfg.cycle_duration_ms)
+                        })?;
                         window_to_quota(window, cfg.cycle_limit, cfg.quota_max_age_ms, observed_at)
                     })
                     .unwrap_or(QuotaKnowledge::Unknown);
-                let short_window = short_window_state(*rate_limited, windows, config, observed_at);
+                let short_window =
+                    short_window_state(*rate_limited, windows, quota, config, observed_at);
                 Self {
                     account,
                     overage_billing: OverageBilling::Unknown,
@@ -418,6 +422,11 @@ fn rate_limits_short_window(
     }
 }
 
+// PaceRouter selects an account, so model-specific limits cannot disable its other models.
+fn account_window(window: &AccountUsageWindow) -> bool {
+    matches!(window.scope, None | Some(AccountUsageScope::Account))
+}
+
 fn window_to_quota(
     window: &AccountUsageWindow,
     cycle_limit: u64,
@@ -450,18 +459,21 @@ fn window_to_quota(
 fn short_window_state(
     rate_limited: bool,
     windows: &[AccountUsageWindow],
+    quota: QuotaKnowledge,
     config: Option<&AccountPaceConfig>,
     observed_at: u64,
 ) -> ShortWindowState {
     let throttled_until = windows
         .iter()
-        .filter(|window| window.used_ratio.is_finite() && window.used_ratio >= 1.0)
+        .filter(|window| {
+            account_window(window) && window.used_ratio.is_finite() && window.used_ratio >= 1.0
+        })
         .filter_map(|window| {
             let reset = window.resets_at.as_deref().and_then(parse_rfc3339_ms);
-            if config.is_some_and(|cfg| window.duration_ms == Some(cfg.cycle_duration_ms))
-                && reset.is_some()
+            // Only the depleted cycle with this deadline is already enforced by admission.
+            if matches!(quota, QuotaKnowledge::Known { cycle_remaining: 0, cycle_reset_at, .. }
+                if reset == Some(cycle_reset_at))
             {
-                // This window is already enforced by the cycle snapshot.
                 return None;
             }
             Some(reset.unwrap_or_else(|| cooldown_until(config, observed_at)))
@@ -1030,6 +1042,10 @@ impl PaceRouter {
 
         match snapshot.quota {
             QuotaKnowledge::Unknown => {
+                // A failed probe is not evidence that a signed-out account has recovered.
+                snapshot.unavailable |= prev_snapshot
+                    .as_ref()
+                    .is_some_and(|prior| prior.unavailable);
                 let exhausted_cycle = prev_snapshot.as_ref().and_then(|prior| match prior.quota {
                     QuotaKnowledge::Known {
                         cycle_remaining: 0,
@@ -1253,7 +1269,8 @@ impl PaceRouter {
             let reserved = reserved_sum(&state.holds, account);
             let estimate = request
                 .estimated_cost
-                .or_else(|| account_cfg.map(|cfg| cfg.estimated_request_cost));
+                .or_else(|| account_cfg.map(|cfg| cfg.estimated_request_cost))
+                .or_else(|| request.hard_cap.map(|cap| cap.maximum_charge));
             let charge = match admission(
                 &snapshot,
                 GateInput {
@@ -1284,9 +1301,13 @@ impl PaceRouter {
                     rejected.insert(account.clone(), CostGateReason::QuotaUnknown);
                     continue;
                 }
-                eligible.push((account.clone(), PaceBucket::Tight, None, None, 0));
+                eligible.push((account.clone(), PaceBucket::Tight, None, None, None));
                 continue;
             };
+            if estimate.is_none() {
+                rejected.insert(account.clone(), CostGateReason::QuotaUnknown);
+                continue;
+            }
             let previous_bucket = state.buckets.get(account).copied();
             let cycle_duration = account_cfg.map(|cfg| cfg.cycle_duration_ms);
             let cycle_limit = account_cfg.map(|cfg| cfg.cycle_limit);
@@ -1318,7 +1339,7 @@ impl PaceRouter {
                     }
                 }
             }
-            eligible.push((account.clone(), bucket, pace_ratio, reset_at, charge));
+            eligible.push((account.clone(), bucket, pace_ratio, reset_at, Some(charge)));
         }
 
         if eligible.is_empty() {
@@ -1359,21 +1380,21 @@ impl PaceRouter {
             (0, false)
         };
 
-        let (account, bucket, ratio, _, reserved_cost) = eligible[chosen_index.0].clone();
+        let (account, bucket, _, _, charge) = eligible[chosen_index.0].clone();
         let mut reservation = Reservation {
             state: Arc::clone(&self.state),
             hold_id: None,
             account: account.clone(),
             bucket,
-            reserved_cost,
+            reserved_cost: charge.unwrap_or_default(),
             reserved_at: now,
             stuck_to_previous: chosen_index.1,
         };
         // A route without a measurable cycle has no amount to reserve or reconcile later.
-        if ratio.is_none() {
+        let Some(reserved_cost) = charge else {
             state.buckets.insert(account, bucket);
             return Ok(reservation);
-        }
+        };
         let prev_bucket = state.buckets.insert(account.clone(), bucket);
         let prev_next_id = state.next_id;
         let prev_meta = state.meta.get(&account).copied();
@@ -1668,8 +1689,10 @@ fn compute_bucket(
             if now < observed_at || cycle_reset_at <= now || now - observed_at > max_age_ms {
                 return Some((PaceBucket::Blocked, None));
             }
-            let duration = cycle_duration_ms.filter(|&d| d > 0)?;
-            let limit = cycle_limit.filter(|&l| l > 0)?;
+            let (Some(duration), Some(limit)) = (cycle_duration_ms, cycle_limit) else {
+                // A provider cap can still be reserved without a local pace ranking.
+                return Some((PaceBucket::Tight, None));
+            };
             let remaining_after_reserved = cycle_remaining.saturating_sub(reserved);
             let remaining_fraction =
                 (remaining_after_reserved as f64 / limit as f64).clamp(0.0, 1.0);
