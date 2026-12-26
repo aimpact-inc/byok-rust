@@ -1244,3 +1244,120 @@ fn delayed_sample_taken_in_flight_must_not_clear_implicit_unknown() {
         router.try_acquire(&req, NOW + 8).unwrap().abort_unsent();
     }
 }
+
+fn overage_budget_config(budget: u64) -> PaceConfig {
+    let mut cfg = base_config();
+    cfg.set_account(key("a"), account_cfg());
+    for class in [PaceClass::Required, PaceClass::Backlog] {
+        cfg.classes.insert(
+            class,
+            ClassPacePolicy {
+                min_pace_ratio: 0.0,
+                safety_margin: 50,
+                allow_overage: true,
+                overage_covers_unknown_billing: false,
+                authorized_overage_budget: Some(budget),
+            },
+        );
+    }
+    cfg
+}
+
+fn overage_request(class: PaceClass) -> RouteRequest {
+    RouteRequest {
+        class,
+        allowed_accounts: vec![key("a")],
+        previous_account: None,
+        retarget: false,
+        allow_overage: None,
+        estimated_cost: Some(100),
+        hard_cap: None,
+    }
+}
+
+/// Every way a hold can end, crossed with a restart before and after reconciliation.
+#[test]
+fn spent_overage_budget_survives_snapshots_and_restarts_until_the_cycle_resets() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Settle,
+        Unknown,
+        Drop,
+        Abort,
+    }
+    let reset = NOW + 3 * DAY_MS;
+    let fresh = |at| snapshot("a", OverageBilling::Enabled, 900, 3 * DAY_MS, at);
+    let request = overage_request(PaceClass::Required);
+    for end in [End::Settle, End::Unknown, End::Drop, End::Abort] {
+        for restart_before in [false, true] {
+            for restart_after in [false, true] {
+                let case = format!("{end:?} {restart_before} {restart_after}");
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("pace.json");
+                let open = |at| PaceRouter::open(overage_budget_config(150), &path, at).unwrap();
+                let mut router = open(NOW);
+                router.update_snapshot(fresh(NOW), NOW);
+                let hold = router.try_acquire(&request, NOW + 1).unwrap();
+                match end {
+                    End::Settle => hold.settle(100, NOW + 2),
+                    End::Unknown => hold.retain_unknown(NOW + 2),
+                    End::Drop => drop(hold),
+                    End::Abort => hold.abort_unsent(),
+                }
+                if restart_before {
+                    router = open(NOW + 3);
+                }
+                // The first delivery anchors a dropped hold, the second reconciles it.
+                router.update_snapshot(fresh(NOW + 5), NOW + 5);
+                router.update_snapshot(fresh(NOW + 10), NOW + 10);
+                assert_eq!(router.reserved_for(&key("a")), 0, "{case}");
+                if restart_after {
+                    router = open(NOW + 11);
+                }
+
+                let next = router.try_acquire(&request, NOW + 12);
+                if end == End::Abort {
+                    next.unwrap().abort_unsent();
+                    continue;
+                }
+                assert_eq!(
+                    next.unwrap_err().reason,
+                    CostGateReason::OverageBudgetExceeded,
+                    "{case}"
+                );
+                router
+                    .try_acquire(&overage_request(PaceClass::Backlog), NOW + 12)
+                    .unwrap()
+                    .abort_unsent();
+
+                let next_cycle = snapshot("a", OverageBilling::Enabled, 900, 10 * DAY_MS, reset);
+                router.update_snapshot(next_cycle, reset);
+                router
+                    .try_acquire(&request, reset + 1)
+                    .unwrap()
+                    .abort_unsent();
+            }
+        }
+    }
+}
+
+#[test]
+fn overage_charge_that_outlives_its_cycle_counts_against_the_next() {
+    let reset = NOW + DAY_MS;
+    let request = overage_request(PaceClass::Required);
+    let router = PaceRouter::new(overage_budget_config(150)).unwrap();
+    router.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 900, DAY_MS, reset - 10),
+        reset - 10,
+    );
+    let hold = router.try_acquire(&request, reset - 5).unwrap();
+    hold.settle(100, reset + 5);
+    router.update_snapshot(
+        snapshot("a", OverageBilling::Enabled, 900, 8 * DAY_MS, reset + 10),
+        reset + 10,
+    );
+    assert_eq!(
+        router.try_acquire(&request, reset + 11).unwrap_err().reason,
+        CostGateReason::OverageBudgetExceeded
+    );
+}

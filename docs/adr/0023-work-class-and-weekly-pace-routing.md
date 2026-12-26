@@ -1,6 +1,6 @@
 # ADR-0023 `WorkClass`、五元准入与订阅周配速路由
 
-状态：提案（对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P6`，**硬前置依赖 `M4-13` / `P5` 多账号执行**，待 owner 批准后实施）。
+状态：已批准（owner，2026-12-26），代码已合入，由产品主动调用后生效。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P6`，**硬前置依赖 `M4-13` / `P5` 多账号执行**。
 
 遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向与 [ADR-0004](0004-runtime-contract-and-worker.md)、[ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0020](0020-chief-outbox-routing-and-memory.md) 以及 `byok-sdk/docs/adr/ADR-0066-multiple-accounts-per-runtime.md`。
 
@@ -124,7 +124,9 @@ pub enum QuotaKnowledge {
 
 硬上限证明要求服务商强制执行整次调用的最大扣量，且共享额度池的全部并发消费都计入同一项原子预留，或服务商提供等效的免费额度保留。按同一单位检查 `remaining - reserved >= maximum_charge + margin`，同事务预扣。未覆盖其他客户端、无法限制多轮 CLI 的总消耗或缺少上限时，证明不成立。估算只用于排序和容量规划。
 
-响应后按实际扣量结算一次。明确未发出才可释放全部预留。超时、重启或结果未知时保留占用，直至权威对账。新快照与已结算请求不得重复扣减。若所有授权账号均不满足零费用条件，返回 `NoEligibleZeroFeeAccount`，不得切换到按量账户或修改用户授权。
+响应后按实际扣量结算一次。明确未发出才可释放全部预留。超时、重启或结果未知时保留占用，直至权威对账。新快照与已结算请求不得重复扣减。
+
+授权预算按 `WorkClass` 跨账号合计，以额度周期为期。已结算或结果未知的费用在对账后不再占用账号余量，但继续计入预算，直到发生费用的那个周期重置，重启也不清零。跨过重置才结束的请求计入新周期。若所有授权账号均不满足零费用条件，返回 `NoEligibleZeroFeeAccount`，不得切换到按量账户或修改用户授权。
 
 ### 4.4 `PaceDrain` 周/月配速主轴、短窗口限速阀与分桶粘性
 
