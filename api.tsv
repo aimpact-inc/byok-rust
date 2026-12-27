@@ -4904,6 +4904,403 @@ byok-platform	byok_platform::shell	module	shell	pub mod byok_platform::shell	all
 byok-platform	byok_platform::shell::bash	function	bash	pub fn byok_platform::shell::bash(&str, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, std::path::PathBuf) -> core::io::error::Result<byok_platform::process_tree::Root>	all	-
 byok-platform	byok_platform::shell::exit_code	function	exit_code	pub fn byok_platform::shell::exit_code(std::process::ExitStatus) -> i32	all	-
 byok-platform	byok_platform::shell::native_path	function	native_path	pub fn byok_platform::shell::native_path(&str) -> alloc::borrow::Cow<'_, str>	all	-
+byok-relay-wire	byok_relay_wire	module	byok_relay_wire	pub mod byok_relay_wire	all	-
+byok-relay-wire	byok_relay_wire::AuthError	enum	AuthError	pub enum byok_relay_wire::AuthError	all	-
+byok-relay-wire	byok_relay_wire::AuthError::ClockSkewExceeded	variant	ClockSkewExceeded	pub byok_relay_wire::AuthError::ClockSkewExceeded	all	-
+byok-relay-wire	byok_relay_wire::AuthError::HostKeyIdMismatch	variant	HostKeyIdMismatch	pub byok_relay_wire::AuthError::HostKeyIdMismatch	all	-
+byok-relay-wire	byok_relay_wire::AuthError::IdenticalHostKeys	variant	IdenticalHostKeys	pub byok_relay_wire::AuthError::IdenticalHostKeys	all	-
+byok-relay-wire	byok_relay_wire::AuthError::InvalidHostKeyId	variant	InvalidHostKeyId	pub byok_relay_wire::AuthError::InvalidHostKeyId	all	-
+byok-relay-wire	byok_relay_wire::AuthError::InvalidInstanceId	variant	InvalidInstanceId	pub byok_relay_wire::AuthError::InvalidInstanceId	all	-
+byok-relay-wire	byok_relay_wire::AuthError::InvalidPrivateKey	variant	InvalidPrivateKey	pub byok_relay_wire::AuthError::InvalidPrivateKey	all	-
+byok-relay-wire	byok_relay_wire::AuthError::InvalidPublicKey	variant	InvalidPublicKey	pub byok_relay_wire::AuthError::InvalidPublicKey	all	-
+byok-relay-wire	byok_relay_wire::AuthError::InvalidSignatureEncoding	variant	InvalidSignatureEncoding	pub byok_relay_wire::AuthError::InvalidSignatureEncoding	all	-
+byok-relay-wire	byok_relay_wire::AuthError::SignatureVerificationFailed	variant	SignatureVerificationFailed	pub byok_relay_wire::AuthError::SignatureVerificationFailed	all	-
+byok-relay-wire	byok_relay_wire::AuthError::UnsupportedVersion	variant	UnsupportedVersion	pub byok_relay_wire::AuthError::UnsupportedVersion	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_CODE_HOST_OFFLINE	constant	CLOSE_CODE_HOST_OFFLINE	pub const byok_relay_wire::CLOSE_CODE_HOST_OFFLINE: u16	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_CODE_HOST_RECONNECTED	constant	CLOSE_CODE_HOST_RECONNECTED	pub const byok_relay_wire::CLOSE_CODE_HOST_RECONNECTED: u16	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_CODE_RECONNECTED_SAME_INSTANCE	constant	CLOSE_CODE_RECONNECTED_SAME_INSTANCE	pub const byok_relay_wire::CLOSE_CODE_RECONNECTED_SAME_INSTANCE: u16	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_CODE_ROOM_FULL	constant	CLOSE_CODE_ROOM_FULL	pub const byok_relay_wire::CLOSE_CODE_ROOM_FULL: u16	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_CODE_SUPERSEDED	constant	CLOSE_CODE_SUPERSEDED	pub const byok_relay_wire::CLOSE_CODE_SUPERSEDED: u16	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_CODE_UNAUTHORIZED_HOST	constant	CLOSE_CODE_UNAUTHORIZED_HOST	pub const byok_relay_wire::CLOSE_CODE_UNAUTHORIZED_HOST: u16	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_REASON_HOST_OFFLINE	constant	CLOSE_REASON_HOST_OFFLINE	pub const byok_relay_wire::CLOSE_REASON_HOST_OFFLINE: &str	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_REASON_HOST_RECONNECTED	constant	CLOSE_REASON_HOST_RECONNECTED	pub const byok_relay_wire::CLOSE_REASON_HOST_RECONNECTED: &str	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_REASON_RECONNECTED_SAME_INSTANCE	constant	CLOSE_REASON_RECONNECTED_SAME_INSTANCE	pub const byok_relay_wire::CLOSE_REASON_RECONNECTED_SAME_INSTANCE: &str	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_REASON_ROOM_FULL	constant	CLOSE_REASON_ROOM_FULL	pub const byok_relay_wire::CLOSE_REASON_ROOM_FULL: &str	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_REASON_SUPERSEDED	constant	CLOSE_REASON_SUPERSEDED	pub const byok_relay_wire::CLOSE_REASON_SUPERSEDED: &str	all	-
+byok-relay-wire	byok_relay_wire::CLOSE_REASON_UNAUTHORIZED_HOST	constant	CLOSE_REASON_UNAUTHORIZED_HOST	pub const byok_relay_wire::CLOSE_REASON_UNAUTHORIZED_HOST: &str	all	-
+byok-relay-wire	byok_relay_wire::FrameKind	enum	FrameKind	pub enum byok_relay_wire::FrameKind	all	-
+byok-relay-wire	byok_relay_wire::FrameKind::Binary	variant	Binary	pub byok_relay_wire::FrameKind::Binary	all	-
+byok-relay-wire	byok_relay_wire::FrameKind::Text	variant	Text	pub byok_relay_wire::FrameKind::Text	all	-
+byok-relay-wire	byok_relay_wire::HOST_HELLO_MAX_CLOCK_SKEW_MS	constant	HOST_HELLO_MAX_CLOCK_SKEW_MS	pub const byok_relay_wire::HOST_HELLO_MAX_CLOCK_SKEW_MS: u64	all	-
+byok-relay-wire	byok_relay_wire::HOST_HELLO_TIMEOUT_SECS	constant	HOST_HELLO_TIMEOUT_SECS	pub const byok_relay_wire::HOST_HELLO_TIMEOUT_SECS: u64	all	-
+byok-relay-wire	byok_relay_wire::HOST_KEY_ID_DOMAIN	constant	HOST_KEY_ID_DOMAIN	pub const byok_relay_wire::HOST_KEY_ID_DOMAIN: &[u8]	all	-
+byok-relay-wire	byok_relay_wire::HOST_KEY_ID_ENCODED_LEN	constant	HOST_KEY_ID_ENCODED_LEN	pub const byok_relay_wire::HOST_KEY_ID_ENCODED_LEN: usize	all	-
+byok-relay-wire	byok_relay_wire::HostHello	struct	HostHello	pub struct byok_relay_wire::HostHello	all	-
+byok-relay-wire	byok_relay_wire::HostHello::host_kem_public_key	field	host_kem_public_key	pub byok_relay_wire::HostHello::host_kem_public_key: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostHello::host_key_id	field	host_key_id	pub byok_relay_wire::HostHello::host_key_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostHello::host_sign_public_key	field	host_sign_public_key	pub byok_relay_wire::HostHello::host_sign_public_key: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostHello::instance_id	field	instance_id	pub byok_relay_wire::HostHello::instance_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostHello::signature	field	signature	pub byok_relay_wire::HostHello::signature: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostHello::timestamp_ms	field	timestamp_ms	pub byok_relay_wire::HostHello::timestamp_ms: u64	all	-
+byok-relay-wire	byok_relay_wire::HostHello::version	field	version	pub byok_relay_wire::HostHello::version: u8	all	-
+byok-relay-wire	byok_relay_wire::HostReady	struct	HostReady	pub struct byok_relay_wire::HostReady	all	-
+byok-relay-wire	byok_relay_wire::HostReady::host_key_id	field	host_key_id	pub byok_relay_wire::HostReady::host_key_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostReady::superseded_previous	field	superseded_previous	pub byok_relay_wire::HostReady::superseded_previous: bool	all	-
+byok-relay-wire	byok_relay_wire::HostReady::version	field	version	pub byok_relay_wire::HostReady::version: u8	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage	enum	HostToRelayMessage	pub enum byok_relay_wire::HostToRelayMessage	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::Frame	variant	Frame	pub byok_relay_wire::HostToRelayMessage::Frame	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::Frame::conn_id	field	conn_id	pub byok_relay_wire::HostToRelayMessage::Frame::conn_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::Frame::data	field	data	pub byok_relay_wire::HostToRelayMessage::Frame::data: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::Frame::kind	field	kind	pub byok_relay_wire::HostToRelayMessage::Frame::kind: byok_relay_wire::FrameKind	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::PairResponse	variant	PairResponse	pub byok_relay_wire::HostToRelayMessage::PairResponse	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::PairResponse::body	field	body	pub byok_relay_wire::HostToRelayMessage::PairResponse::body: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::PairResponse::req_id	field	req_id	pub byok_relay_wire::HostToRelayMessage::PairResponse::req_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::PairResponse::retry_after_secs	field	retry_after_secs	pub byok_relay_wire::HostToRelayMessage::PairResponse::retry_after_secs: core::option::Option<u64>	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::PairResponse::status	field	status	pub byok_relay_wire::HostToRelayMessage::PairResponse::status: u16	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::PhoneClose	variant	PhoneClose	pub byok_relay_wire::HostToRelayMessage::PhoneClose	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::PhoneClose::code	field	code	pub byok_relay_wire::HostToRelayMessage::PhoneClose::code: u16	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::PhoneClose::conn_id	field	conn_id	pub byok_relay_wire::HostToRelayMessage::PhoneClose::conn_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::PhoneClose::reason	field	reason	pub byok_relay_wire::HostToRelayMessage::PhoneClose::reason: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::Ping	variant	Ping	pub byok_relay_wire::HostToRelayMessage::Ping	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::Ping::ts	field	ts	pub byok_relay_wire::HostToRelayMessage::Ping::ts: u64	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::Pong	variant	Pong	pub byok_relay_wire::HostToRelayMessage::Pong	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::Pong::ts	field	ts	pub byok_relay_wire::HostToRelayMessage::Pong::ts: u64	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::WakeRegister	variant	WakeRegister	pub byok_relay_wire::HostToRelayMessage::WakeRegister	all	-
+byok-relay-wire	byok_relay_wire::HostToRelayMessage::WakeRegister::target	field	target	pub byok_relay_wire::HostToRelayMessage::WakeRegister::target: core::option::Option<byok_relay_wire::PushWakeTarget>	all	-
+byok-relay-wire	byok_relay_wire::MAX_INSTANCE_ID_LEN	constant	MAX_INSTANCE_ID_LEN	pub const byok_relay_wire::MAX_INSTANCE_ID_LEN: usize	all	-
+byok-relay-wire	byok_relay_wire::MAX_PAIR_BODY_BYTES	constant	MAX_PAIR_BODY_BYTES	pub const byok_relay_wire::MAX_PAIR_BODY_BYTES: usize	all	-
+byok-relay-wire	byok_relay_wire::MAX_PHONES_PER_ROOM	constant	MAX_PHONES_PER_ROOM	pub const byok_relay_wire::MAX_PHONES_PER_ROOM: usize	all	-
+byok-relay-wire	byok_relay_wire::MAX_WAKE_ENDPOINT_LEN	constant	MAX_WAKE_ENDPOINT_LEN	pub const byok_relay_wire::MAX_WAKE_ENDPOINT_LEN: usize	all	-
+byok-relay-wire	byok_relay_wire::MAX_WAKE_TOKEN_LEN	constant	MAX_WAKE_TOKEN_LEN	pub const byok_relay_wire::MAX_WAKE_TOKEN_LEN: usize	all	-
+byok-relay-wire	byok_relay_wire::P256_PUBLIC_KEY_SEC1_LEN	constant	P256_PUBLIC_KEY_SEC1_LEN	pub const byok_relay_wire::P256_PUBLIC_KEY_SEC1_LEN: usize	all	-
+byok-relay-wire	byok_relay_wire::P256_SIGNATURE_LEN	constant	P256_SIGNATURE_LEN	pub const byok_relay_wire::P256_SIGNATURE_LEN: usize	all	-
+byok-relay-wire	byok_relay_wire::PAIR_REQUEST_TIMEOUT_SECS	constant	PAIR_REQUEST_TIMEOUT_SECS	pub const byok_relay_wire::PAIR_REQUEST_TIMEOUT_SECS: u64	all	-
+byok-relay-wire	byok_relay_wire::PushWakeProvider	enum	PushWakeProvider	pub enum byok_relay_wire::PushWakeProvider	all	-
+byok-relay-wire	byok_relay_wire::PushWakeProvider::ApnsStub	variant	ApnsStub	pub byok_relay_wire::PushWakeProvider::ApnsStub	all	-
+byok-relay-wire	byok_relay_wire::PushWakeProvider::FcmStub	variant	FcmStub	pub byok_relay_wire::PushWakeProvider::FcmStub	all	-
+byok-relay-wire	byok_relay_wire::PushWakeProvider::Noop	variant	Noop	pub byok_relay_wire::PushWakeProvider::Noop	all	-
+byok-relay-wire	byok_relay_wire::PushWakeProvider::Webhook	variant	Webhook	pub byok_relay_wire::PushWakeProvider::Webhook	all	-
+byok-relay-wire	byok_relay_wire::PushWakeTarget	struct	PushWakeTarget	pub struct byok_relay_wire::PushWakeTarget	all	-
+byok-relay-wire	byok_relay_wire::PushWakeTarget::endpoint	field	endpoint	pub byok_relay_wire::PushWakeTarget::endpoint: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::PushWakeTarget::opaque_token	field	opaque_token	pub byok_relay_wire::PushWakeTarget::opaque_token: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::PushWakeTarget::provider	field	provider	pub byok_relay_wire::PushWakeTarget::provider: byok_relay_wire::PushWakeProvider	all	-
+byok-relay-wire	byok_relay_wire::RELAY_AUTH_DOMAIN	constant	RELAY_AUTH_DOMAIN	pub const byok_relay_wire::RELAY_AUTH_DOMAIN: &[u8]	all	-
+byok-relay-wire	byok_relay_wire::RELAY_PROTOCOL_VERSION	constant	RELAY_PROTOCOL_VERSION	pub const byok_relay_wire::RELAY_PROTOCOL_VERSION: u8	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage	enum	RelayToHostMessage	pub enum byok_relay_wire::RelayToHostMessage	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::Frame	variant	Frame	pub byok_relay_wire::RelayToHostMessage::Frame	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::Frame::conn_id	field	conn_id	pub byok_relay_wire::RelayToHostMessage::Frame::conn_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::Frame::data	field	data	pub byok_relay_wire::RelayToHostMessage::Frame::data: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::Frame::kind	field	kind	pub byok_relay_wire::RelayToHostMessage::Frame::kind: byok_relay_wire::FrameKind	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::HostReady	variant	HostReady	pub byok_relay_wire::RelayToHostMessage::HostReady	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::HostReady::host_key_id	field	host_key_id	pub byok_relay_wire::RelayToHostMessage::HostReady::host_key_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::HostReady::superseded_previous	field	superseded_previous	pub byok_relay_wire::RelayToHostMessage::HostReady::superseded_previous: bool	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::HostReady::version	field	version	pub byok_relay_wire::RelayToHostMessage::HostReady::version: u8	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::PairRequest	variant	PairRequest	pub byok_relay_wire::RelayToHostMessage::PairRequest	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::PairRequest::body	field	body	pub byok_relay_wire::RelayToHostMessage::PairRequest::body: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::PairRequest::req_id	field	req_id	pub byok_relay_wire::RelayToHostMessage::PairRequest::req_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::PhoneClose	variant	PhoneClose	pub byok_relay_wire::RelayToHostMessage::PhoneClose	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::PhoneClose::code	field	code	pub byok_relay_wire::RelayToHostMessage::PhoneClose::code: u16	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::PhoneClose::conn_id	field	conn_id	pub byok_relay_wire::RelayToHostMessage::PhoneClose::conn_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::PhoneClose::reason	field	reason	pub byok_relay_wire::RelayToHostMessage::PhoneClose::reason: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::PhoneOpen	variant	PhoneOpen	pub byok_relay_wire::RelayToHostMessage::PhoneOpen	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::PhoneOpen::conn_id	field	conn_id	pub byok_relay_wire::RelayToHostMessage::PhoneOpen::conn_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::Ping	variant	Ping	pub byok_relay_wire::RelayToHostMessage::Ping	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::Ping::ts	field	ts	pub byok_relay_wire::RelayToHostMessage::Ping::ts: u64	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::Pong	variant	Pong	pub byok_relay_wire::RelayToHostMessage::Pong	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::Pong::ts	field	ts	pub byok_relay_wire::RelayToHostMessage::Pong::ts: u64	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::WakeAck	variant	WakeAck	pub byok_relay_wire::RelayToHostMessage::WakeAck	all	-
+byok-relay-wire	byok_relay_wire::RelayToHostMessage::WakeAck::registered	field	registered	pub byok_relay_wire::RelayToHostMessage::WakeAck::registered: bool	all	-
+byok-relay-wire	byok_relay_wire::VerifiedHost	struct	VerifiedHost	pub struct byok_relay_wire::VerifiedHost	all	-
+byok-relay-wire	byok_relay_wire::VerifiedHost::host_kem_public_key	field	host_kem_public_key	pub byok_relay_wire::VerifiedHost::host_kem_public_key: [u8; 65]	all	-
+byok-relay-wire	byok_relay_wire::VerifiedHost::host_key_id	field	host_key_id	pub byok_relay_wire::VerifiedHost::host_key_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::VerifiedHost::host_sign_public_key	field	host_sign_public_key	pub byok_relay_wire::VerifiedHost::host_sign_public_key: [u8; 65]	all	-
+byok-relay-wire	byok_relay_wire::VerifiedHost::instance_id	field	instance_id	pub byok_relay_wire::VerifiedHost::instance_id: alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::VerifiedHost::timestamp_ms	field	timestamp_ms	pub byok_relay_wire::VerifiedHost::timestamp_ms: u64	all	-
+byok-relay-wire	byok_relay_wire::WireError	enum	WireError	pub enum byok_relay_wire::WireError	all	-
+byok-relay-wire	byok_relay_wire::WireError::InvalidBase64Url	variant	InvalidBase64Url	pub byok_relay_wire::WireError::InvalidBase64Url	all	-
+byok-relay-wire	byok_relay_wire::WireError::InvalidHostKeyId	variant	InvalidHostKeyId	pub byok_relay_wire::WireError::InvalidHostKeyId	all	-
+byok-relay-wire	byok_relay_wire::WireError::InvalidInstanceId	variant	InvalidInstanceId	pub byok_relay_wire::WireError::InvalidInstanceId	all	-
+byok-relay-wire	byok_relay_wire::WireError::InvalidRelayUrl	variant	InvalidRelayUrl	pub byok_relay_wire::WireError::InvalidRelayUrl	all	-
+byok-relay-wire	byok_relay_wire::WireError::InvalidWakeTarget	variant	InvalidWakeTarget	pub byok_relay_wire::WireError::InvalidWakeTarget	all	-
+byok-relay-wire	byok_relay_wire::compute_host_key_id	function	compute_host_key_id	pub fn byok_relay_wire::compute_host_key_id(&[u8; 65], &[u8; 65]) -> alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::decode_base64url	function	decode_base64url	pub fn byok_relay_wire::decode_base64url(&str) -> core::result::Result<alloc::vec::Vec<u8>, byok_relay_wire::WireError>	all	-
+byok-relay-wire	byok_relay_wire::encode_base64url	function	encode_base64url	pub fn byok_relay_wire::encode_base64url(&[u8]) -> alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::host_hello_signing_bytes	function	host_hello_signing_bytes	pub fn byok_relay_wire::host_hello_signing_bytes(&str, &str, u64) -> alloc::vec::Vec<u8>	all	-
+byok-relay-wire	byok_relay_wire::host_ws_url	function	host_ws_url	pub fn byok_relay_wire::host_ws_url(&str, &str) -> core::result::Result<alloc::string::String, byok_relay_wire::WireError>	all	-
+byok-relay-wire	byok_relay_wire::room_path	function	room_path	pub fn byok_relay_wire::room_path(&str) -> alloc::string::String	all	-
+byok-relay-wire	byok_relay_wire::room_url	function	room_url	pub fn byok_relay_wire::room_url(&str, &str) -> core::result::Result<alloc::string::String, byok_relay_wire::WireError>	all	-
+byok-relay-wire	byok_relay_wire::sign_host_hello	function	sign_host_hello	pub fn byok_relay_wire::sign_host_hello(&[u8; 32], &[u8; 65], &str, u64) -> core::result::Result<byok_relay_wire::HostHello, byok_relay_wire::AuthError>	all	-
+byok-relay-wire	byok_relay_wire::validate_host_key_id	function	validate_host_key_id	pub fn byok_relay_wire::validate_host_key_id(&str) -> core::result::Result<[u8; 32], byok_relay_wire::WireError>	all	-
+byok-relay-wire	byok_relay_wire::validate_instance_id	function	validate_instance_id	pub fn byok_relay_wire::validate_instance_id(&str) -> core::result::Result<(), byok_relay_wire::WireError>	all	-
+byok-relay-wire	byok_relay_wire::validate_wake_target	function	validate_wake_target	pub fn byok_relay_wire::validate_wake_target(&byok_relay_wire::PushWakeTarget) -> core::result::Result<(), byok_relay_wire::WireError>	all	-
+byok-relay-wire	byok_relay_wire::verify_host_hello	function	verify_host_hello	pub fn byok_relay_wire::verify_host_hello(&byok_relay_wire::HostHello, &str, u64) -> core::result::Result<byok_relay_wire::VerifiedHost, byok_relay_wire::AuthError>	all	-
+byok-remote	byok_remote	module	byok_remote	pub mod byok_remote	all	-
+byok-remote	byok_remote::Access	enum	Access	pub enum byok_remote::Access	all	-
+byok-remote	byok_remote::Access::Read	variant	Read	pub byok_remote::Access::Read	all	-
+byok-remote	byok_remote::Access::Write	variant	Write	pub byok_remote::Access::Write	all	-
+byok-remote	byok_remote::ActivePairingView	struct	ActivePairingView	pub struct byok_remote::ActivePairingView	all	-
+byok-remote	byok_remote::ActivePairingView::created_at_ms	field	created_at_ms	pub byok_remote::ActivePairingView::created_at_ms: u64	all	-
+byok-remote	byok_remote::ActivePairingView::expires_at_ms	field	expires_at_ms	pub byok_remote::ActivePairingView::expires_at_ms: u64	all	-
+byok-remote	byok_remote::ActivePairingView::host_url	field	host_url	pub byok_remote::ActivePairingView::host_url: alloc::string::String	all	-
+byok-remote	byok_remote::ActivePairingView::pairing_id	field	pairing_id	pub byok_remote::ActivePairingView::pairing_id: alloc::string::String	all	-
+byok-remote	byok_remote::ActivePairingView::qr_uri	field	qr_uri	pub byok_remote::ActivePairingView::qr_uri: alloc::string::String	all	-
+byok-remote	byok_remote::ActiveTransportRoute	enum	ActiveTransportRoute	pub enum byok_remote::ActiveTransportRoute	all	-
+byok-remote	byok_remote::ActiveTransportRoute::LanDirect	variant	LanDirect	pub byok_remote::ActiveTransportRoute::LanDirect(core::net::socket_addr::SocketAddr)	all	-
+byok-remote	byok_remote::ActiveTransportRoute::TailnetDirect	variant	TailnetDirect	pub byok_remote::ActiveTransportRoute::TailnetDirect(core::net::socket_addr::SocketAddr)	all	-
+byok-remote	byok_remote::ActiveTransportRoute::TunnelOrRelay	variant	TunnelOrRelay	pub byok_remote::ActiveTransportRoute::TunnelOrRelay	all	-
+byok-remote	byok_remote::AdmittedCall	struct	AdmittedCall	pub struct byok_remote::AdmittedCall	all	-
+byok-remote	byok_remote::AdmittedCall::access	field	access	pub byok_remote::AdmittedCall::access: byok_remote::Access	all	-
+byok-remote	byok_remote::AdmittedCall::run	field	run	pub byok_remote::AdmittedCall::run: core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = byok_remote::ForPhone> + core::marker::Send)>>	all	-
+byok-remote	byok_remote::ClientError	enum	ClientError	pub enum byok_remote::ClientError	all	-
+byok-remote	byok_remote::ClientError::Closed	variant	Closed	pub byok_remote::ClientError::Closed	all	-
+byok-remote	byok_remote::ClientError::InvalidEndpoint	variant	InvalidEndpoint	pub byok_remote::ClientError::InvalidEndpoint(alloc::string::String)	all	-
+byok-remote	byok_remote::ClientError::Io	variant	Io	pub byok_remote::ClientError::Io(core::io::error::Error)	all	-
+byok-remote	byok_remote::ClientError::Json	variant	Json	pub byok_remote::ClientError::Json(serde_json::error::Error)	all	-
+byok-remote	byok_remote::ClientError::OriginMismatch	variant	OriginMismatch	pub byok_remote::ClientError::OriginMismatch	all	-
+byok-remote	byok_remote::ClientError::OriginMismatch::actual	field	actual	pub byok_remote::ClientError::OriginMismatch::actual: alloc::string::String	all	-
+byok-remote	byok_remote::ClientError::OriginMismatch::expected	field	expected	pub byok_remote::ClientError::OriginMismatch::expected: alloc::string::String	all	-
+byok-remote	byok_remote::ClientError::PairingHttpStatus	variant	PairingHttpStatus	pub byok_remote::ClientError::PairingHttpStatus	all	-
+byok-remote	byok_remote::ClientError::PairingHttpStatus::status	field	status	pub byok_remote::ClientError::PairingHttpStatus::status: u16	all	-
+byok-remote	byok_remote::ClientError::Protocol	variant	Protocol	pub byok_remote::ClientError::Protocol(byok_wire::direct_channel::Error)	all	-
+byok-remote	byok_remote::ClientError::Revoked	variant	Revoked	pub byok_remote::ClientError::Revoked	all	-
+byok-remote	byok_remote::ClientError::Revoked::revoked_at_ms	field	revoked_at_ms	pub byok_remote::ClientError::Revoked::revoked_at_ms: u64	all	-
+byok-remote	byok_remote::ClientError::StorageCorrupted	variant	StorageCorrupted	pub byok_remote::ClientError::StorageCorrupted(alloc::string::String)	all	-
+byok-remote	byok_remote::ClientError::UnexpectedMessage	variant	UnexpectedMessage	pub byok_remote::ClientError::UnexpectedMessage	all	-
+byok-remote	byok_remote::ClientError::WebSocket	variant	WebSocket	pub byok_remote::ClientError::WebSocket(tungstenite::error::Error)	all	-
+byok-remote	byok_remote::DirectRoute	struct	DirectRoute	pub struct byok_remote::DirectRoute	all	-
+byok-remote	byok_remote::DirectRoute::addr	field	addr	pub byok_remote::DirectRoute::addr: alloc::string::String	all	-
+byok-remote	byok_remote::DirectRoute::kind	field	kind	pub byok_remote::DirectRoute::kind: byok_remote::RouteKind	all	-
+byok-remote	byok_remote::FenceError	enum	FenceError	pub enum byok_remote::FenceError	all	-
+byok-remote	byok_remote::FenceError::InvalidPhoneId	variant	InvalidPhoneId	pub byok_remote::FenceError::InvalidPhoneId(alloc::string::String)	all	-
+byok-remote	byok_remote::FenceError::InvalidTimestamp	variant	InvalidTimestamp	pub byok_remote::FenceError::InvalidTimestamp(u64)	all	-
+byok-remote	byok_remote::FenceError::Io	variant	Io	pub byok_remote::FenceError::Io	all	-
+byok-remote	byok_remote::FenceError::Io::path	field	path	pub byok_remote::FenceError::Io::path: std::path::PathBuf	all	-
+byok-remote	byok_remote::FenceError::Io::source	field	source	pub byok_remote::FenceError::Io::source: core::io::error::Error	all	-
+byok-remote	byok_remote::FenceError::LedgerDamaged	variant	LedgerDamaged	pub byok_remote::FenceError::LedgerDamaged	all	-
+byok-remote	byok_remote::FenceError::LedgerDamaged::detail	field	detail	pub byok_remote::FenceError::LedgerDamaged::detail: alloc::string::String	all	-
+byok-remote	byok_remote::FenceError::LedgerDamaged::path	field	path	pub byok_remote::FenceError::LedgerDamaged::path: std::path::PathBuf	all	-
+byok-remote	byok_remote::FenceError::Revoked	variant	Revoked	pub byok_remote::FenceError::Revoked	all	-
+byok-remote	byok_remote::FilePhoneStore	struct	FilePhoneStore	pub struct byok_remote::FilePhoneStore	all	-
+byok-remote	byok_remote::FilePhoneStore::open	method	open	pub fn byok_remote::FilePhoneStore::open(impl core::convert::Into<std::path::PathBuf>, &byok_remote::RevocationStore) -> core::result::Result<Self, byok_remote::PhoneStoreError>	all	-
+byok-remote	byok_remote::FilePhoneStore::path	method	path	pub fn byok_remote::FilePhoneStore::path(&self) -> &std::path::Path	all	-
+byok-remote	byok_remote::ForPhone	struct	ForPhone	pub struct byok_remote::ForPhone(pub serde_json::value::Value)	all	-
+byok-remote	byok_remote::HEARTBEAT_INTERVAL	constant	HEARTBEAT_INTERVAL	pub const byok_remote::HEARTBEAT_INTERVAL: core::time::Duration	all	-
+byok-remote	byok_remote::HEARTBEAT_TIMEOUT	constant	HEARTBEAT_TIMEOUT	pub const byok_remote::HEARTBEAT_TIMEOUT: core::time::Duration	all	-
+byok-remote	byok_remote::HostKeyError	enum	HostKeyError	pub enum byok_remote::HostKeyError	all	-
+byok-remote	byok_remote::HostKeyError::InvalidHostKeys	variant	InvalidHostKeys	pub byok_remote::HostKeyError::InvalidHostKeys(alloc::string::String)	all	-
+byok-remote	byok_remote::HostKeyError::InvalidKemKey	variant	InvalidKemKey	pub byok_remote::HostKeyError::InvalidKemKey(alloc::string::String)	all	-
+byok-remote	byok_remote::HostKeyError::InvalidLength	variant	InvalidLength	pub byok_remote::HostKeyError::InvalidLength	all	-
+byok-remote	byok_remote::HostKeyError::InvalidLength::actual	field	actual	pub byok_remote::HostKeyError::InvalidLength::actual: usize	all	-
+byok-remote	byok_remote::HostKeyError::InvalidLength::expected	field	expected	pub byok_remote::HostKeyError::InvalidLength::expected: usize	all	-
+byok-remote	byok_remote::HostKeyError::InvalidSigningKey	variant	InvalidSigningKey	pub byok_remote::HostKeyError::InvalidSigningKey(alloc::string::String)	all	-
+byok-remote	byok_remote::HostKeyMaterial	struct	HostKeyMaterial	pub struct byok_remote::HostKeyMaterial	all	-
+byok-remote	byok_remote::HostKeyMaterial::as_bytes	method	as_bytes	pub fn byok_remote::HostKeyMaterial::as_bytes(&self) -> &[u8; 64]	all	-
+byok-remote	byok_remote::HostKeyMaterial::from_bytes	method	from_bytes	pub fn byok_remote::HostKeyMaterial::from_bytes(&[u8]) -> core::result::Result<(Self, byok_wire::hpke::P256PrivateKey, alloc::sync::Arc<byok_wire::direct_channel::keys::HostKeys>), byok_remote::HostKeyError>	all	-
+byok-remote	byok_remote::HostKeyMaterial::generate	method	generate	pub fn byok_remote::HostKeyMaterial::generate() -> core::result::Result<(Self, byok_wire::hpke::P256PrivateKey, alloc::sync::Arc<byok_wire::direct_channel::keys::HostKeys>), byok_remote::HostKeyError>	all	-
+byok-remote	byok_remote::InMemoryPhoneStore	struct	InMemoryPhoneStore	pub struct byok_remote::InMemoryPhoneStore	all	-
+byok-remote	byok_remote::InMemoryPhoneStore::new	method	new	pub fn byok_remote::InMemoryPhoneStore::new() -> Self	all	-
+byok-remote	byok_remote::LanDirectConfig	struct	LanDirectConfig	pub struct byok_remote::LanDirectConfig	all	-
+byok-remote	byok_remote::LanDirectConfig::enabled	field	enabled	pub byok_remote::LanDirectConfig::enabled: bool	all	-
+byok-remote	byok_remote::LanDirectConfig::manual_tailnet_addr	field	manual_tailnet_addr	pub byok_remote::LanDirectConfig::manual_tailnet_addr: core::option::Option<alloc::string::String>	all	-
+byok-remote	byok_remote::LanDirectConfig::preferred_port	field	preferred_port	pub byok_remote::LanDirectConfig::preferred_port: u16	all	-
+byok-remote	byok_remote::ListenerConfig	struct	ListenerConfig	pub struct byok_remote::ListenerConfig	all	-
+byok-remote	byok_remote::ListenerConfig::handshake_timeout	field	handshake_timeout	pub byok_remote::ListenerConfig::handshake_timeout: core::time::Duration	all	-
+byok-remote	byok_remote::ListenerConfig::head_timeout	field	head_timeout	pub byok_remote::ListenerConfig::head_timeout: core::time::Duration	all	-
+byok-remote	byok_remote::ListenerConfig::host_metadata	field	host_metadata	pub byok_remote::ListenerConfig::host_metadata: serde_json::map::Map<alloc::string::String, serde_json::value::Value>	all	-
+byok-remote	byok_remote::ListenerConfig::limiters	field	limiters	pub byok_remote::ListenerConfig::limiters: byok_remote::MobileAdmissionLimiterOptions	all	-
+byok-remote	byok_remote::ListenerConfig::max_frames_per_key	field	max_frames_per_key	pub byok_remote::ListenerConfig::max_frames_per_key: u32	all	-
+byok-remote	byok_remote::ListenerConfig::max_handshake_ws_bytes	field	max_handshake_ws_bytes	pub byok_remote::ListenerConfig::max_handshake_ws_bytes: usize	all	-
+byok-remote	byok_remote::ListenerConfig::max_head_bytes	field	max_head_bytes	pub byok_remote::ListenerConfig::max_head_bytes: usize	all	-
+byok-remote	byok_remote::ListenerConfig::max_pair_body_bytes	field	max_pair_body_bytes	pub byok_remote::ListenerConfig::max_pair_body_bytes: usize	all	-
+byok-remote	byok_remote::ListenerConfig::max_pending_ws	field	max_pending_ws	pub byok_remote::ListenerConfig::max_pending_ws: usize	all	-
+byok-remote	byok_remote::ListenerConfig::max_total_ws	field	max_total_ws	pub byok_remote::ListenerConfig::max_total_ws: usize	all	-
+byok-remote	byok_remote::ListenerConfig::now	field	now	pub byok_remote::ListenerConfig::now: alloc::sync::Arc<(dyn core::ops::function::Fn() -> u64 + core::marker::Send + core::marker::Sync)>	all	-
+byok-remote	byok_remote::ListenerConfig::pairing_ttl_ms	field	pairing_ttl_ms	pub byok_remote::ListenerConfig::pairing_ttl_ms: u64	all	-
+byok-remote	byok_remote::ListenerConfig::port	field	port	pub byok_remote::ListenerConfig::port: core::option::Option<u16>	all	-
+byok-remote	byok_remote::ListenerError	enum	ListenerError	pub enum byok_remote::ListenerError	all	-
+byok-remote	byok_remote::ListenerError::Closed	variant	Closed	pub byok_remote::ListenerError::Closed	all	-
+byok-remote	byok_remote::ListenerError::Disabled	variant	Disabled	pub byok_remote::ListenerError::Disabled	all	-
+byok-remote	byok_remote::ListenerError::Fence	variant	Fence	pub byok_remote::ListenerError::Fence(byok_remote::FenceError)	all	-
+byok-remote	byok_remote::ListenerError::InvalidPairing	variant	InvalidPairing	pub byok_remote::ListenerError::InvalidPairing(alloc::string::String)	all	-
+byok-remote	byok_remote::ListenerError::InvalidPort	variant	InvalidPort	pub byok_remote::ListenerError::InvalidPort	all	-
+byok-remote	byok_remote::ListenerError::Io	variant	Io	pub byok_remote::ListenerError::Io(core::io::error::Error)	all	-
+byok-remote	byok_remote::ListenerError::PhoneNotFound	variant	PhoneNotFound	pub byok_remote::ListenerError::PhoneNotFound(alloc::string::String)	all	-
+byok-remote	byok_remote::MOBILE_REMOTE_PAIR_PATH	constant	MOBILE_REMOTE_PAIR_PATH	pub const byok_remote::MOBILE_REMOTE_PAIR_PATH: &str	all	-
+byok-remote	byok_remote::MOBILE_REMOTE_WS_PATH	constant	MOBILE_REMOTE_WS_PATH	pub const byok_remote::MOBILE_REMOTE_WS_PATH: &str	all	-
+byok-remote	byok_remote::MobileAdmissionLimiterOptions	struct	MobileAdmissionLimiterOptions	pub struct byok_remote::MobileAdmissionLimiterOptions	all	-
+byok-remote	byok_remote::MobileAdmissionLimiterOptions::authenticated_frames	field	authenticated_frames	pub byok_remote::MobileAdmissionLimiterOptions::authenticated_frames: core::option::Option<byok_remote::TokenBucketConfig>	all	-
+byok-remote	byok_remote::MobileAdmissionLimiterOptions::handshake_by_phone	field	handshake_by_phone	pub byok_remote::MobileAdmissionLimiterOptions::handshake_by_phone: core::option::Option<byok_remote::TokenBucketConfig>	all	-
+byok-remote	byok_remote::MobileAdmissionLimiterOptions::handshake_listener	field	handshake_listener	pub byok_remote::MobileAdmissionLimiterOptions::handshake_listener: core::option::Option<byok_remote::TokenBucketConfig>	all	-
+byok-remote	byok_remote::MobileAdmissionLimiterOptions::now	field	now	pub byok_remote::MobileAdmissionLimiterOptions::now: core::option::Option<alloc::sync::Arc<(dyn core::ops::function::Fn() -> u64 + core::marker::Send + core::marker::Sync)>>	all	-
+byok-remote	byok_remote::MobileAdmissionLimiterOptions::pairing	field	pairing	pub byok_remote::MobileAdmissionLimiterOptions::pairing: core::option::Option<byok_remote::TokenBucketConfig>	all	-
+byok-remote	byok_remote::MobileRemoteService	struct	MobileRemoteService	pub struct byok_remote::MobileRemoteService	all	-
+byok-remote	byok_remote::MobileRemoteService::cancel_pairing	method	cancel_pairing	pub fn byok_remote::MobileRemoteService::cancel_pairing(&self)	all	-
+byok-remote	byok_remote::MobileRemoteService::coordinator	method	coordinator	pub fn byok_remote::MobileRemoteService::coordinator(&self) -> &byok_remote::PhoneCommitCoordinator	all	-
+byok-remote	byok_remote::MobileRemoteService::disable	method	disable	pub async fn byok_remote::MobileRemoteService::disable(&self)	all	-
+byok-remote	byok_remote::MobileRemoteService::disable_lan_direct	method	disable_lan_direct	pub async fn byok_remote::MobileRemoteService::disable_lan_direct(&self)	all	-
+byok-remote	byok_remote::MobileRemoteService::disable_loopback	method	disable_loopback	pub async fn byok_remote::MobileRemoteService::disable_loopback(&self)	all	-
+byok-remote	byok_remote::MobileRemoteService::disable_relay	method	disable_relay	pub async fn byok_remote::MobileRemoteService::disable_relay(&self)	all	-
+byok-remote	byok_remote::MobileRemoteService::enable	method	enable	pub async fn byok_remote::MobileRemoteService::enable(&self) -> core::result::Result<core::net::socket_addr::SocketAddr, byok_remote::ListenerError>	all	-
+byok-remote	byok_remote::MobileRemoteService::enable_lan_direct	method	enable_lan_direct	pub async fn byok_remote::MobileRemoteService::enable_lan_direct(&self, byok_remote::LanDirectConfig) -> core::result::Result<core::option::Option<core::net::socket_addr::SocketAddr>, byok_remote::ListenerError>	all	-
+byok-remote	byok_remote::MobileRemoteService::enable_relay	method	enable_relay	pub async fn byok_remote::MobileRemoteService::enable_relay(&self, byok_remote::RelayConfig) -> core::result::Result<tokio::sync::watch::Receiver<byok_remote::RelayConnectionState>, byok_remote::ListenerError>	all	-
+byok-remote	byok_remote::MobileRemoteService::event_sender	method	event_sender	pub fn byok_remote::MobileRemoteService::event_sender(&self) -> byok_remote::RemoteEventSender	all	-
+byok-remote	byok_remote::MobileRemoteService::has_active_pairing	method	has_active_pairing	pub fn byok_remote::MobileRemoteService::has_active_pairing(&self) -> bool	all	-
+byok-remote	byok_remote::MobileRemoteService::host_keys	method	host_keys	pub fn byok_remote::MobileRemoteService::host_keys(&self) -> &alloc::sync::Arc<byok_wire::direct_channel::keys::HostKeys>	all	-
+byok-remote	byok_remote::MobileRemoteService::lan_direct_routes	method	lan_direct_routes	pub fn byok_remote::MobileRemoteService::lan_direct_routes(&self) -> alloc::vec::Vec<byok_remote::DirectRoute>	all	-
+byok-remote	byok_remote::MobileRemoteService::new	method	new	pub fn byok_remote::MobileRemoteService::new(impl core::convert::Into<std::path::PathBuf>, alloc::sync::Arc<byok_wire::direct_channel::keys::HostKeys>, alloc::sync::Arc<dyn byok_remote::PairedPhoneStore>, alloc::sync::Arc<dyn byok_remote::PhoneBridge>, byok_remote::ListenerConfig) -> core::result::Result<Self, byok_remote::ListenerError>	all	-
+byok-remote	byok_remote::MobileRemoteService::push_direct_routes	method	push_direct_routes	pub fn byok_remote::MobileRemoteService::push_direct_routes(&self, alloc::vec::Vec<byok_remote::DirectRoute>)	all	-
+byok-remote	byok_remote::MobileRemoteService::relay_state	method	relay_state	pub fn byok_remote::MobileRemoteService::relay_state(&self) -> byok_remote::RelayConnectionState	all	-
+byok-remote	byok_remote::MobileRemoteService::resume_relay	method	resume_relay	pub fn byok_remote::MobileRemoteService::resume_relay(&self) -> core::result::Result<(), byok_remote::ListenerError>	all	-
+byok-remote	byok_remote::MobileRemoteService::revocations	method	revocations	pub fn byok_remote::MobileRemoteService::revocations(&self) -> &byok_remote::RevocationStore	all	-
+byok-remote	byok_remote::MobileRemoteService::revoke_phone	method	revoke_phone	pub async fn byok_remote::MobileRemoteService::revoke_phone(&self, &str) -> core::result::Result<byok_remote::RevocationRecord, byok_remote::ListenerError>	all	-
+byok-remote	byok_remote::MobileRemoteService::start_pairing	method	start_pairing	pub fn byok_remote::MobileRemoteService::start_pairing(&self, &str) -> core::result::Result<byok_remote::ActivePairingView, byok_remote::ListenerError>	all	-
+byok-remote	byok_remote::MobileRemoteService::subscribe_changes	method	subscribe_changes	pub fn byok_remote::MobileRemoteService::subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64>	all	-
+byok-remote	byok_remote::MobileRemoteService::subscribe_relay_state	method	subscribe_relay_state	pub fn byok_remote::MobileRemoteService::subscribe_relay_state(&self) -> tokio::sync::watch::Receiver<byok_remote::RelayConnectionState>	all	-
+byok-remote	byok_remote::MobileRemoteService::view	method	view	pub fn byok_remote::MobileRemoteService::view(&self) -> byok_remote::MobileRemoteView	all	-
+byok-remote	byok_remote::MobileRemoteView	struct	MobileRemoteView	pub struct byok_remote::MobileRemoteView	all	-
+byok-remote	byok_remote::MobileRemoteView::active_pairing	field	active_pairing	pub byok_remote::MobileRemoteView::active_pairing: core::option::Option<byok_remote::ActivePairingView>	all	-
+byok-remote	byok_remote::MobileRemoteView::enabled	field	enabled	pub byok_remote::MobileRemoteView::enabled: bool	all	-
+byok-remote	byok_remote::MobileRemoteView::host_key_id	field	host_key_id	pub byok_remote::MobileRemoteView::host_key_id: alloc::string::String	all	-
+byok-remote	byok_remote::MobileRemoteView::listening	field	listening	pub byok_remote::MobileRemoteView::listening: bool	all	-
+byok-remote	byok_remote::MobileRemoteView::local_url	field	local_url	pub byok_remote::MobileRemoteView::local_url: core::option::Option<alloc::string::String>	all	-
+byok-remote	byok_remote::MobileRemoteView::phones	field	phones	pub byok_remote::MobileRemoteView::phones: alloc::vec::Vec<byok_remote::PairedPhoneRecord>	all	-
+byok-remote	byok_remote::MobileRemoteView::port	field	port	pub byok_remote::MobileRemoteView::port: core::option::Option<u16>	all	-
+byok-remote	byok_remote::PairedPhoneRecord	struct	PairedPhoneRecord	pub struct byok_remote::PairedPhoneRecord	all	-
+byok-remote	byok_remote::PairedPhoneRecord::label	field	label	pub byok_remote::PairedPhoneRecord::label: alloc::string::String	all	-
+byok-remote	byok_remote::PairedPhoneRecord::last_seen_at_ms	field	last_seen_at_ms	pub byok_remote::PairedPhoneRecord::last_seen_at_ms: core::option::Option<u64>	all	-
+byok-remote	byok_remote::PairedPhoneRecord::paired_at_ms	field	paired_at_ms	pub byok_remote::PairedPhoneRecord::paired_at_ms: u64	all	-
+byok-remote	byok_remote::PairedPhoneRecord::phone_id	field	phone_id	pub byok_remote::PairedPhoneRecord::phone_id: alloc::string::String	all	-
+byok-remote	byok_remote::PairedPhoneRecord::signing_key	method	signing_key	pub fn byok_remote::PairedPhoneRecord::signing_key(&self) -> core::option::Option<byok_wire::hpke::P256PublicKey>	all	-
+byok-remote	byok_remote::PairedPhoneRecord::signing_key_hex	field	signing_key_hex	pub byok_remote::PairedPhoneRecord::signing_key_hex: alloc::string::String	all	-
+byok-remote	byok_remote::PairedPhoneStore	trait	PairedPhoneStore	pub trait byok_remote::PairedPhoneStore: core::marker::Send + core::marker::Sync + 'static	all	-
+byok-remote	byok_remote::PairedPhoneStore::delete	method	delete	pub fn byok_remote::PairedPhoneStore::delete(&self, &str)	all	-
+byok-remote	byok_remote::PairedPhoneStore::get	method	get	pub fn byok_remote::PairedPhoneStore::get(&self, &str) -> core::option::Option<byok_remote::PairedPhoneRecord>	all	-
+byok-remote	byok_remote::PairedPhoneStore::insert	method	insert	pub fn byok_remote::PairedPhoneStore::insert(&self, byok_remote::PairedPhoneRecord) -> core::result::Result<(), alloc::string::String>	all	-
+byok-remote	byok_remote::PairedPhoneStore::list	method	list	pub fn byok_remote::PairedPhoneStore::list(&self) -> alloc::vec::Vec<byok_remote::PairedPhoneRecord>	all	-
+byok-remote	byok_remote::PairedPhoneStore::touch_seen	method	touch_seen	pub fn byok_remote::PairedPhoneStore::touch_seen(&self, &str, u64)	all	-
+byok-remote	byok_remote::PhoneBridge	trait	PhoneBridge	pub trait byok_remote::PhoneBridge: core::marker::Send + core::marker::Sync + 'static	all	-
+byok-remote	byok_remote::PhoneBridge::admit	method	admit	pub fn byok_remote::PhoneBridge::admit(&self, &byok_wire::direct_channel::keys::PhoneId, &str, serde_json::value::Value) -> core::result::Result<byok_remote::AdmittedCall, byok_remote::ForPhone>	all	-
+byok-remote	byok_remote::PhoneBridge::event	method	event	pub fn byok_remote::PhoneBridge::event(&self, &serde_json::value::Value) -> core::option::Option<byok_remote::ForPhone>	all	-
+byok-remote	byok_remote::PhoneClient	struct	PhoneClient	pub struct byok_remote::PhoneClient	all	-
+byok-remote	byok_remote::PhoneClient::call	method	call	pub async fn byok_remote::PhoneClient::call(&mut self, &str, serde_json::value::Value) -> core::result::Result<serde_json::value::Value, byok_remote::ClientError>	all	-
+byok-remote	byok_remote::PhoneClient::close	method	close	pub async fn byok_remote::PhoneClient::close(self)	all	-
+byok-remote	byok_remote::PhoneClient::connect	method	connect	pub async fn byok_remote::PhoneClient::connect(&byok_remote::RemoteEndpoint, &byok_wire::direct_channel::pairing::PairedHost, alloc::sync::Arc<byok_wire::direct_channel::keys::PhoneKeys>, bool) -> core::result::Result<Self, byok_remote::ClientError>	all	-
+byok-remote	byok_remote::PhoneClient::is_active	method	is_active	pub fn byok_remote::PhoneClient::is_active(&self) -> bool	all	-
+byok-remote	byok_remote::PhoneClient::next_inbound	method	next_inbound	pub async fn byok_remote::PhoneClient::next_inbound(&mut self) -> core::result::Result<byok_remote::PhoneInbound, byok_remote::ClientError>	all	-
+byok-remote	byok_remote::PhoneCommitCoordinator	struct	PhoneCommitCoordinator	pub struct byok_remote::PhoneCommitCoordinator	all	-
+byok-remote	byok_remote::PhoneCommitCoordinator::begin_revocation	method	begin_revocation	pub async fn byok_remote::PhoneCommitCoordinator::begin_revocation<F>(&self, &byok_remote::RevocationStore, &str, u64, core::option::Option<byok_wire::hpke::P256PublicKey>, F) -> core::result::Result<byok_remote::RevocationRecord, byok_remote::FenceError> where F: core::ops::function::FnOnce()	all	-
+byok-remote	byok_remote::PhoneCommitCoordinator::check_authorized	method	check_authorized	pub fn byok_remote::PhoneCommitCoordinator::check_authorized(&self, &str) -> core::result::Result<(), byok_remote::PhoneRevokedError>	all	-
+byok-remote	byok_remote::PhoneCommitCoordinator::is_fenced	method	is_fenced	pub fn byok_remote::PhoneCommitCoordinator::is_fenced(&self, &str) -> bool	all	-
+byok-remote	byok_remote::PhoneCommitCoordinator::mark_revoked	method	mark_revoked	pub fn byok_remote::PhoneCommitCoordinator::mark_revoked<I, S>(&self, I) where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>	all	-
+byok-remote	byok_remote::PhoneCommitCoordinator::new	method	new	pub fn byok_remote::PhoneCommitCoordinator::new() -> Self	all	-
+byok-remote	byok_remote::PhoneCommitCoordinator::register_session	method	register_session	pub fn byok_remote::PhoneCommitCoordinator::register_session(&self, &str, alloc::sync::Arc<dyn byok_remote::SessionRevokeHook>) -> core::result::Result<byok_remote::SessionRegistration, byok_remote::PhoneRevokedError>	all	-
+byok-remote	byok_remote::PhoneCommitCoordinator::run_write	method	run_write	pub async fn byok_remote::PhoneCommitCoordinator::run_write<T, F, Fut>(&self, &str, F) -> core::result::Result<T, byok_remote::PhoneRevokedError> where F: core::ops::function::FnOnce() -> Fut, Fut: core::future::future::Future<Output = T>	all	-
+byok-remote	byok_remote::PhoneCommitCoordinator::run_write_sync	method	run_write_sync	pub async fn byok_remote::PhoneCommitCoordinator::run_write_sync<T, F>(&self, &str, F) -> core::result::Result<T, byok_remote::PhoneRevokedError> where F: core::ops::function::FnOnce() -> T	all	-
+byok-remote	byok_remote::PhoneConnection	struct	PhoneConnection	pub struct byok_remote::PhoneConnection	all	-
+byok-remote	byok_remote::PhoneConnection::active_route	method	active_route	pub fn byok_remote::PhoneConnection::active_route(&self) -> byok_remote::ActiveTransportRoute	all	-
+byok-remote	byok_remote::PhoneConnection::call	method	call	pub async fn byok_remote::PhoneConnection::call(&self, &str, serde_json::value::Value) -> core::result::Result<serde_json::value::Value, byok_remote::ClientError>	all	-
+byok-remote	byok_remote::PhoneConnection::close	method	close	pub fn byok_remote::PhoneConnection::close(&self)	all	-
+byok-remote	byok_remote::PhoneConnection::subscribe_route	method	subscribe_route	pub fn byok_remote::PhoneConnection::subscribe_route(&self) -> tokio::sync::watch::Receiver<byok_remote::ActiveTransportRoute>	all	-
+byok-remote	byok_remote::PhoneConnectionOptions	struct	PhoneConnectionOptions	pub struct byok_remote::PhoneConnectionOptions	all	-
+byok-remote	byok_remote::PhoneConnectionOptions::allow_loopback_direct	field	allow_loopback_direct	pub byok_remote::PhoneConnectionOptions::allow_loopback_direct: bool	all	-
+byok-remote	byok_remote::PhoneConnectionOptions::direct_probe_timeout	field	direct_probe_timeout	pub byok_remote::PhoneConnectionOptions::direct_probe_timeout: core::time::Duration	all	-
+byok-remote	byok_remote::PhoneConnectionOptions::enable_direct_upgrade	field	enable_direct_upgrade	pub byok_remote::PhoneConnectionOptions::enable_direct_upgrade: bool	all	-
+byok-remote	byok_remote::PhoneConnectionOptions::heartbeat_interval	field	heartbeat_interval	pub byok_remote::PhoneConnectionOptions::heartbeat_interval: core::time::Duration	all	-
+byok-remote	byok_remote::PhoneConnectionOptions::heartbeat_timeout	field	heartbeat_timeout	pub byok_remote::PhoneConnectionOptions::heartbeat_timeout: core::time::Duration	all	-
+byok-remote	byok_remote::PhoneInbound	enum	PhoneInbound	pub enum byok_remote::PhoneInbound	all	-
+byok-remote	byok_remote::PhoneInbound::Closed	variant	Closed	pub byok_remote::PhoneInbound::Closed	all	-
+byok-remote	byok_remote::PhoneInbound::Event	variant	Event	pub byok_remote::PhoneInbound::Event(serde_json::value::Value)	all	-
+byok-remote	byok_remote::PhoneInbound::Revoked	variant	Revoked	pub byok_remote::PhoneInbound::Revoked	all	-
+byok-remote	byok_remote::PhoneInbound::Revoked::revoked_at_ms	field	revoked_at_ms	pub byok_remote::PhoneInbound::Revoked::revoked_at_ms: u64	all	-
+byok-remote	byok_remote::PhoneRevokedError	struct	PhoneRevokedError	pub struct byok_remote::PhoneRevokedError	all	-
+byok-remote	byok_remote::PhoneStoreError	enum	PhoneStoreError	pub enum byok_remote::PhoneStoreError	all	-
+byok-remote	byok_remote::PhoneStoreError::Damaged	variant	Damaged	pub byok_remote::PhoneStoreError::Damaged	all	-
+byok-remote	byok_remote::PhoneStoreError::Damaged::detail	field	detail	pub byok_remote::PhoneStoreError::Damaged::detail: alloc::string::String	all	-
+byok-remote	byok_remote::PhoneStoreError::Damaged::path	field	path	pub byok_remote::PhoneStoreError::Damaged::path: std::path::PathBuf	all	-
+byok-remote	byok_remote::PhoneStoreError::InvalidPhoneId	variant	InvalidPhoneId	pub byok_remote::PhoneStoreError::InvalidPhoneId(alloc::string::String)	all	-
+byok-remote	byok_remote::PhoneStoreError::InvalidSigningKey	variant	InvalidSigningKey	pub byok_remote::PhoneStoreError::InvalidSigningKey(alloc::string::String)	all	-
+byok-remote	byok_remote::PhoneStoreError::InvalidTimestamp	variant	InvalidTimestamp	pub byok_remote::PhoneStoreError::InvalidTimestamp	all	-
+byok-remote	byok_remote::PhoneStoreError::InvalidTimestamp::phone_id	field	phone_id	pub byok_remote::PhoneStoreError::InvalidTimestamp::phone_id: alloc::string::String	all	-
+byok-remote	byok_remote::PhoneStoreError::InvalidTimestamp::timestamp	field	timestamp	pub byok_remote::PhoneStoreError::InvalidTimestamp::timestamp: u64	all	-
+byok-remote	byok_remote::PhoneStoreError::Io	variant	Io	pub byok_remote::PhoneStoreError::Io	all	-
+byok-remote	byok_remote::PhoneStoreError::Io::path	field	path	pub byok_remote::PhoneStoreError::Io::path: std::path::PathBuf	all	-
+byok-remote	byok_remote::PhoneStoreError::Io::source	field	source	pub byok_remote::PhoneStoreError::Io::source: core::io::error::Error	all	-
+byok-remote	byok_remote::PhoneStoreError::Revoked	variant	Revoked	pub byok_remote::PhoneStoreError::Revoked(alloc::string::String)	all	-
+byok-remote	byok_remote::RelayConfig	struct	RelayConfig	pub struct byok_remote::RelayConfig	all	-
+byok-remote	byok_remote::RelayConfig::allow_loopback_relay	field	allow_loopback_relay	pub byok_remote::RelayConfig::allow_loopback_relay: bool	all	-
+byok-remote	byok_remote::RelayConfig::heartbeat_interval	field	heartbeat_interval	pub byok_remote::RelayConfig::heartbeat_interval: core::time::Duration	all	-
+byok-remote	byok_remote::RelayConfig::heartbeat_timeout	field	heartbeat_timeout	pub byok_remote::RelayConfig::heartbeat_timeout: core::time::Duration	all	-
+byok-remote	byok_remote::RelayConfig::host_sign_key	field	host_sign_key	pub byok_remote::RelayConfig::host_sign_key: byok_wire::hpke::P256PrivateKey	all	-
+byok-remote	byok_remote::RelayConfig::instance_id	field	instance_id	pub byok_remote::RelayConfig::instance_id: core::option::Option<alloc::string::String>	all	-
+byok-remote	byok_remote::RelayConfig::new	method	new	pub fn byok_remote::RelayConfig::new(impl core::convert::Into<alloc::string::String>, byok_wire::hpke::P256PrivateKey) -> Self	all	-
+byok-remote	byok_remote::RelayConfig::relay_base_url	field	relay_base_url	pub byok_remote::RelayConfig::relay_base_url: alloc::string::String	all	-
+byok-remote	byok_remote::RelayConfig::wake_target	field	wake_target	pub byok_remote::RelayConfig::wake_target: core::option::Option<byok_relay_wire::wire::PushWakeTarget>	all	-
+byok-remote	byok_remote::RelayConnectionState	enum	RelayConnectionState	pub enum byok_remote::RelayConnectionState	all	-
+byok-remote	byok_remote::RelayConnectionState::Connected	variant	Connected	pub byok_remote::RelayConnectionState::Connected	all	-
+byok-remote	byok_remote::RelayConnectionState::Connected::room_url	field	room_url	pub byok_remote::RelayConnectionState::Connected::room_url: alloc::string::String	all	-
+byok-remote	byok_remote::RelayConnectionState::Connecting	variant	Connecting	pub byok_remote::RelayConnectionState::Connecting	all	-
+byok-remote	byok_remote::RelayConnectionState::Disabled	variant	Disabled	pub byok_remote::RelayConnectionState::Disabled	all	-
+byok-remote	byok_remote::RelayConnectionState::Offline	variant	Offline	pub byok_remote::RelayConnectionState::Offline	all	-
+byok-remote	byok_remote::RelayConnectionState::Offline::reason	field	reason	pub byok_remote::RelayConnectionState::Offline::reason: alloc::string::String	all	-
+byok-remote	byok_remote::RelayConnectionState::Superseded	variant	Superseded	pub byok_remote::RelayConnectionState::Superseded	all	-
+byok-remote	byok_remote::RelayError	enum	RelayError	pub enum byok_remote::RelayError	all	-
+byok-remote	byok_remote::RelayError::Auth	variant	Auth	pub byok_remote::RelayError::Auth(byok_relay_wire::auth::AuthError)	all	-
+byok-remote	byok_remote::RelayError::InvalidInstanceId	variant	InvalidInstanceId	pub byok_remote::RelayError::InvalidInstanceId	all	-
+byok-remote	byok_remote::RelayError::InvalidUrl	variant	InvalidUrl	pub byok_remote::RelayError::InvalidUrl(alloc::string::String)	all	-
+byok-remote	byok_remote::RelayError::SigningKeyMismatch	variant	SigningKeyMismatch	pub byok_remote::RelayError::SigningKeyMismatch	all	-
+byok-remote	byok_remote::RemoteEndpoint	enum	RemoteEndpoint	pub enum byok_remote::RemoteEndpoint	all	-
+byok-remote	byok_remote::RemoteEndpoint::LoopbackRelay	variant	LoopbackRelay	pub byok_remote::RemoteEndpoint::LoopbackRelay	all	-
+byok-remote	byok_remote::RemoteEndpoint::LoopbackRelay::port	field	port	pub byok_remote::RemoteEndpoint::LoopbackRelay::port: u16	all	-
+byok-remote	byok_remote::RemoteEndpoint::LoopbackRelay::room_path	field	room_path	pub byok_remote::RemoteEndpoint::LoopbackRelay::room_path: alloc::string::String	all	-
+byok-remote	byok_remote::RemoteEndpoint::LoopbackWs	variant	LoopbackWs	pub byok_remote::RemoteEndpoint::LoopbackWs	all	-
+byok-remote	byok_remote::RemoteEndpoint::LoopbackWs::port	field	port	pub byok_remote::RemoteEndpoint::LoopbackWs::port: u16	all	-
+byok-remote	byok_remote::RemoteEndpoint::Wss	variant	Wss	pub byok_remote::RemoteEndpoint::Wss(url::Url)	all	-
+byok-remote	byok_remote::RemoteEndpoint::from_wss_url	method	from_wss_url	pub fn byok_remote::RemoteEndpoint::from_wss_url(&str) -> core::result::Result<Self, byok_remote::ClientError>	all	-
+byok-remote	byok_remote::RemoteEndpoint::ws_url	method	ws_url	pub fn byok_remote::RemoteEndpoint::ws_url(&self) -> alloc::string::String	all	-
+byok-remote	byok_remote::RemoteEventSender	struct	RemoteEventSender	pub struct byok_remote::RemoteEventSender	all	-
+byok-remote	byok_remote::RemoteEventSender::send	method	send	pub fn byok_remote::RemoteEventSender::send(&self, serde_json::value::Value)	all	-
+byok-remote	byok_remote::RevocationRecord	struct	RevocationRecord	pub struct byok_remote::RevocationRecord	all	-
+byok-remote	byok_remote::RevocationRecord::phone_id	field	phone_id	pub byok_remote::RevocationRecord::phone_id: alloc::string::String	all	-
+byok-remote	byok_remote::RevocationRecord::phone_sign_public_key_hex	field	phone_sign_public_key_hex	pub byok_remote::RevocationRecord::phone_sign_public_key_hex: core::option::Option<alloc::string::String>	all	-
+byok-remote	byok_remote::RevocationRecord::revoked_at_ms	field	revoked_at_ms	pub byok_remote::RevocationRecord::revoked_at_ms: u64	all	-
+byok-remote	byok_remote::RevocationRecord::signing_key	method	signing_key	pub fn byok_remote::RevocationRecord::signing_key(&self) -> core::option::Option<byok_wire::hpke::P256PublicKey>	all	-
+byok-remote	byok_remote::RevocationStore	struct	RevocationStore	pub struct byok_remote::RevocationStore	all	-
+byok-remote	byok_remote::RevocationStore::generation	method	generation	pub fn byok_remote::RevocationStore::generation(&self) -> u64	all	-
+byok-remote	byok_remote::RevocationStore::get	method	get	pub fn byok_remote::RevocationStore::get(&self, &str) -> core::option::Option<byok_remote::RevocationRecord>	all	-
+byok-remote	byok_remote::RevocationStore::is_revoked	method	is_revoked	pub fn byok_remote::RevocationStore::is_revoked(&self, &str) -> bool	all	-
+byok-remote	byok_remote::RevocationStore::list	method	list	pub fn byok_remote::RevocationStore::list(&self) -> alloc::vec::Vec<byok_remote::RevocationRecord>	all	-
+byok-remote	byok_remote::RevocationStore::open	method	open	pub fn byok_remote::RevocationStore::open(impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, byok_remote::FenceError>	all	-
+byok-remote	byok_remote::RevocationStore::path	method	path	pub fn byok_remote::RevocationStore::path(&self) -> &std::path::Path	all	-
+byok-remote	byok_remote::RevocationStore::phone_status	method	phone_status	pub fn byok_remote::RevocationStore::phone_status(&self, &byok_wire::direct_channel::keys::PhoneId, core::option::Option<byok_wire::hpke::P256PublicKey>) -> byok_wire::direct_channel::session::PhoneStatus	all	-
+byok-remote	byok_remote::RevocationStore::record_revocation	method	record_revocation	pub fn byok_remote::RevocationStore::record_revocation(&self, &str, u64, core::option::Option<&byok_wire::hpke::P256PublicKey>) -> core::result::Result<byok_remote::RevocationRecord, byok_remote::FenceError>	all	-
+byok-remote	byok_remote::RevocationStore::revoked_phone_ids	method	revoked_phone_ids	pub fn byok_remote::RevocationStore::revoked_phone_ids(&self) -> alloc::vec::Vec<alloc::string::String>	all	-
+byok-remote	byok_remote::RouteKind	enum	RouteKind	pub enum byok_remote::RouteKind	all	-
+byok-remote	byok_remote::RouteKind::Ipv6	variant	Ipv6	pub byok_remote::RouteKind::Ipv6	all	-
+byok-remote	byok_remote::RouteKind::Lan	variant	Lan	pub byok_remote::RouteKind::Lan	all	-
+byok-remote	byok_remote::RouteKind::Tailnet	variant	Tailnet	pub byok_remote::RouteKind::Tailnet	all	-
+byok-remote	byok_remote::RouteKind::priority_rank	method	priority_rank	pub const fn byok_remote::RouteKind::priority_rank(self) -> u8	all	-
+byok-remote	byok_remote::SessionRegistration	struct	SessionRegistration	pub struct byok_remote::SessionRegistration	all	-
+byok-remote	byok_remote::SessionRegistration::abort_receiver	method	abort_receiver	pub fn byok_remote::SessionRegistration::abort_receiver(&self) -> tokio::sync::watch::Receiver<core::option::Option<u64>>	all	-
+byok-remote	byok_remote::SessionRegistration::is_revoked	method	is_revoked	pub fn byok_remote::SessionRegistration::is_revoked(&self) -> bool	all	-
+byok-remote	byok_remote::SessionRevokeHook	trait	SessionRevokeHook	pub trait byok_remote::SessionRevokeHook: core::marker::Send + core::marker::Sync	all	-
+byok-remote	byok_remote::SessionRevokeHook::on_revoked	method	on_revoked	pub fn byok_remote::SessionRevokeHook::on_revoked(&self, u64)	all	-
+byok-remote	byok_remote::StoredPhonePairing	struct	StoredPhonePairing	pub struct byok_remote::StoredPhonePairing	all	-
+byok-remote	byok_remote::StoredPhonePairing::from_json	method	from_json	pub fn byok_remote::StoredPhonePairing::from_json(&str) -> core::result::Result<(alloc::sync::Arc<byok_wire::direct_channel::keys::PhoneKeys>, byok_wire::direct_channel::pairing::PairedHost, core::option::Option<alloc::string::String>), byok_remote::ClientError>	all	-
+byok-remote	byok_remote::StoredPhonePairing::new	method	new	pub fn byok_remote::StoredPhonePairing::new(&byok_wire::hpke::P256PrivateKey, byok_wire::direct_channel::pairing::PairedHost, core::option::Option<alloc::string::String>) -> Self	all	-
+byok-remote	byok_remote::StoredPhonePairing::to_json_zeroizing	method	to_json_zeroizing	pub fn byok_remote::StoredPhonePairing::to_json_zeroizing(&self) -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, byok_remote::ClientError>	all	-
+byok-remote	byok_remote::TokenBucketConfig	struct	TokenBucketConfig	pub struct byok_remote::TokenBucketConfig	all	-
+byok-remote	byok_remote::TokenBucketConfig::burst	field	burst	pub byok_remote::TokenBucketConfig::burst: f64	all	-
+byok-remote	byok_remote::TokenBucketConfig::max_tracked_keys	field	max_tracked_keys	pub byok_remote::TokenBucketConfig::max_tracked_keys: usize	all	-
+byok-remote	byok_remote::TokenBucketConfig::messages_per_second	field	messages_per_second	pub byok_remote::TokenBucketConfig::messages_per_second: f64	all	-
+byok-remote	byok_remote::connect_managed	function	connect_managed	pub async fn byok_remote::connect_managed(&byok_remote::RemoteEndpoint, &byok_wire::direct_channel::pairing::PairedHost, alloc::sync::Arc<byok_wire::direct_channel::keys::PhoneKeys>, bool) -> core::result::Result<(byok_remote::PhoneConnection, tokio::sync::mpsc::unbounded::UnboundedReceiver<byok_remote::PhoneInbound>), byok_remote::ClientError>	all	-
+byok-remote	byok_remote::connect_managed_with_options	function	connect_managed_with_options	pub async fn byok_remote::connect_managed_with_options(&byok_remote::RemoteEndpoint, &byok_wire::direct_channel::pairing::PairedHost, alloc::sync::Arc<byok_wire::direct_channel::keys::PhoneKeys>, bool, byok_remote::PhoneConnectionOptions) -> core::result::Result<(byok_remote::PhoneConnection, tokio::sync::mpsc::unbounded::UnboundedReceiver<byok_remote::PhoneInbound>), byok_remote::ClientError>	all	-
+byok-remote	byok_remote::generate_phone_keypair	function	generate_phone_keypair	pub fn byok_remote::generate_phone_keypair() -> (byok_wire::hpke::P256PrivateKey, alloc::sync::Arc<byok_wire::direct_channel::keys::PhoneKeys>)	all	-
+byok-remote	byok_remote::now_unix_ms	function	now_unix_ms	pub fn byok_remote::now_unix_ms() -> u64	all	-
+byok-remote	byok_remote::pair_with_host	function	pair_with_host	pub async fn byok_remote::pair_with_host(&byok_remote::RemoteEndpoint, &byok_wire::direct_channel::pairing::QrPayload, &byok_wire::direct_channel::keys::PhoneKeys, &str, u64) -> core::result::Result<byok_wire::direct_channel::pairing::PairedHost, byok_remote::ClientError>	all	-
+byok-remote	byok_remote::phones_path	function	phones_path	pub fn byok_remote::phones_path(&std::path::Path) -> std::path::PathBuf	all	-
+byok-remote	byok_remote::resolve_paired_endpoint	function	resolve_paired_endpoint	pub fn byok_remote::resolve_paired_endpoint(core::option::Option<&str>, &byok_wire::direct_channel::pairing::PairedHost, bool) -> core::result::Result<byok_remote::RemoteEndpoint, byok_remote::ClientError>	all	-
+byok-remote	byok_remote::resolve_pairing_endpoint	function	resolve_pairing_endpoint	pub fn byok_remote::resolve_pairing_endpoint(&str, &byok_wire::direct_channel::pairing::QrPayload, bool) -> core::result::Result<byok_remote::RemoteEndpoint, byok_remote::ClientError>	all	-
+byok-remote	byok_remote::revocations_path	function	revocations_path	pub fn byok_remote::revocations_path(&std::path::Path) -> std::path::PathBuf	all	-
 byok-runtime	byok_runtime	module	byok_runtime	pub mod byok_runtime	all	-
 byok-runtime	byok_runtime::AccountConfig	struct	AccountConfig	pub struct byok_runtime::AccountConfig	all	-
 byok-runtime	byok_runtime::AccountConfig::apply_env	method	apply_env	pub fn byok_runtime::AccountConfig::apply_env(&self, &mut alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, &std::path::Path) -> core::result::Result<(), byok_runtime::OpenError>	all	-

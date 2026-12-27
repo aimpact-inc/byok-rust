@@ -1,0 +1,22 @@
+[package]
+name = "byok-relay-wire"
+description = "The contract between a host and a relay that cannot read what it forwards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+p256.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
