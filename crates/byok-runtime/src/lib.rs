@@ -36,10 +36,6 @@ pub struct Descriptor {
     /// The runtime takes [`Launch::instructions`]. An agent with instructions of its own reads those of
     /// the user from `cwd` by itself.
     pub instructions: bool,
-    /// The runtime takes [`Launch::opening`]: it never drops the first message of a session, also not
-    /// when it replaces the rest of a long one with a summary.
-    #[serde(default)]
-    pub opening: bool,
     /// The runtime keeps its file tools inside [`Launch::file_scope`].
     pub file_scope: bool,
     /// The runtime can keep its agent from every change, see [`Launch::read_only`]. Such an agent may
@@ -262,10 +258,6 @@ pub struct Launch {
     /// What the model is told before the first prompt. A session keeps it, so a launch that resumes one
     /// names the same text. Whatever changes, such as the date, belongs into a prompt.
     pub instructions: Option<String>,
-    /// What the first message of the session begins with. It holds as long as `instructions`, but the
-    /// model reads it after the tools, so sessions that differ only here share everything before it. A
-    /// launch that resumes a session names the same text.
-    pub opening: Option<String>,
     pub provider: Option<Provider>,
     /// The agent must be signed in with a subscription of its user. Otherwise it does not start, so
     /// that nothing goes to an account that pays by use.
@@ -1519,7 +1511,6 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             can.instructions,
             "instructions",
         ),
-        (launch.opening.is_some(), can.opening, "opening"),
         (launch.file_scope.is_some(), can.file_scope, "file_scope"),
         (launch.read_only, can.read_only, "read_only"),
         (launch.provider.is_some(), can.provider, "provider"),

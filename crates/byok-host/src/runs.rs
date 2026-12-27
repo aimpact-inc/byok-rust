@@ -26,7 +26,7 @@ mod work;
 pub use approvals::{ApprovalError, ApprovalVerdict, PendingApproval};
 pub use artifacts::Made;
 pub(crate) use artifacts::NotKept;
-pub use homes::{Home, HomeError, HomeText, NotTaken, fits};
+pub use homes::{Home, HomeError, NotTaken, fits};
 pub use preparations::{PreparationHostError, PreparationNotTaken};
 pub use readers::UnknownBlob;
 pub use work::Work;

@@ -102,19 +102,6 @@ fn a_message_shows_that_no_model_can_take_a_thread() {
     assert!(text.contains(r#""models":[]"#), "{text}");
 }
 
-/// Whatever stands before the own part, a model service reads once for all Bots.
-#[test]
-fn bots_differ_only_in_the_own_part_of_their_introductions() {
-    let ada = introduction("Ada", " Be short. ");
-    let boris = introduction("Boris", "");
-    assert_eq!(ada.shared, boris.shared);
-    assert_eq!(
-        ada.own,
-        "Your name is \"Ada\".\n\n# Standing instructions of the owner\nBe short."
-    );
-    assert_eq!(boris.own, "Your name is \"Boris\".");
-}
-
 #[test]
 fn the_digest_changes_with_what_the_vendor_sees_and_with_nothing_else() {
     let digest = |opening: &Opening, envelope: &Envelope| opening.digest(envelope).unwrap();

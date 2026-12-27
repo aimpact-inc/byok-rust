@@ -100,7 +100,6 @@ impl ScriptedRuntime {
             provider_key: false,
             effort: false,
             instructions: false,
-            opening: false,
             file_scope: false,
             usage_per_request: false,
             read_only: false,

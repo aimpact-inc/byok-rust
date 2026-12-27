@@ -13,7 +13,7 @@ use byok_wire::v9::PayloadError;
 use byok_wire::v9::agent::{HomeProjectionPush, OpaqueJson};
 use byok_wire::v9::common::{self, AgentRef, ContentHash, HomeAgentRef, HomeProfileRevision, Uuid};
 use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
-use byok_wire::v9::json::{Json, Number};
+use byok_wire::v9::json::Json;
 use byok_wire::v9::terminal::HomeProjection;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -22,29 +22,6 @@ pub(crate) const AREA: &str = "agent-homes";
 /// The index that finds the texts of a device.
 const BY_DEVICE: &str = "device";
 const MAX_CONFLICTS: usize = 16;
-
-/// What a device puts before every run of an agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HomeText {
-    /// The same for every agent of the Host.
-    pub shared: String,
-    /// What only this agent has, such as its name. A model service reads the start of a request at a
-    /// lower price when it knows it, so a runtime that can does not put this before the tools.
-    pub own: String,
-}
-
-impl HomeText {
-    fn whole(&self) -> String {
-        let parts = [&*self.shared, &*self.own];
-        let parts: Vec<_> = parts.into_iter().filter(|part| !part.is_empty()).collect();
-        parts.join("\n\n")
-    }
-
-    /// Where the own part begins, with the empty line before it.
-    fn shared_bytes(&self) -> Option<usize> {
-        (!self.own.is_empty()).then_some(self.shared.len())
-    }
-}
 
 /// The text of one agent on one installation, as the Host gave it last.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,9 +32,6 @@ pub struct Home {
     /// never behind the clock.
     revision: u64,
     text: String,
-    /// See [`HomeText::shared_bytes`]. A home of an earlier version has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    shared_bytes: Option<usize>,
     sent_at: u64,
     answer: Option<Answer>,
     /// A run went without a text that the device had taken, and no run has shown since that the
@@ -182,10 +156,6 @@ impl Home {
         &self.text
     }
 
-    pub fn is_text(&self, text: &HomeText) -> bool {
-        self.text == text.whole()
-    }
-
     /// The device puts the text before every run of the agent from now on.
     pub fn is_there(&self) -> bool {
         let answer = self.answer.map(|answer| answer.taken);
@@ -225,7 +195,7 @@ impl Home {
 
     /// What the device reads.
     pub fn message(&self, tenant: &TenantId) -> Result<HomeProjectionPush, HomeError> {
-        let projection = projection(&self.text, self.shared_bytes)?;
+        let projection = projection(&self.text)?;
         Ok(HomeProjectionPush {
             request_id: Uuid::new(self.request(tenant))?,
             agent_ref: HomeAgentRef {
@@ -288,18 +258,15 @@ impl Home {
 }
 
 /// Whether a device can take this text. A product asks before it stores what the text is made of.
-pub fn fits(text: &HomeText) -> Result<(), PayloadError> {
-    projection(&text.whole(), text.shared_bytes()).map(drop)
+pub fn fits(text: &str) -> Result<(), PayloadError> {
+    projection(text).map(drop)
 }
 
-/// A device that does not know `sharedBytes` ignores it, because `persona` is the whole text.
-fn projection(text: &str, shared: Option<usize>) -> Result<OpaqueJson<65_536>, PayloadError> {
+fn projection(text: &str) -> Result<OpaqueJson<65_536>, PayloadError> {
     // The names stand in the order of canonical JSON, whose text the hash is about.
     let members = [("persona", text), ("schemaVersion", "bot-profile.v1")];
     let members = members.map(|(name, text)| (name.into(), Json::String(text.into())));
-    let shared = shared.and_then(|bytes| Number::new(bytes as f64));
-    let shared = shared.map(|bytes| ("sharedBytes".into(), Json::Number(bytes)));
-    OpaqueJson::new(Json::Object(members.into_iter().chain(shared).collect()))
+    OpaqueJson::new(Json::Object(members.into_iter().collect()))
 }
 
 fn key(installation: &InstallationId, agent: &AgentId) -> String {
@@ -369,20 +336,19 @@ impl Runs {
     }
 
     /// Gives an installation the text of an agent. It changes nothing while the device has this text
-    /// or owes the answer about it, so the caller may repeat it. A new text costs every thread of the
-    /// agent its session, so one that differs only in where its own part begins is not new.
+    /// or owes the answer about it, so the caller may repeat it.
     pub async fn give_home(
         &self,
         tenant: &TenantId,
         installation: &InstallationId,
         agent: &AgentId,
-        text: &HomeText,
+        text: &str,
         now: u64,
     ) -> Result<(Home, RowCheck), HomeError> {
         for _ in 0..MAX_CONFLICTS {
             let before = Home::load(&*self.store, tenant, installation, agent).await?;
             if let Some((home, check)) = &before
-                && home.is_text(text)
+                && home.text == text
                 && (home.is_there() || home.answer.is_none())
             {
                 return Ok((home.clone(), check.clone()));
@@ -398,8 +364,7 @@ impl Runs {
                 installation: installation.clone(),
                 agent: agent.clone(),
                 revision: now.max(last + 1),
-                text: text.whole(),
-                shared_bytes: text.shared_bytes(),
+                text: text.into(),
                 sent_at: now,
                 answer: None,
                 is_doubtful,
@@ -432,7 +397,6 @@ impl Runs {
             let home = self.load_home(tenant, &key).await?;
             let mut home = home.ok_or_else(|| StoreError::Backend("an index has no row".into()))?;
             home.value.text.clear();
-            home.value.shared_bytes = None;
             let row = RowChange {
                 places: Vec::new(),
                 ..home.value.row(Some(home.revision))?

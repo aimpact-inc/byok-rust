@@ -91,14 +91,13 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         post_tool_text: None,
         queued_steer: None,
         results: BTreeMap::new(),
-        first: None,
     };
     let is_probe = config["model"] == "probe";
     let mut heard = if is_subagent || is_probe {
         None
     } else {
         let stage = crate::stage();
-        pi.first = Some(directory.join("first.txt"));
+        crate::stage::note(&stage, INSTRUCTIONS, &config["systemPrompt"].to_string());
         Some(
             File::options()
                 .create(true)
@@ -204,8 +203,6 @@ struct Pi {
     post_tool_text: Option<String>,
     queued_steer: Option<String>,
     results: BTreeMap<String, (String, bool)>,
-    /// Keeps the first message of the session, as pi does. `None` for one that no test asks about.
-    first: Option<PathBuf>,
 }
 
 impl Pi {
@@ -235,15 +232,6 @@ impl Pi {
                 self.turn = Some(format!("turn-{}", self.turns));
                 let prompt = frame["message"].as_str().unwrap();
                 self.raw_prompt = prompt.to_owned();
-                if let Some(first) = &self.first {
-                    if !first.exists() {
-                        fs::write(first, prompt).unwrap();
-                    }
-                    // What the model reads in every turn, however long the session is.
-                    let first = fs::read_to_string(first).unwrap();
-                    let told = json!([self.config["systemPrompt"], first]).to_string();
-                    crate::stage::note(&crate::stage(), INSTRUCTIONS, &told);
-                }
                 self.expected_digest = frame["expectedRequestBodySha256"]
                     .as_str()
                     .map(str::to_owned);

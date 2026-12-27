@@ -6,7 +6,7 @@ mod support;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_host::http::{Owner, Source};
-use byok_host::runs::{HomeError, HomeText};
+use byok_host::runs::HomeError;
 use byok_kernel::retention::Keep;
 use byok_kernel::run::{Conclusion, Home, Phase, Retry};
 use byok_kernel::{AgentId, InstallationId, Lane};
@@ -527,44 +527,6 @@ async fn answers(
     host.send(request.body(body.to_string()).unwrap()).await
 }
 
-fn shared(text: &str) -> HomeText {
-    HomeText {
-        shared: text.into(),
-        own: String::new(),
-    }
-}
-
-/// The whole text stays where every device looks for it.
-#[tokio::test]
-async fn a_device_hears_where_the_own_part_of_a_text_begins() {
-    let host = Host::new();
-    let device = host.pair("a", 1).await;
-    let installation = InstallationId::new(device.id.as_str()).unwrap();
-    let agent = AgentId::new("agent").unwrap();
-    let text = |shared: &str, own: &str| HomeText {
-        shared: shared.into(),
-        own: own.into(),
-    };
-    let give = async |text: &HomeText| {
-        let now = host.app.environment.now();
-        let tenant = tenant("a");
-        let runs = &host.app.runs;
-        let given = runs.give_home(&tenant, &installation, &agent, text, now);
-        given.await.unwrap().0
-    };
-    let first = give(&text("Größe zählt.", "You are Ada.")).await;
-    let (_, question) = given(&host, &device, 0).await.unwrap();
-    let projection = json!({
-        "persona": "Größe zählt.\n\nYou are Ada.",
-        "schemaVersion": "bot-profile.v1",
-        "sharedBytes": 15,
-    });
-    assert_eq!(question["projection"], projection);
-    // A new revision would cost every thread its session.
-    let split_elsewhere = give(&text("Größe zählt.\n\nYou are Ada.", "")).await;
-    assert_eq!(split_elsewhere, first);
-}
-
 #[tokio::test]
 async fn a_device_gets_the_text_of_an_agent_and_says_what_it_did() {
     let host = Host::new();
@@ -575,8 +537,7 @@ async fn a_device_gets_the_text_of_an_agent_and_says_what_it_did() {
         let now = host.app.environment.now();
         let runs = &host.app.runs;
         let tenant = tenant("a");
-        let text = shared(text);
-        let given = runs.give_home(&tenant, &installation, &agent, &text, now);
+        let given = runs.give_home(&tenant, &installation, &agent, text, now);
         given.await.unwrap().0
     };
     let first = give(r#"Be "short"."#).await;
@@ -636,8 +597,7 @@ async fn a_device_gets_the_text_of_an_agent_and_says_what_it_did() {
         hello["payload"]["capabilities"] = capabilities;
         assert_eq!(host.outcome_of(&device, hello).await, "accepted -");
         let runs = &host.app.runs;
-        let text = shared("Be new.");
-        let given = runs.give_home(&tenant, &installation, &agent, &text, START);
+        let given = runs.give_home(&tenant, &installation, &agent, "Be new.", START);
         match given.await {
             Ok(_) => assert!(takes),
             Err(error) => assert!(!takes && matches!(error, HomeError::Unable), "{error}"),
@@ -650,8 +610,7 @@ async fn a_device_gets_the_text_of_an_agent_and_says_what_it_did() {
     let agents = ["agent", "agent-2"].map(|agent| AgentId::new(agent).unwrap());
     for (installation, agent) in [(&installation, &agents[1]), (&kept, &agents[0])] {
         let runs = &host.app.runs;
-        let text = shared("Be kind.");
-        let given = runs.give_home(&tenant, installation, agent, &text, START);
+        let given = runs.give_home(&tenant, installation, agent, "Be kind.", START);
         given.await.unwrap();
     }
     let texts = || -> i64 {

@@ -30,7 +30,7 @@ use acts::{Cards, Stops};
 use async_trait::async_trait;
 use byok_host::extensions::{Actions, Registry};
 use byok_host::http::Environment;
-use byok_host::runs::{Home, HomeError, HomeText, Runs, fits};
+use byok_host::runs::{Home, HomeError, Runs, fits};
 use byok_kernel::retention::Keep;
 use byok_kernel::{InstallationId, RunId, TenantId};
 use byok_store::StoreError;
@@ -1254,7 +1254,7 @@ impl Turns {
         let agent = agent(&profile.bot)?;
         let before = Home::load(self.runs.store(), tenant, device, &agent).await?;
         if let Some((home, _)) = before
-            && home.is_text(&text)
+            && home.text() == text
             && home
                 .refused_at()
                 .is_some_and(|at| now < at.saturating_add(ASK_AGAIN_MS))
@@ -1286,7 +1286,7 @@ impl Turns {
     }
 }
 
-fn introduction(profile: &Profile) -> HomeText {
+fn introduction(profile: &Profile) -> String {
     content::introduction(&profile.name, &profile.instructions)
 }
 
