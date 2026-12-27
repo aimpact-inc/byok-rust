@@ -49,7 +49,7 @@ impl Desk {
         let root = directory.path().canonicalize().unwrap().join("root");
         let root = DeviceRoot::open(&root).unwrap();
         let providers = Providers::open(&root, Box::new(Nothing)).unwrap();
-        let agent = |id: &str, can: bool, opening: bool| Candidate {
+        let agent = |id: &str, can: bool| Candidate {
             runtime: Arc::new(ScriptedRuntime::new(Descriptor {
                 id: Executor::new(id).unwrap(),
                 resume: can,
@@ -57,17 +57,12 @@ impl Desk {
                 read_only: can,
                 images: can,
                 instructions: can,
-                opening,
                 skills: can,
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             executable: None,
         };
-        let candidates = vec![
-            agent("plain", false, false),
-            agent("able", true, false),
-            agent("keeper", true, true),
-        ];
+        let candidates = vec![agent("plain", false), agent("able", true)];
         let runtimes = Runtimes::new(candidates, Arc::new(providers));
         let blobs = transport.blobs();
         let outbox = outbox(&transport, directory.path(), profiles.clone()).await;
@@ -568,43 +563,4 @@ async fn local_skills_are_projected_and_missing_or_tampered_skills_decline_befor
         ),
         (Some("context_hash_mismatch".into()), false)
     );
-}
-
-/// An agent that may drop its first message has everything in its instructions.
-#[tokio::test]
-async fn only_an_agent_that_keeps_its_first_message_gets_a_part_of_the_projection_there() {
-    let desk = Desk::new().await;
-    let split = |id: u8, revision: &str, shared: usize| {
-        let persona = "Größe zählt.  You are Ada. ";
-        let canonical = format!(
-            r#"{{"persona":"{persona}","schemaVersion":"bot-profile.v1","sharedBytes":{shared}}}"#
-        );
-        let mut push = push(id, revision, persona);
-        push["projection"]["sharedBytes"] = shared.into();
-        push["projectionHash"] = digest(&canonical).into();
-        push
-    };
-    let stored = || (200, json!({ "status": "applied" }));
-    let (_, taken) = desk.project(&split(1, "1", 15), stored()).await;
-    assert!(taken.is_ok(), "{taken:?}");
-    for (harness, instructions, opening) in [
-        ("able", "Größe zählt.  You are Ada. ", None),
-        ("keeper", "Größe zählt.", Some("You are Ada.")),
-    ] {
-        let target = json!({
-            "lane": "harness", "harnessId": harness, "selection": { "mode": "device-default" },
-        });
-        let launch = desk.admit_with(&json!({ "target": target })).await;
-        let launch = launch.unwrap().launch;
-        assert_eq!(launch.instructions.as_deref(), Some(instructions));
-        assert_eq!(launch.opening.as_deref(), opening);
-    }
-    // In the middle of a letter, and behind the end.
-    for (id, shared) in [(2, 3), (3, 99)] {
-        let (_, taken) = desk.project(&split(id, "2", shared), stored()).await;
-        assert!(
-            matches!(taken, Err(ProjectionError::Content(_))),
-            "{taken:?}"
-        );
-    }
 }

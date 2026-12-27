@@ -65,7 +65,6 @@ impl Place {
             model: None,
             effort: None,
             instructions: None,
-            opening: None,
             subscription: false,
             provider: None,
             resume: None,
