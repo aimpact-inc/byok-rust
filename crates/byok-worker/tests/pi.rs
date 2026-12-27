@@ -1328,11 +1328,12 @@ mod with_a_fake {
     }
 
     fn captured_text(rig: &Rig) -> Option<String> {
-        let file = fs::read_dir(rig.stage.path("scratch/overflow"))
-            .ok()?
-            .next()?
-            .ok()?;
-        fs::read_to_string(file.path()).ok()
+        let files = fs::read_dir(rig.stage.path("scratch/overflow")).ok()?;
+        // The worker writes another file first, which then gets the name of this one.
+        let file = files
+            .map(|file| file.unwrap().path())
+            .find(|path| path.extension().is_some_and(|end| end == "txt"))?;
+        Some(fs::read_to_string(file).unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread")]
