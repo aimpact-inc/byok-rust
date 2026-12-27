@@ -1238,6 +1238,310 @@ mod with_a_fake {
 
     const KEY: &str = "sk-marker-7f3a-0000000000";
 
+    fn handoff_launch(rig: &Rig) -> Launch {
+        let mut configured = rig.launch_of(FAKE.into());
+        let command = tool_stage::launch(&rig.stage);
+        configured.env.extend(command.env);
+        configured.env.insert(stage::FAKE_PI.into(), "1".into());
+        configured
+            .env
+            .insert("BYOK_TEST_BASH_HANDOFF".into(), "1".into());
+        configured.without_asking = true;
+        configured
+    }
+
+    fn handoff_prompt(command: &str, seconds: f64) -> UserInput {
+        let arguments = json!({"command": command, "timeout": seconds});
+        format!("handoff_bash {arguments}").into()
+    }
+
+    async fn handoff_observed(session: &mut Session) {
+        timeout(
+            Duration::from_secs(6),
+            session.control.steer("take a new direction".into()),
+        )
+        .await
+        .expect("steer did not wait for background Bash")
+        .unwrap();
+        let mut handed = false;
+        loop {
+            match next(&mut session.events).await.unwrap() {
+                Event::ToolEnded {
+                    output: Some(ToolText::Whole(text)),
+                    failed: false,
+                    ..
+                } if text.contains("Bash continues in the background") => handed = true,
+                Event::Text { delta } if delta == "steering took effect" => break,
+                Event::TurnEnded(end) => panic!("early turn end: {end:?}"),
+                Event::Text { .. }
+                | Event::ToolStarted { .. }
+                | Event::ToolEnded { .. }
+                | Event::Usage { .. }
+                | Event::RateLimits(_) => {}
+            }
+        }
+        assert!(handed);
+    }
+
+    fn captured_text(rig: &Rig) -> Option<String> {
+        let file = fs::read_dir(rig.stage.path("scratch/overflow"))
+            .ok()?
+            .next()?
+            .ok()?;
+        fs::read_to_string(file.path()).ok()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_keeps_the_bash_output_and_original_process() {
+        let rig = Rig::new();
+        let mut session = rig.open(handoff_launch(&rig)).await.unwrap();
+        // More than the inline limit on both sides of the handoff. Use shell builtins so output order
+        // and byte counts are fixed. The second write waits for the actual steer acknowledgement.
+        let left = "printf 'a%.0s' {1..60000}";
+        let right = "printf 'z%.0s' {1..60000}";
+        let command = format!(
+            "printf 'spawn\n' >>starts; {left}; touch ready; while [ ! -f proceed ]; do sleep 0.02; done; {right}"
+        );
+        session
+            .control
+            .prompt(handoff_prompt(&command, 15.0))
+            .await
+            .unwrap();
+        rig.stage.until("Bash output before steer", || {
+            rig.stage.path("workspace/ready").is_file()
+        });
+        handoff_observed(&mut session).await;
+        assert!(captured_text(&rig).is_none());
+        fs::write(rig.stage.path("workspace/proceed"), "").unwrap();
+        rig.stage.until("the final output is saved", || {
+            captured_text(&rig).is_some()
+        });
+        assert_eq!(
+            captured_text(&rig).unwrap(),
+            "a".repeat(60_000) + &"z".repeat(60_000)
+        );
+        assert_eq!(
+            fs::read_to_string(rig.stage.path("workspace/starts")).unwrap(),
+            "spawn\n"
+        );
+        session.control.interrupt().await.unwrap();
+        let (_, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Interrupted);
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_uses_the_same_deadline_and_reaps_children() {
+        let rig = Rig::new();
+        let command = tool_stage::run_actor("parent");
+        let mut session = rig.open(handoff_launch(&rig)).await.unwrap();
+        let start = std::time::Instant::now();
+        session
+            .control
+            .prompt(handoff_prompt(&command, 12.0))
+            .await
+            .unwrap();
+        rig.stage
+            .until("child spawned", || rig.stage.is_up("child"));
+        // Give the initial clock an appreciable lead over a clock incorrectly reset on handoff.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !rig.stage.is_dead("parent"),
+            "setup did not reach the handoff in time"
+        );
+        handoff_observed(&mut session).await;
+        timeout(Duration::from_secs(9), async {
+            while !(rig.stage.is_dead("parent") && rig.stage.is_dead("child")) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("tree did not end at the original Bash deadline");
+        assert!(start.elapsed() >= Duration::from_secs(11));
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_keeps_bash_under_close_or_abort() {
+        for close in [false, true] {
+            let rig = Rig::new();
+            let mut session = rig.open(handoff_launch(&rig)).await.unwrap();
+            session
+                .control
+                .prompt(handoff_prompt(&tool_stage::run_actor("parent"), 30.0))
+                .await
+                .unwrap();
+            rig.stage
+                .until("child spawned", || rig.stage.is_up("child"));
+            handoff_observed(&mut session).await;
+            assert!(!rig.stage.is_dead("parent") && !rig.stage.is_dead("child"));
+            if !close {
+                session.control.interrupt().await.unwrap();
+                let (_, end) = turn(&mut session.events).await;
+                assert_eq!(end, TurnEnd::Interrupted);
+                assert!(rig.stage.is_dead("parent") && rig.stage.is_dead("child"));
+            }
+            session.control.close().await.unwrap();
+            assert!(rig.stage.is_dead("parent") && rig.stage.is_dead("child"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_does_not_start_unapproved_bash() {
+        let rig = Rig::new();
+        let (gate, questions) = gate();
+        let mut configured = handoff_launch(&rig);
+        configured.tool_gate = Some(gate);
+        configured.without_asking = false;
+        configured.file_scope = Some(vec![FileRoot {
+            path: configured.cwd.clone(),
+            writable: false,
+        }]);
+        let mut session = rig.open(configured).await.unwrap();
+        session
+            .control
+            .prompt(handoff_prompt("touch forbidden", 15.0))
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "bash");
+        let control = session.control.clone();
+        let steer = tokio::spawn(async move { control.steer("keep it read only".into()).await });
+        rig.stage
+            .until("steer queued while approval is pending", || {
+                fs::read_to_string(rig.stage.path(HEARD))
+                    .is_ok_and(|heard| heard.contains("queue_message"))
+            });
+        answer
+            .send(Verdict::Deny {
+                reason: "not approved".into(),
+            })
+            .unwrap();
+        timeout(LONG, steer).await.unwrap().unwrap().unwrap();
+        session.control.interrupt().await.unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Interrupted);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::ToolEnded { failed: true, .. }))
+        );
+        assert!(!rig.stage.path("workspace/forbidden").exists());
+        assert!(captured_text(&rig).is_none());
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_queued_during_approval_hands_off_after_spawn() {
+        let rig = Rig::new();
+        let (gate, questions) = gate();
+        let mut configured = handoff_launch(&rig);
+        configured.without_asking = false;
+        configured.tool_gate = Some(gate);
+        let mut session = rig.open(configured).await.unwrap();
+        let command =
+            "touch started; while [ ! -f proceed ]; do sleep 0.02; done; printf 'completed'";
+        session
+            .control
+            .prompt(handoff_prompt(command, 20.0))
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "bash");
+        let control = session.control.clone();
+        let steer = tokio::spawn(async move {
+            control
+                .steer("steer while waiting for approval".into())
+                .await
+        });
+        // The fixture emits this text after its queue receipt, so the driver must already have
+        // recorded the accepted steer when the gate opens.
+        until_text(&mut session.events).await;
+        assert!(!rig.stage.path("workspace/started").exists());
+        answer.send(Verdict::Allow).unwrap();
+        timeout(Duration::from_secs(10), steer)
+            .await
+            .expect("steer did not hand off approved Bash")
+            .unwrap()
+            .unwrap();
+        rig.stage
+            .until("Bash started under its original approval", || {
+                rig.stage.path("workspace/started").is_file()
+            });
+        assert!(
+            captured_text(&rig).is_none(),
+            "Bash should still be waiting for release"
+        );
+        fs::write(rig.stage.path("workspace/proceed"), "").unwrap();
+        rig.stage.until("the handed off Bash command finished", || {
+            captured_text(&rig).is_some()
+        });
+        assert_eq!(captured_text(&rig).unwrap(), "completed");
+        session.control.close().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_recovers_after_worker_death_without_replaying_bash() {
+        let rig = Rig::new();
+        let worker_link = rig.stage.path("byok-worker");
+        std::os::unix::fs::symlink(FAKE, &worker_link).unwrap();
+        let mut launch = handoff_launch(&rig);
+        let workers = Workers::open(worker_link, &rig.stage.path("records")).unwrap();
+        let runtime = workers
+            .runtimes(launch.env.clone())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.descriptor().id.as_str() == "pi")
+            .unwrap();
+        let mut session = timeout(LONG, open(&runtime, launch.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        let command = format!(
+            "printf 'spawn\n' >>starts; {}",
+            tool_stage::run_actor("parent")
+        );
+        session
+            .control
+            .prompt(handoff_prompt(&command, 30.0))
+            .await
+            .unwrap();
+        rig.stage
+            .until("child spawned", || rig.stage.is_up("child"));
+        handoff_observed(&mut session).await;
+        let session_ref = session.control.session_ref();
+        on_unix::kill(&on_unix::worker(&rig));
+        let (_, end) = turn(&mut session.events).await;
+        assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
+        session.control.close().await.unwrap();
+        assert!(rig.stage.is_dead("parent") && rig.stage.is_dead("child"));
+        // A new attempt gets fresh scratch even though the durable Pi session is the same.
+        launch.resume = Some(session_ref);
+        launch.scratch = rig.stage.path("resumed");
+        fs::create_dir(&launch.scratch).unwrap();
+        let mut resumed = timeout(LONG, open(&runtime, launch))
+            .await
+            .unwrap()
+            .unwrap();
+        let (events, end) = ask(&mut resumed, "say new work").await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert_eq!(text(&events), "new work");
+        resumed.control.close().await.unwrap();
+        assert_eq!(
+            fs::read_to_string(rig.stage.path("workspace/starts")).unwrap(),
+            "spawn\n"
+        );
+        let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
+        assert_eq!(
+            heard.matches("\"type\":\"discard_turn\"").count(),
+            1,
+            "{heard}"
+        );
+        assert_eq!(heard.matches("handoff_bash ").count(), 1, "{heard}");
+    }
+
     fn launch(rig: &Rig, host: &Host) -> (Launch, Questions) {
         let (gate, questions) = gate();
         let mut launch = rig.launch_of(FAKE.into());
@@ -1376,7 +1680,7 @@ mod with_a_fake {
                 }]);
             }
             let mut session = rig.open(launch).await.unwrap();
-            let overflow = rig.stage.path("scratch/overflow");
+            let overflow = rig.stage.path("scratch").join("overflow");
             allow(&mut session, &questions, ASK, json!({})).await;
             let result = last_mcp_result(&rig);
             let shown = result["content"].to_string();
@@ -1505,7 +1809,7 @@ mod with_a_fake {
         assert!(shown.starts_with("prefix [redacted] "));
         let (preview, note) = shown.split_once("\n\n[Output truncated.]").unwrap();
         assert!(preview.len() + "caption A\ncaption B\n".len() <= 50 * 1024);
-        let path = fs::read_dir(rig.stage.path("scratch/overflow"))
+        let path = fs::read_dir(rig.stage.path("scratch").join("overflow"))
             .unwrap()
             .next()
             .unwrap()

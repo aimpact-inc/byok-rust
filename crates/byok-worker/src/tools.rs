@@ -49,10 +49,11 @@ use std::ffi::OsString;
 use std::future::{Future, pending};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fmt, io};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -229,6 +230,7 @@ struct Session {
     todos: Mutex<todo::TodoStore>,
     calls: watch::Sender<Calls>,
     leftovers: Mutex<Vec<bash::Leftover>>,
+    bash_handoff: Option<AtomicU64>,
 }
 
 /// The environment can hold secrets of the user, so it is left out.
@@ -325,6 +327,7 @@ impl Tools {
             todos: Mutex::default(),
             calls: watch::Sender::default(),
             leftovers: Mutex::default(),
+            bash_handoff: None,
         })))
     }
 
@@ -353,6 +356,7 @@ impl Tools {
             todos: Mutex::default(),
             calls: watch::Sender::default(),
             leftovers: Mutex::default(),
+            bash_handoff: None,
         })))
     }
 
@@ -371,7 +375,31 @@ impl Tools {
             todos: Mutex::default(),
             calls: watch::Sender::default(),
             leftovers: Mutex::default(),
+            bash_handoff: None,
         }))
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn enable_bash_handoff(&mut self) {
+        Arc::get_mut(&mut self.0)
+            .unwrap_or_else(|| unreachable!())
+            .bash_handoff = Some(AtomicU64::new(0));
+    }
+
+    pub(crate) fn bash_handoff_epoch(&self, name: &str) -> Option<u64> {
+        if name != "bash" {
+            return None;
+        }
+        self.0
+            .bash_handoff
+            .as_ref()
+            .map(|epoch| epoch.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn hand_off_bash(&self) {
+        if let Some(epoch) = &self.0.bash_handoff {
+            epoch.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn clone_handle(&self) -> Self {
@@ -448,7 +476,7 @@ impl Tools {
             return Err(format!("Tool {name} not found")).into();
         };
         match tool.checked_arguments(arguments) {
-            Ok(arguments) => self.call_checked(name, arguments, cancelled).await,
+            Ok(arguments) => self.call_checked(name, arguments, cancelled, None).await,
             Err(error) => Err(error).into(),
         }
     }
@@ -459,6 +487,7 @@ impl Tools {
         name: &str,
         arguments: Value,
         cancelled: impl Future<Output = ()>,
+        handed: Option<BashHandoff>,
     ) -> Answer {
         let prepared = match prepare(name, arguments) {
             Ok(prepared) => prepared,
@@ -506,7 +535,10 @@ impl Tools {
                 )
             }
             Prepared::Blocking(call) => {
-                let stop = StopOnDrop(Arc::default());
+                let stop = StopOnDrop(Arc::new(Stop {
+                    why: Mutex::default(),
+                    handed: Mutex::new(handed),
+                }));
                 let (seen, session) = (stop.0.clone(), self.0.clone());
                 let mut work = spawn_blocking(move || {
                     let _running = running;
@@ -615,17 +647,26 @@ impl fmt::Display for Why {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct BashHandoff {
+    pub(crate) request_epoch: u64,
+    pub(crate) response: oneshot::Sender<Answer>,
+}
+
 /// Tells the thread of a call to stop.
 #[derive(Debug, Default)]
-struct Stop(Mutex<Option<Why>>);
+struct Stop {
+    why: Mutex<Option<Why>>,
+    handed: Mutex<Option<BashHandoff>>,
+}
 
 impl Stop {
     fn now(&self, why: Why) {
-        lock(&self.0).get_or_insert(why);
+        lock(&self.why).get_or_insert(why);
     }
 
     fn why(&self) -> Option<Why> {
-        *lock(&self.0)
+        *lock(&self.why)
     }
 
     /// For a call that has changed nothing yet.

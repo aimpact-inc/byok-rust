@@ -885,6 +885,19 @@ impl Runtime for Pi {
         let spawned = spawn_blocking(move || {
             let built_in = Tools::open(&start, trees.clone());
             let built_in = built_in.map_err(|error| failed(format!("the file tools: {error}")))?;
+            #[cfg(feature = "testing")]
+            let built_in = {
+                let mut built_in = built_in;
+                if matches!(pin, Pin::Unpinned)
+                    && start
+                        .env
+                        .get(std::ffi::OsStr::new("BYOK_TEST_BASH_HANDOFF"))
+                        .is_some_and(|v| v == "1")
+                {
+                    built_in.enable_bash_handoff();
+                }
+                built_in
+            };
             let scrubbed_env = built_in.env().clone();
             let subagent_runner = SubagentRunner::new(SubagentConfig {
                 executable: executable.clone(),
