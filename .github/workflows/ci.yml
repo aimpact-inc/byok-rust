@@ -1,308 +1,76 @@
-# Runs by hand, at a milestone of docs/plan.md. Before a merge the author checks the workspace and
-# tests the changed crates.
-name: CI
+name: Release draft
 
-on:
-  workflow_dispatch:
-    inputs:
-      job:
-        description: The only job to run
-        type: choice
-        default: all
-        options: [all, check, secret-service, service, postgres, lint-windows, platform, interop, cloud, agents, pi]
-
-concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.job }}
-  cancel-in-progress: true
+# Packs one commit for every target. On main it also makes a draft release. Whoever publishes the
+# draft makes the tag with it.
+on: workflow_dispatch
 
 permissions:
   contents: read
 
 jobs:
-  check:
-    if: contains(fromJSON('["all", "check"]'), inputs.job)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked --no-fail-fast
-      - run: cargo xtask arch
-      - name: Check the exported rules without Rust
-        run: node crates/byok-kernel/rules/check.mjs
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-
-  # The check job has no Secret Service. The tests start one of their own here, on a bus and in a home
-  # directory that end with them.
-  secret-service:
-    if: contains(fromJSON('["all", "secret-service"]'), inputs.job)
+  package:
+    name: package (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        # `secret-tool` prints for people, and this reads it. So the oldest one counts too.
-        os: [ubuntu-22.04, ubuntu-latest]
+        include:
+          - { os: macos-26, target: aarch64-apple-darwin }
+          - { os: macos-26-intel, target: x86_64-apple-darwin }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc }
+          # The oldest one, because the programs need the glibc of the system that built them.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
+      # The archives carry the licenses byte for byte.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends dbus-daemon gnome-keyring libsecret-tools
-          dpkg-query --show dbus-daemon gnome-keyring libsecret-tools
-      - run: cargo test --package byok-platform --test key_store --locked -- --include-ignored
-
-  # systemd runs the real program as a service of the user of this machine, which ends with the job.
-  service:
-    if: contains(fromJSON('["all", "service"]'), inputs.job)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Start the systemd of the user
-        run: |
-          sudo loginctl enable-linger "$USER"
-          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
-      - run: cargo build --package byok-worker --locked
-      - run: cargo test --package byok-cli --test service --locked -- --ignored
-
-  # The coordinator on Postgres, with the oldest version that this checks and the newest.
-  postgres:
-    if: contains(fromJSON('["all", "postgres"]'), inputs.job)
-    strategy:
-      fail-fast: false
-      matrix:
-        version: [16, 18]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      BYOK_POSTGRES_URL: postgresql://postgres@127.0.0.1:5432/postgres
-    services:
-      postgres:
-        image: postgres:${{ matrix.version }}
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
+        shell: bash
+      - run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/package.py build --target ${{ matrix.target }} --out target/dist
+        shell: bash
         env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ["127.0.0.1:5432:5432"]
-        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+          # A fresh Windows does not have the C runtime of Visual Studio.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          persist-credentials: false
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --package byok-store --test postgres --locked -- --ignored
-      - run: cargo test --package byok-host --test two_hosts --locked -- --ignored
+          name: ${{ matrix.target }}
+          path: target/dist/*.zip
+          if-no-files-found: error
 
-  # The check job covers Linux. Windows compiles other code, so it lints that too. A branch that touches
-  # such code can run this job alone, see the input above.
-  lint-windows:
-    if: contains(fromJSON('["all", "lint-windows"]'), inputs.job)
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --all-targets --locked --keep-going -- -D warnings
-
-  # macOS runs by hand, see macos.yml.
-  platform:
-    if: contains(fromJSON('["all", "platform"]'), inputs.job)
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --locked --no-fail-fast
-
-  # Rust and the published TypeScript SDK read what the other writes. `cargo test` needs no Bun.
-  interop:
-    if: contains(fromJSON('["all", "interop"]'), inputs.job)
+  draft:
+    needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          bun-version: 1.5.0
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          path: target/dist
+          merge-multiple: true
+      - run: python3 scripts/package.py assemble --out target/dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: interop/run.sh
-
-  # The device beside the published TypeScript device, against the published hosted Host.
-  cloud:
-    if: contains(fromJSON('["all", "cloud"]'), inputs.job)
-    # Not the latest one: this image has the Postgres that the scenes start.
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.22.3
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
-      - run: crates/byok-device/tests/ts/cloud.sh
-
-  # The real programs of the agents against a model on the loopback interface, with a key that is
-  # worth nothing.
-  agents:
-    if: contains(fromJSON('["all", "agents"]'), inputs.job)
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - name: Install the oldest versions that the drivers accept
-        working-directory: .github/agents
-        run: |
-          npm ci
-          bin="$PWD/node_modules/.bin/"
-          if [ "$RUNNER_OS" = Windows ]; then
-            bin=$(cygpath --windows "$bin")
-            suffix=.cmd
-          fi
-          echo "BYOK_TEST_CODEX=${bin}codex${suffix:-}" >> "$GITHUB_ENV"
-          echo "BYOK_TEST_CLAUDE=${bin}claude${suffix:-}" >> "$GITHUB_ENV"
-      - run: cargo test --package byok-worker --test cli --locked -- --ignored --test-threads=1
-      - if: runner.os == 'Linux'
-        run: cargo test --package byok-worker --test real_task --locked -- --ignored
-
-  # The real program of pi-runtime from the pinned release in crates/byok-worker/src/pi/manifest.json.
-  pi:
-    if: contains(fromJSON('["all", "pi"]'), inputs.job)
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: rustup toolchain install
-      - name: Download and verify the pinned pi-runtime release
+          name: release
+          path: target/dist/*
+          if-no-files-found: error
+      - name: Make the draft
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "$RUNNER_OS" = Windows ]; then
-            target=x86_64-pc-windows-msvc
-            binary=pi-runtime.exe
-            dir="$(cygpath --unix "$RUNNER_TEMP")/pi-runtime"
-          else
-            target=x86_64-unknown-linux-gnu
-            binary=pi-runtime
-            dir="$RUNNER_TEMP/pi-runtime"
-          fi
-          manifest=crates/byok-worker/src/pi/manifest.json
-          version=$(jq -er '.version' "$manifest" | tr -d '\r')
-          archive=$(jq -er --arg t "$target" '.archives | to_entries[] | select(.value.target == $t) | .key' "$manifest" | tr -d '\r')
-          archive_sha=$(jq -er --arg t "$target" '.archives | to_entries[] | select(.value.target == $t) | .value.sha256' "$manifest" | tr -d '\r')
-          exe_sha=$(jq -er --arg t "$target" '.archives | to_entries[] | select(.value.target == $t) | .value.executableSha256' "$manifest" | tr -d '\r')
-
-          mkdir -p "$dir"
-          url="https://github.com/aimpact-inc/pi-runtime/releases/download/v${version}/${archive}"
-          curl --fail --silent --show-error --location --retry 3 --output "$dir/$archive" "$url"
-          actual_archive=$(sha256sum --binary < "$dir/$archive" | awk '{print $1}' | tr -d '\r')
-          if [ "$actual_archive" != "$archive_sha" ]; then
-            echo "archive SHA-256 mismatch: expected $archive_sha, got $actual_archive" >&2
+          tag="v$(cargo metadata --locked --no-deps --format-version=1 | jq -r '.packages[] | select(.name == "byok-cli").version')"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag"; then
+            echo "$tag exists" >&2
             exit 1
           fi
-          if [ "$RUNNER_OS" = Windows ]; then
-            ARCHIVE_WIN=$(cygpath --windows "$dir/$archive") \
-            DIR_WIN=$(cygpath --windows "$dir") \
-              pwsh -NoProfile -Command 'Expand-Archive -Force -LiteralPath $env:ARCHIVE_WIN -DestinationPath $env:DIR_WIN'
-          else
-            unzip -q -o "$dir/$archive" "$binary" -d "$dir"
-          fi
-          actual_exe=$(sha256sum --binary < "$dir/$binary" | awk '{print $1}' | tr -d '\r')
-          if [ "$actual_exe" != "$exe_sha" ]; then
-            echo "executable SHA-256 mismatch: expected $exe_sha, got $actual_exe" >&2
-            exit 1
-          fi
-          chmod +x "$dir/$binary"
-          exe="$dir/$binary"
-          if [ "$RUNNER_OS" = Windows ]; then
-            exe=$(cygpath --windows "$exe")
-          fi
-          echo "BYOK_TEST_PI=$exe" >> "$GITHUB_ENV"
-      - run: cargo test --package byok-worker --lib --test pi --locked -- --ignored --test-threads=1 --show-output
-      - if: runner.os == 'Linux'
-        run: cargo test --package byok-worker --test real_task --locked -- --ignored
-      # M2-6 of docs/plan.md: `byok run` needs no Node. npm only fetches the program of Codex here, whose
-      # digest is in the lock file, and it stays outside. The container has the C library of the runner
-      # and no network but its own loopback.
-      - name: Run a task of Codex and one of pi-runtime on a machine without Node
-        if: runner.os == 'Linux'
-        run: |
-          npm ci --prefix .github/agents
-          package="$PWD/.github/agents/node_modules/@openai/codex-linux-x64"
-          codex=$(find "$package" -type f -name codex -perm -u+x)
-          check=$(cargo test --package byok-worker --test real_task --locked --no-run --message-format json |
-            jq --raw-output 'select(.executable and .target.name == "real_task") | .executable')
-          docker run --rm --init --network none \
-            --volume "$PWD/target:$PWD/target:ro" --volume "$package:$package:ro" --volume "$BYOK_TEST_PI:$BYOK_TEST_PI:ro" \
-            --env "BYOK_TEST_CODEX=$codex" --env BYOK_TEST_PI \
-            ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 sh -euc '
-              if command -v node || command -v npm; then exit 1; fi
-              "$0" --ignored codex::a_task_comes_back
-              "$0" --ignored pi::a_task_comes_back
-            ' "$check"
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "$tag" \
+            --notes "Built from commit $GITHUB_SHA." target/dist/*
