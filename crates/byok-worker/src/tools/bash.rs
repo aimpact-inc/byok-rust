@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,8 @@ struct Output {
     /// The length of the last line, and 0 after its end.
     last_line: usize,
     written: Instant,
+    // Only for the test trial. Clear the buffer rather than publish a partial transcript.
+    capture: Option<Result<String, ()>>,
 }
 
 struct Saved {
@@ -93,6 +96,7 @@ impl Output {
             ends: 0,
             last_line: 0,
             written: Instant::now(),
+            capture: None,
         }
     }
 
@@ -128,7 +132,13 @@ impl Output {
             self.cut = !self.text[..start].ends_with('\n');
             self.text.drain(..start);
         }
-        self.save(bytes);
+        match &mut self.capture {
+            Some(Ok(full)) if full.len() + text.len() <= super::overflow::MAX_FILE => {
+                full.push_str(text);
+            }
+            Some(capture) => *capture = Err(()),
+            None => self.save(bytes),
+        }
     }
 
     fn save(&mut self, bytes: &[u8]) {
@@ -319,6 +329,14 @@ impl Call for Bash {
             .map_err(|error| error.to_string())?;
         let mut output = Output::new(session.scratch.clone());
         let mut running = Leftover { tree, pipes };
+        let epoch = session
+            .bash_handoff
+            .as_ref()
+            .filter(|_| lock(&stop.handed).is_some());
+        let started_at = epoch.map(|epoch| epoch.load(Ordering::Relaxed));
+        if started_at.is_some() {
+            output.capture = Some(Ok(String::new()));
+        }
 
         let start = Instant::now();
         let mut exit = None;
@@ -333,12 +351,20 @@ impl Call for Bash {
                 }
             }
             if let Some((_, at)) = exit
-                && (running.pipes.has_ended() || quiet && at.max(output.written).elapsed() >= PAUSE)
+                && (running.pipes.has_ended()
+                    || started_at.is_none() && quiet && at.max(output.written).elapsed() >= PAUSE)
             {
                 break None;
             }
             if let Some(why) = stop.why() {
                 break Some(self.stopped(why) + &self.after_exit(why, exit, start));
+            }
+            if let (Some(epoch), Some(started_at)) = (epoch, started_at)
+                && epoch.load(Ordering::Relaxed) != started_at
+                && let Some(handed) = lock(&stop.handed).take()
+            {
+                let status = "Bash continues in the background during this turn. The worker saves a                     bounded text transcript if it can drain the output.";
+                let _ = handed.send(status.to_owned().into());
             }
             match running
                 .pipes
@@ -357,7 +383,24 @@ impl Call for Bash {
         };
         output.finish();
         let mut failed = stopped.is_some();
-        let mut text = output.text(if failed { "" } else { "(no output)" });
+        let mut text = match output.capture.take() {
+            Some(Ok(_)) if left.is_err() => {
+                "Bash output could not be fully drained and was not saved.".into()
+            }
+            Some(Ok(text)) => {
+                let overflow = session
+                    .files
+                    .overflow
+                    .as_ref()
+                    .ok_or("scratch overflow unavailable")?;
+                let redacted = overflow.text(text);
+                overflow.note(&redacted, true)
+            }
+            Some(Err(())) => {
+                "Bash transcript exceeded the overflow limit and was not saved.".into()
+            }
+            None => output.text(if failed { "" } else { "(no output)" }),
+        };
         let mut add = |status: &str| {
             if !text.is_empty() {
                 text.push_str("\n\n");

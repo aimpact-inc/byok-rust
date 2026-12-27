@@ -61,12 +61,17 @@ struct State {
     asked: BTreeMap<u64, oneshot::Sender<Result<Value, Refused>>>,
     /// The tools that run for pi, by the id of its request, with whether they have to stop. A call
     /// stays here until nothing runs for it any more.
-    calls: BTreeMap<String, watch::Sender<bool>>,
+    calls: BTreeMap<String, ToolCallState>,
     closing: bool,
     /// Optional `ADR-0015` digest attached to the first prompt frame only.
     expected_request_body_sha256: Option<String>,
     /// Why the session has ended.
     reason: String,
+}
+
+struct ToolCallState {
+    stop: watch::Sender<bool>,
+    handed_off: bool,
 }
 
 struct Out {
@@ -615,8 +620,10 @@ impl Link {
                 return;
             }
             "external_tool_request_closed" => {
-                if let Some(call) = state.calls.get(&text("requestId")) {
-                    call.send_replace(true);
+                if let Some(call) = state.calls.get(&text("requestId"))
+                    && !call.handed_off
+                {
+                    call.stop.send_replace(true);
                 }
                 return;
             }
@@ -736,15 +743,31 @@ impl Link {
                 Ok(mut data) => turn.id = data["turnId"].take(),
                 Err(reason) => self.turn_ended(state, failed(reason, FailureClass::Unknown)),
             }
-        } else if let (Some(turn), Err(_)) = (&mut state.turn, answer) {
-            // pi has no turn any more, and its end is on the way.
-            turn.steers.retain(|(frame, _)| *frame != id);
+        } else if let Some(turn) = &mut state.turn {
+            match answer {
+                Ok(data)
+                    if data["accepted"] == true
+                        && !turn.interrupted
+                        && !turn.settled
+                        && turn.steers.iter().any(|(frame, _)| *frame == id) =>
+                {
+                    self.tools.built_in.hand_off_running_bash();
+                }
+                Err(_) => turn.steers.retain(|(frame, _)| *frame != id),
+                Ok(_) => {}
+            }
         }
     }
 
     fn call(self: &Arc<Self>, state: &mut State, request: String, name: String, arguments: &Value) {
         let (stop, stopped) = watch::channel(false);
-        state.calls.insert(request.clone(), stop);
+        state.calls.insert(
+            request.clone(),
+            ToolCallState {
+                stop,
+                handed_off: false,
+            },
+        );
         let (link, arguments) = (self.clone(), arguments.clone());
         tokio::spawn(async move {
             link.run(&request, name, arguments, stopped).await;
@@ -767,6 +790,12 @@ impl Link {
                 let _ = stopped.wait_for(|stopped| *stopped).await;
             }
         };
+        let (handed, handoff) = if self.tools.built_in.hands_off(&name) {
+            let (sent, received) = oneshot::channel();
+            (Some(sent), Some(received))
+        } else {
+            (None, None)
+        };
         let invoke = async {
             let arguments = self.tools.checked_arguments(&name, arguments)?;
             if let Some(gate) = &self.gate {
@@ -783,14 +812,59 @@ impl Link {
                     return Err(reason);
                 }
             }
-            self.tools.call(&name, arguments, cancelled()).await
+            self.tools.call(&name, arguments, cancelled(), handed).await
         };
-        let result = invoke.await;
+        let mut invoke = std::pin::pin!(invoke);
+        let result = if let Some(handoff) = handoff {
+            tokio::select! {
+                biased;
+                early = handoff => match early {
+                    Ok(early) => {
+                        // Keep the original call (including its cancellation and timeout) open.
+                        // Tool completion can arrive while the early response is in flight.
+                        let announce = self.announce_handoff(request, early);
+                        let _ = tokio::join!(announce, &mut invoke);
+                        return;
+                    }
+                    Err(_) => invoke.await,
+                },
+                result = &mut invoke => result,
+            }
+        } else {
+            invoke.await
+        };
         // pi waits for no answer to a call that had to stop.
         tokio::select! {
             biased;
             () = cancelled() => {}
             () = self.answer(request, result) => {}
+        }
+    }
+
+    async fn announce_handoff(&self, request: &str, early: crate::tools::Answer) {
+        {
+            let mut state = self.state();
+            let Some(call) = state.calls.get_mut(request) else {
+                return;
+            };
+            if *call.stop.borrow() {
+                return;
+            }
+            // Pi closes the RPC request even after successfully accepting the tool result.
+            // The corresponding process now remains a worker-owned command for this turn.
+            call.handed_off = true;
+        }
+        let response = self
+            .ask(json!({
+                "type": "external_tool_response",
+                "requestId": request,
+                "result": super::tools::result(early),
+            }))
+            .await;
+        if !matches!(response, Ok(data) if data["accepted"] == true)
+            && let Some(call) = self.state().calls.get(request)
+        {
+            call.stop.send_replace(true);
         }
     }
 
@@ -917,9 +991,9 @@ fn class(failure: &Value) -> FailureClass {
     }
 }
 
-fn stop(calls: &BTreeMap<String, watch::Sender<bool>>) {
+fn stop(calls: &BTreeMap<String, ToolCallState>) {
     for call in calls.values() {
-        call.send_replace(true);
+        call.stop.send_replace(true);
     }
 }
 
