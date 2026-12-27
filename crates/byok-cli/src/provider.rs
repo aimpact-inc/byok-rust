@@ -103,11 +103,22 @@ pub(crate) struct Set {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum Speaks {
+pub(crate) enum Speaks {
     OpenaiChat,
     OpenaiResponses,
     AnthropicMessages,
     GoogleGenerativeAi,
+}
+
+impl From<Speaks> for Protocol {
+    fn from(value: Speaks) -> Self {
+        match value {
+            Speaks::OpenaiChat => Self::OpenAiChat,
+            Speaks::OpenaiResponses => Self::OpenAiResponses,
+            Speaks::AnthropicMessages => Self::AnthropicMessages,
+            Speaks::GoogleGenerativeAi => Self::GoogleGenerativeAi,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -198,12 +209,7 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
         }
     }
     let provider = Provider {
-        protocol: match options.protocol {
-            Speaks::OpenaiChat => Protocol::OpenAiChat,
-            Speaks::OpenaiResponses => Protocol::OpenAiResponses,
-            Speaks::AnthropicMessages => Protocol::AnthropicMessages,
-            Speaks::GoogleGenerativeAi => Protocol::GoogleGenerativeAi,
-        },
+        protocol: options.protocol.into(),
         vendor: options.vendor,
         plan: options.plan,
         base_url: options.url,

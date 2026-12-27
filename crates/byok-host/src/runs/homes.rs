@@ -4,7 +4,7 @@
 //! agent that shortens its conversation still has it. A run is only offered when the device has the
 //! text, and it names the revision that it needs.
 
-use super::Runs;
+use super::{Runs, backend};
 use crate::http::secret::{content_hash, uuid_of};
 use byok_kernel::{AgentId, InstallationId, TenantId};
 use byok_store::runs::{Place, RowChange, RowCheck, RunStore, tell, write_rows};
@@ -278,17 +278,7 @@ async fn load(
     tenant: &TenantId,
     key: &str,
 ) -> Result<Option<Versioned<Home>>, StoreError> {
-    let Some(row) = store.load_row(tenant, AREA, key).await? else {
-        return Ok(None);
-    };
-    Ok(Some(Versioned {
-        revision: row.revision,
-        value: serde_json::from_str(&row.value).map_err(backend)?,
-    }))
-}
-
-fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
-    StoreError::Backend(error.into())
+    super::read_json(store, tenant, AREA, key).await
 }
 
 impl Runs {
@@ -342,16 +332,7 @@ impl Runs {
         tenant: &TenantId,
         installation: &InstallationId,
     ) -> Result<Option<Versioned<Greeting>>, StoreError> {
-        let row = self
-            .store
-            .load_row(tenant, GREETINGS, installation.as_str());
-        let Some(row) = row.await? else {
-            return Ok(None);
-        };
-        Ok(Some(Versioned {
-            revision: row.revision,
-            value: serde_json::from_str(&row.value).map_err(backend)?,
-        }))
+        super::read_json(&*self.store, tenant, GREETINGS, installation.as_str()).await
     }
 
     /// Gives an installation the text of an agent. It changes nothing while the device has this text

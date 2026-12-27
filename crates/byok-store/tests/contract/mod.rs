@@ -260,3 +260,35 @@ pub async fn interrupted_delivery<S: AttemptStore>(
         Mail::Attempt(Message::Cancel { .. })
     ));
 }
+
+// SQLite uses the multi-threaded runtime only for the checks that need it.
+macro_rules! shared_checks {
+    ($register:ident) => {
+        $register! {
+            [tokio::test]
+            an_offer_and_its_message_commit_together_and_a_replay_writes_nothing: offer_and_replay;
+            a_cancellation_survives_a_reopen_and_a_late_completion: cancellation_survives_reopen;
+            a_tenant_cannot_reach_the_attempt_of_another: tenant_isolation;
+            readers_of_a_home_wait_only_for_their_own_lane: runs::lanes;
+            a_tenant_cannot_reach_the_run_of_another: runs::isolation;
+            an_attempt_changes_only_together_with_its_run: runs::no_way_around_the_run;
+            rows_of_another_aggregate_join_the_commit_of_a_run: runs::joined_rows;
+            a_forgotten_run_still_knows_a_repetition_and_a_late_report: runs::forgotten_runs;
+            a_run_needs_an_installation_until_its_commit: runs::registered_until_the_commit;
+            a_revocation_ends_all_access_and_waits_until_it_is_finished: devices::revocation_survives_reopen;
+            due_runs_come_in_order_and_page_by_page: runs::due_in_order;
+            an_action_and_the_rows_of_its_asker_commit_together: actions::one_commit_with_rows;
+            a_text_with_a_nul_byte_is_refused: actions::no_nul;
+            due_actions_come_in_order_and_page_by_page: actions::due_in_order;
+        }
+        $register! {
+            [tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            concurrent_claims_have_one_winner: concurrent_claims;
+            a_repeated_request_is_one_run: runs::one_run_per_request;
+            the_end_of_an_attempt_starts_one_successor: runs::one_successor;
+            a_decision_reads_one_moment: runs::one_moment;
+            a_code_and_a_nonce_are_used_once_among_concurrent_writers: devices::single_use;
+        }
+    };
+}
+pub(crate) use shared_checks;
