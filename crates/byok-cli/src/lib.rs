@@ -69,7 +69,7 @@ enum Action {
     /// Stop `byok run` before you change one
     #[command(subcommand)]
     Provider(provider::Action),
-    /// Device-local BYOK web search policy and keys for search-capable agents such as the built-in Pi
+    /// The web search of this device: its policy and keys, for the agents that `byok run` starts
     #[command(subcommand)]
     Search(search::Action),
     /// `byok run` in the background, by launchd on macOS or systemd on Linux

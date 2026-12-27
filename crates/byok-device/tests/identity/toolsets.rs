@@ -15,6 +15,10 @@ use byok_device::home::{DeviceRoot, Homes};
 use byok_device::identity::Identity;
 use byok_device::providers::Providers;
 use byok_device::runtimes::{Candidate, Runtimes, Scan};
+use byok_device::search::{
+    BYOK_WEB_SEARCH_TOOL, ProviderKey, Search, SearchCapability, SearchFallback, SearchRoute,
+    SearchToolBackend, SearchToolProvider, SearchToolTarget, SlotChange, WebSearch,
+};
 use byok_device::toolsets::{BadToolset, TaskTools, Toolset, Toolsets};
 use byok_device::workspaces::{Admission as _, AgentWorkspaces, Place};
 use byok_kernel::device::{Execution, Message, Offer, Report};
@@ -33,6 +37,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
@@ -57,7 +63,8 @@ fn toolset(id: &str, server: &str) -> Toolset {
     }
 }
 
-/// Calls the tool of its first server once, with its prompt as the input, and says what it reads.
+/// Calls the tool of its first server once, with its prompt as the input, and says what it reads. A
+/// prompt with a query is for the web search.
 #[derive(Debug)]
 struct Agent(Descriptor);
 
@@ -101,9 +108,15 @@ impl Control for Playing {
         let input: Value = serde_json::from_str(&prompt.text).unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let server = self.server.clone();
+        let is_search = input.get("query").is_some();
+        let tool = if is_search {
+            BYOK_WEB_SEARCH_TOOL
+        } else {
+            "find"
+        };
         let call = async move |input: Value| {
             let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "find", "arguments": input } });
+                "params": { "name": tool, "arguments": input } });
             let answer = client.post(&server).body(body.to_string()).send().await;
             let answer = answer.unwrap().text().await.unwrap();
             let answer: Value = serde_json::from_str(&answer).unwrap();
@@ -193,24 +206,47 @@ struct Stage {
 
 impl Stage {
     async fn new() -> Self {
+        Self::with_search(None).await
+    }
+
+    /// The user of the device has stored `route`, whose service takes a key.
+    async fn with_search(route: Option<SearchRoute>) -> Self {
         let (host, device) = (Host::start(), Device::new());
         let identity = paired(&host, &device).await;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap().join("root");
         let root = DeviceRoot::open(&root).unwrap();
         let providers = Providers::open(&root, Box::new(Nothing)).unwrap();
-        let agent = |id: &str, mcp_servers| Candidate {
+        let agent = |id: &str, mcp_servers, native_search| Candidate {
             runtime: Arc::new(Agent(Descriptor {
                 id: Executor::new(id).unwrap(),
                 mcp_servers,
                 resume: true,
                 read_only: true,
+                search_capability: Some(SearchCapability {
+                    native_search,
+                    ..SearchCapability::default()
+                }),
                 ..ScriptedRuntime::plain().descriptor().clone()
             })),
             executable: None,
         };
-        let candidates = vec![agent("plain", false), agent("able", true)];
-        let runtimes = Runtimes::new(candidates, Arc::new(providers));
+        let candidates = vec![
+            agent("plain", false, false),
+            agent("able", true, false),
+            agent("searches", true, true),
+        ];
+        let mut runtimes = Runtimes::new(candidates, Arc::new(providers));
+        if let Some(route) = route {
+            let search = Search::open(&root, Box::new(device.secrets())).unwrap();
+            let policy = WebSearch {
+                route,
+                max_searches: None,
+            };
+            let key = SlotChange::Set(vec![ProviderKey::new("search-key".into())]);
+            search.put(policy, [("key".into(), key)].into()).unwrap();
+            runtimes = runtimes.with_search(Arc::new(search));
+        }
         let transport = transport(&identity);
         let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
         let profiles = Arc::new(transport.profiles(Arc::new(store)));
@@ -295,6 +331,40 @@ fn auto() -> Value {
     json!({ "lane": "auto" })
 }
 
+fn harness(id: &str) -> Value {
+    json!({ "lane": "harness", "harnessId": id, "selection": { "mode": "device-default" } })
+}
+
+fn pool(provider: SearchToolProvider, endpoint: &str) -> SearchToolBackend {
+    SearchToolBackend::Single {
+        target: SearchToolTarget {
+            provider,
+            endpoint: Some(endpoint.to_owned()),
+            credential: Some("key".into()),
+        },
+        count: None,
+    }
+}
+
+/// A search service on this machine that gives every query the same answer.
+async fn search_service() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = json!({ "results": [
+        { "url": "https://example.com/found", "title": "Found", "content": "It is here." },
+    ] });
+    let body = body.to_string();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0; 4096]).await;
+            let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length";
+            let answer = format!("{head}: {}\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    format!("http://{address}/search")
+}
+
 fn content(task: &str, session: &str, toolsets: &[&str], target: &Value) -> String {
     let mut content = json!({
         "v": 9,
@@ -339,10 +409,7 @@ async fn an_offer_gets_its_tools_or_is_declined_before_the_claim() {
     stage.tools(TOOLSET, &auto()).await.unwrap();
     let unknown = stage.tools("example.other", &auto()).await.unwrap_err();
     assert_eq!((unknown.code, unknown.retryable), (None, true));
-    let without = json!({
-        "lane": "harness", "harnessId": "plain", "selection": { "mode": "device-default" },
-    });
-    let unable = stage.tools(TOOLSET, &without).await.unwrap_err();
+    let unable = stage.tools(TOOLSET, &harness("plain")).await.unwrap_err();
     assert_eq!(unable.code.unwrap().as_str(), "offer_capability_missing");
 }
 
@@ -510,6 +577,83 @@ async fn an_agent_uses_the_tools_until_its_task_ends() {
     }
 }
 
+/// What the agent that searches by itself says after its one call of the pool.
+async fn searched(route: SearchRoute) -> String {
+    let stage = Stage::with_search(Some(route)).await;
+    let (post, mut arrived) = mpsc::unbounded_channel();
+    let workspaces = AgentWorkspaces::new(&stage.homes, Arc::new(stage.admission));
+    let journal = SqliteJournal::open(&stage.directory.path().join("journal")).unwrap();
+    let (journal, outbox) = (Arc::new(journal), Arc::new(Post(post)));
+    let executions = Executions::open(stage.homes, journal, Arc::new(workspaces), outbox);
+    let executions = executions.await.unwrap();
+    let content = content("task-1", "fresh", &[], &harness("searches"));
+    let mut content: Value = serde_json::from_str(&content).unwrap();
+    content["payload"]["instruction"] = json!(r#"{"query":"rust"}"#);
+    // An agent that only reads gets the search too.
+    content["payload"]["coordinator"] = json!(true);
+    let offer = offer("task-1");
+    let attempt = offer.attempt.clone();
+    executions.offer(offer, content.to_string()).await.unwrap();
+    let (claim, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+    assert!(matches!(claim, Message::Claim { .. }), "{claim:?}");
+    executions.claim_accepted(&attempt);
+    let (start, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+    assert_eq!(start, Message::Start);
+    let (message, said) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+    let is_completed = matches!(
+        message,
+        Message::Settle {
+            report: Report::Completed,
+            ..
+        }
+    );
+    assert!(is_completed, "{message:?}");
+    executions.report_answered(&attempt);
+    timeout(LONG, executions.stop()).await.unwrap();
+    said.unwrap()
+}
+
+#[tokio::test]
+async fn an_agent_searches_through_the_pool_that_the_user_configured() {
+    let here = search_service().await;
+    let found = searched(SearchRoute::Tool(pool(SearchToolProvider::Searxng, &here))).await;
+    assert!(found.contains("https://example.com/found"), "{found}");
+
+    // The stored key is the consent to a service that costs money, so the query goes out.
+    let paid = pool(SearchToolProvider::Tavily, "https://search.invalid/");
+    let failed = searched(SearchRoute::Tool(paid)).await;
+    assert_eq!(failed, "search provider request failed");
+}
+
+#[tokio::test]
+async fn a_pool_that_is_only_the_fallback_is_not_for_an_agent_that_searches_by_itself() {
+    let backend = || pool(SearchToolProvider::Searxng, "http://127.0.0.1:9/search");
+    let direct = || SearchRoute::Tool(backend());
+    let fallback = || SearchRoute::Auto {
+        fallback: SearchFallback::Tool(backend()),
+        engine: None,
+    };
+    for (route, agent, has_pool) in [
+        (direct(), "searches", true),
+        (direct(), "able", true),
+        (fallback(), "searches", false),
+        (fallback(), "able", true),
+    ] {
+        let what = format!("{agent} with {route:?}");
+        let stage = Stage::with_search(Some(route)).await;
+        let place = Place {
+            reads: None,
+            home: "/home".into(),
+            scratch: "/scratch".into(),
+            state: "/state".into(),
+        };
+        let content = content("task-1", "fresh", &[], &harness(agent));
+        let offer = offer("task-1");
+        let work = stage.admission.admit(&offer, &content, &place).await;
+        assert_eq!(work.unwrap().tools.is_some(), has_pool, "{what}");
+    }
+}
+
 #[tokio::test]
 async fn a_program_with_a_wrong_toolset_does_not_start() {
     let stage = Stage::new().await;
@@ -533,8 +677,10 @@ async fn a_program_with_a_wrong_toolset_does_not_start() {
         let same_server = toolsets(vec![good(), toolset("two", server)]);
         assert!(matches!(same_server, Err(BadToolset::Server(_))));
     }
-    let of_the_device = toolsets(vec![toolset("one", "byokagentresult")]);
-    assert!(matches!(of_the_device, Err(BadToolset::Server(_))));
+    for server in ["byokagentresult", "byokwebsearch"] {
+        let of_the_device = toolsets(vec![toolset("one", server)]);
+        assert!(matches!(of_the_device, Err(BadToolset::Server(_))));
+    }
     let mut other = good();
     other.audience = "example".into();
     assert!(matches!(

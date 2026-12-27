@@ -30,3 +30,11 @@ cargo xtask arch
 ```
 
 `cargo xtask arch` 按 [architecture.toml](architecture.toml) 检查 crate 依赖方向，确认纯 crate 能编译到 WASM，并核对公开接口的清单 [api.tsv](api.tsv)。改了公开接口就跑 `cargo xtask api` 重新生成它，别手改。每一列的意思见[架构](docs/architecture.md#公开接口的清单)。
+
+## 发布
+
+1. 改 `Cargo.toml` 的 `version`，合进 `main`。
+2. 在 `main` 上手动触发 `Release draft` 工作流。它给四个平台各打一个 zip，装着 `byok`、`byok-worker` 和许可证，再建一个带 `SHA256SUMS` 的草稿。设备只从自己所在的目录启动 `byok-worker`，两个程序要放在一起。
+3. 核对草稿，写好说明再公开。公开时才建标签。
+
+程序没有签名。内置 Pi 用的 `pi-runtime` 不在 zip 里，要从[它的发布页](https://github.com/aimpact-inc/pi-runtime/releases)下载 [manifest.json](crates/byok-worker/src/pi/manifest.json) 固定的那个版本。

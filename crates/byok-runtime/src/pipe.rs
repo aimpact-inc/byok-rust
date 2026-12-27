@@ -164,6 +164,7 @@ pub struct Launch {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub instructions: Option<String>,
+    pub opening: Option<String>,
     pub provider: Option<Provider>,
     pub subscription: bool,
     pub resume: Option<SessionRef>,

@@ -2,12 +2,13 @@
 
 use crate::blobs::{BlobError, Download};
 use crate::executions::{Declined, Refusal, Work, prepared_tool_surface};
+use crate::gateway::Grant;
 use crate::images::Images;
 use crate::preparations::{Preparations, check_prepared_target};
 use crate::runtimes::Runtimes;
 use crate::skills::{Skills, skill_missing};
 use crate::tasks::{Assignment, TaskOutbox};
-use crate::toolsets::{TaskTools, Toolsets, not_here};
+use crate::toolsets::{TaskTools, Toolsets, WhileTaskRuns, not_here};
 use crate::workspaces::{Admission, HomeUse, Place};
 use async_trait::async_trait;
 use byok_kernel::AttemptId;
@@ -225,7 +226,7 @@ impl Admission for TaskAdmission {
             .await
             .map_err(Declined::Unable)?;
         let mut launch = place.launch(self.env.clone());
-        let mut brief = self.outbox.profiles().brief(&agent).await?;
+        let brief = self.outbox.profiles().brief(&agent).await?;
         if let Some(binding) = preparation {
             let Some(preparations) = &self.preparations else {
                 return Err(Declined::Unable(Refusal {
@@ -363,7 +364,7 @@ impl Admission for TaskAdmission {
                 prepared_pin: Some(pinned.entry),
             });
         }
-        launch.instructions = brief.instructions.take();
+        launch.instructions = brief.instructions();
         launch.resume = resume;
         launch.read_only = coordinator;
         launch.without_asking = !coordinator && *self.consent.borrow();
@@ -380,6 +381,9 @@ impl Admission for TaskAdmission {
         let chosen = self.runtimes.choose(&target, launch, self.host_approves);
         let mut chosen = chosen.await.map_err(Declined::Unable)?;
         chosen.launch.mcp_servers.clear();
+        if chosen.runtime.descriptor().opening {
+            brief.open(&mut chosen.launch);
+        }
         // A scope needs somebody who decides about the commands, because it does not hold for them.
         if let Some(home) = &place.reads
             && self.host_approves
@@ -403,13 +407,26 @@ impl Admission for TaskAdmission {
             Instruction::Text(text) => text,
             Instruction::Blob(blob) => self.fetch(&blob).await?,
         };
+        // Before the tools of the product, because those may start programs. Whoever stores the key of
+        // a search service allows its use, so a search that costs money needs no other consent
+        // (ADR-0024 §3.2).
+        let (right, grant) = Grant::new();
+        let permission = Arc::new(WhileTaskRuns(grant));
+        let search = self
+            .runtimes
+            .search_tool(chosen.runtime.descriptor(), true, Some(permission))
+            .await
+            .map_err(Declined::Unable)?;
         let runtime = brief
             .bind(&offer.attempt, chosen.runtime, &chosen.launch)
             .await?;
-        let tools = self
+        let mut tools = self
             .tools(&toolsets, &offer.attempt, &agent, &place.home)
             .await
             .map_err(Declined::Unable)?;
+        if let Some(search) = search {
+            tools = Some(TaskTools::with_search(tools, search, right));
+        }
         Ok(Work {
             runtime,
             prompt,

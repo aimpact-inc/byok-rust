@@ -12,7 +12,7 @@ use byok_runtime::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fmt, fs};
@@ -65,8 +65,27 @@ struct State {
     closing: bool,
     /// Optional `ADR-0015` digest attached to the first prompt frame only.
     expected_request_body_sha256: Option<String>,
+    /// Until pi has taken a message that begins with it.
+    opening: Option<Opening>,
     /// Why the session has ended.
     reason: String,
+}
+
+/// See [`Launch::opening`]. pi keeps the first message that it took, also when the turn was discarded.
+#[derive(Debug)]
+pub(super) struct Opening {
+    words: String,
+    /// Exists when pi has the words. When the worker dies before it could write the file, a resumed
+    /// session gets them a second time, which costs a few tokens. The other order could lose them.
+    file: PathBuf,
+}
+
+impl Opening {
+    /// `None` when the session in `directory` has them.
+    pub(super) fn owed(words: String, directory: &Path) -> Option<Self> {
+        let file = directory.join("opened");
+        (!file.exists()).then_some(Self { words, file })
+    }
 }
 
 struct ToolCallState {
@@ -231,6 +250,7 @@ impl Link {
             calls: BTreeMap::new(),
             closing: false,
             expected_request_body_sha256: config.expected_request_body_sha256,
+            opening: None,
             reason: String::new(),
         };
         let link = Self {
@@ -343,6 +363,18 @@ impl Link {
         }
         self.ask(request).await?;
         Ok(())
+    }
+
+    pub(super) fn begin_with(&self, opening: Option<Opening>) {
+        self.state().opening = opening;
+    }
+
+    /// The prompt with what the session has to begin with.
+    pub(super) fn opened(&self, mut prompt: UserInput) -> UserInput {
+        if let Some(opening) = &self.state().opening {
+            prompt.text = format!("{}\n\n{}", opening.words, prompt.text);
+        }
+        prompt
     }
 
     /// What the frame of a prompt or a steer says. The images get smaller until all of them fit.
@@ -748,7 +780,13 @@ impl Link {
             let _ = asked.send(answer.map_err(Refused::Because));
         } else if let Some(turn) = state.turn.as_mut().filter(|turn| turn.frame == id) {
             match answer {
-                Ok(mut data) => turn.id = data["turnId"].take(),
+                Ok(mut data) => {
+                    turn.id = data["turnId"].take();
+                    if let Some(opening) = state.opening.take() {
+                        // Without the file the words only come again, see [`Opening::file`].
+                        spawn_blocking(move || fs::write(opening.file, []));
+                    }
+                }
                 Err(reason) => self.turn_ended(state, failed(reason, FailureClass::Unknown)),
             }
         } else if let Some(turn) = &mut state.turn {
@@ -1084,6 +1122,7 @@ mod tests {
                 model: None,
                 effort: None,
                 instructions: None,
+                opening: None,
                 provider: None,
                 subscription: false,
                 resume: None,

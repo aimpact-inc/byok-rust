@@ -297,36 +297,40 @@ impl Runtimes {
 
     /// Builds a Channel 3 read-only gateway search tool for runtimes that accept MCP servers
     /// (including `host_approves == true` sessions when `permission` wraps `ToolGate`).
+    ///
+    /// Under [`SearchRoute::Auto`] a runtime that searches by itself gets none: the pool is only the
+    /// fallback there, and beside a search that the subscription pays for it could cost money.
     pub async fn search_tool(
         &self,
         descriptor: &Descriptor,
         allow_extra_fee: bool,
         permission: Option<Arc<dyn Permission>>,
     ) -> Result<Option<Arc<SearchPoolTools>>, Refusal> {
-        let Some(search) = self.search.clone() else {
-            return Ok(None);
-        };
-        let resolved = self.resolve_search_tool().await?;
-        let Some(resolved) = resolved else {
-            return Ok(None);
-        };
         let native_search = descriptor
             .search_capability
             .as_ref()
             .is_some_and(|cap| cap.native_search);
-        if matches!(resolved.search.route, SearchRoute::Tool(_))
-            && !descriptor.search
-            && !descriptor.mcp_servers
-            && !native_search
-        {
-            return Err(Refusal::unable(
-                "the runtime supports neither native web search nor MCP search tools".into(),
-            ));
-        }
-        if descriptor.search || !descriptor.mcp_servers {
+        if descriptor.search || (native_search && !descriptor.mcp_servers) {
             return Ok(None);
         }
-        let built = spawn_blocking(move || search.tool_server(allow_extra_fee, permission)).await;
+        let Some(resolved) = self.resolve_search_tool().await? else {
+            return Ok(None);
+        };
+        let is_direct = matches!(resolved.search.route, SearchRoute::Tool(_));
+        if !descriptor.mcp_servers {
+            return if is_direct {
+                Err(Refusal::unable(
+                    "the runtime supports neither native web search nor MCP search tools".into(),
+                ))
+            } else {
+                Ok(None)
+            };
+        }
+        if native_search && !is_direct {
+            return Ok(None);
+        }
+        let build = move || SearchPoolTools::of_pool(resolved, allow_extra_fee, permission);
+        let built = spawn_blocking(build).await;
         let Ok(built) = built else {
             return Err(Refusal::unreadable_search());
         };
