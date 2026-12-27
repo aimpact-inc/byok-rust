@@ -582,6 +582,18 @@ impl SearchPoolTools {
         })
     }
 
+    /// `None` when the policy has no HTTP search pool.
+    pub(crate) fn of_pool(
+        resolved: ResolvedSearch,
+        allow_extra_fee: bool,
+        gate: Option<Arc<dyn Permission>>,
+    ) -> Result<Option<Arc<Self>>> {
+        if tool_backend(&resolved.search).is_none() {
+            return Ok(None);
+        }
+        Self::new(resolved, allow_extra_fee, gate).map(|tools| Some(Arc::new(tools)))
+    }
+
     /// Cost class of one configured tool target.
     pub fn target_cost_class(target: &SearchToolTarget) -> SearchCostClass {
         if target.provider == SearchToolProvider::Searxng {
@@ -694,10 +706,7 @@ impl Search {
         let Some(resolved) = self.resolve()? else {
             return Ok(None);
         };
-        if tool_backend(&resolved.search).is_none() {
-            return Ok(None);
-        }
-        SearchPoolTools::new(resolved, allow_extra_fee, gate).map(|tools| Some(Arc::new(tools)))
+        SearchPoolTools::of_pool(resolved, allow_extra_fee, gate)
     }
 }
 

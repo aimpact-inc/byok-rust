@@ -51,6 +51,9 @@ impl Servers {
         for tools in work.tools.iter().flat_map(|tools| &tools.remote) {
             servers.push(tools.clone(), Some(servers.index.bind(tools.id.clone())));
         }
+        if let Some(search) = work.tools.as_ref().and_then(|tools| tools.search.clone()) {
+            servers.push(search, None);
+        }
         if let Some(most_bytes) = work.message {
             let message = Arc::new(SendMessage::new(at.clone(), most_bytes));
             // ADR-0015 Decision 8: prepared executions do not add extra tools beyond Host toolsets;

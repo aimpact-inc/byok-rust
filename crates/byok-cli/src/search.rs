@@ -95,7 +95,8 @@ pub(crate) struct ToolArgs {
     /// Native search engine when primary model is Z.ai in auto mode
     #[arg(long, value_name = "NAME")]
     engine: Option<String>,
-    /// Bypass primary model native search and always use this HTTP tool
+    /// Bypass primary model native search and always use this HTTP tool. Codex and Claude Code get it
+    /// only with this, and keep their own search beside it
     #[arg(long)]
     direct: bool,
     /// Read this many keys (one per line) for round-robin / failover within the slot
@@ -122,6 +123,8 @@ pub(crate) struct PoolArgs {
     max_searches: Option<u32>,
     #[arg(long, value_name = "NAME")]
     engine: Option<String>,
+    /// Bypass primary model native search and always use this pool. Codex and Claude Code get it only
+    /// with this, and keep their own search beside it
     #[arg(long)]
     direct: bool,
     /// Keep stored keys for slots whose target service identity did not change
