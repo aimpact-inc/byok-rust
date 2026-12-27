@@ -167,13 +167,14 @@ AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果�
 
 ### Personal Host 的独立验收
 
-Personal Host 可以单独验收，不改变 Salesko 和 AiphaBee 的切换顺序。公版的界面、手机 RPC 和中继归产品仓。SDK 提供执行机制与 `direct_channel`，不依赖中继，也不感知部署方式。
+Personal Host 可以单独验收，不改变 Salesko 和 AiphaBee 的切换顺序。界面、手机能调用的方法、内容过滤和中继服务端归产品仓。SDK 提供执行机制和手机的通道（[ADR-0026](adr/0026-remote-crates.md)），不感知部署方式。
 
 | 接口 | SDK 验收 | 产品验收 |
 | --- | --- | --- |
 | P0 公开面 | 对照 [模块边界](module-map.md)、固定版本的 `api.tsv` 和 TS 行为证据 | 在产品仓逐项说明继承、移除和产品新增的能力 |
 | P1 [同进程传输](adr/0017-in-process-host-transport.md) | `cargo test -p byok-host --locked --test in_process` 验证配对与续期、Blob、取消、超时、零监听和强杀恢复 | 以产品锁定的 SDK、真实 Worker 和 Pi 运行，强杀后重开同一目录，原 Attempt 以 `Interrupted` 结束且不重复执行 |
 | P3 [进度](adr/0018-live-attempt-progress-snapshot.md) 与 [审批](adr/0019-host-head-tool-approval.md) | `cargo test -p byok-host --locked --test live --test approvals` 验证快照隔离和审批持久化 | 重连后以 Host 为准，丢失进展不改变 Run 结果或待批状态 |
+| 手机通道 [`byok-remote`](adr/0026-remote-crates.md) | `cargo test -p byok-remote -p byok-relay-wire --locked` 验证配对、撤销、默认不监听、中继和直连 | 删掉自己的那一份，用真实手机经过公网中继完成配对、收发和撤销 |
 
 SDK 当前提交和产品锁定提交分别记录。只有产品改用对应提交并重跑验收，才能认定下游已经切换。
 
