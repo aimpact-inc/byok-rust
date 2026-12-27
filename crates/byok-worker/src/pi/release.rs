@@ -641,7 +641,7 @@ mod tests {
         let bytes = make_elf64(b"pinned pi binary");
         fs::write(&file, &bytes).unwrap();
         let pinned = Pinned {
-            version: "0.1.3".into(),
+            version: "0.1.4".into(),
             commit: "a".repeat(40),
             contract_version: CONTRACT_VERSION,
             target: "x86_64-unknown-linux-gnu".into(),

@@ -762,7 +762,8 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
     }
     session.control.close().await.unwrap();
 
-    // The model has these tools, in the order of pi, and no other.
+    // The model has these tools and no other. Those of the Host differ between sessions, so they are
+    // behind the ones that all sessions share.
     for (_, body) in rig.model.asked() {
         let tools = body["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
@@ -771,13 +772,13 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
             [
                 "bash",
                 "edit",
-                ASK,
-                LOOK,
                 "read",
                 "subagent",
                 "todo",
                 "web_fetch",
-                "write"
+                "write",
+                ASK,
+                LOOK
             ]
         );
     }
