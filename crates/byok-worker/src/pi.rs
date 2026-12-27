@@ -27,7 +27,7 @@ use byok_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use session::Link;
+use session::{Link, Opening};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -114,6 +114,7 @@ fn descriptor() -> Descriptor {
         provider_key: true,
         effort: true,
         instructions: true,
+        opening: true,
         file_scope: true,
         usage_per_request: true,
         read_only: true,
@@ -206,6 +207,7 @@ fn pinned(
         "search": search,
         "tools": tools,
         "instructions": launch.instructions,
+        "opening": launch.opening,
         "skills": skills,
     });
     if launch.resume.is_none() {
@@ -234,6 +236,10 @@ fn pinned(
     }
     if first["instructions"] != now["instructions"] {
         let reason = "it began with other instructions";
+        return Err(OpenError::NotResumable(reason.into()));
+    }
+    if first["opening"] != now["opening"] {
+        let reason = "its first message began with something else";
         return Err(OpenError::NotResumable(reason.into()));
     }
     let first_skills = first.get("skills").cloned().unwrap_or_else(|| json!([]));
@@ -1136,7 +1142,12 @@ async fn connect(
             .as_ref()
             .map(|prepared| prepared.history.clone())
             .filter(|history| !history.is_empty());
+        let opening = launch
+            .opening
+            .clone()
+            .and_then(|words| Opening::owed(words, &launch.state.join(&session.0)));
         let (link, events) = Link::start(stdin, stdout, &ready, launch, tools, definitions);
+        link.begin_with(opening);
         match link.prepare().await {
             Ok(()) => {
                 if let Some(history) = prepared_history
@@ -1340,6 +1351,7 @@ impl Control for PiControl {
     }
 
     async fn prompt(&self, input: UserInput) -> Result<(), ControlError> {
+        let input = self.link.opened(input);
         self.link.prompt(self.link.content(input).await)
     }
 
