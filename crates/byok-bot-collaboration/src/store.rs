@@ -424,7 +424,7 @@ pub struct Ended<'a> {
 pub enum LeadAnswer {
     /// Include the product's revision-checked rows in the same commit as the answer.
     Publish(Vec<RowChange>),
-    /// Keep the answer in the thread without publishing it to the Outbox or a channel.
+    /// Keep the answer in the thread without publishing it to the Outbox or a chat platform.
     EvidenceOnly,
 }
 

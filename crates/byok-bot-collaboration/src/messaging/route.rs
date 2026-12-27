@@ -1,6 +1,6 @@
 //! Where a message goes: back to the one that it answers, or where the owner allowed it.
 
-use crate::rules::channel::{Received, Strangers};
+use crate::rules::messaging::{Received, Strangers};
 use crate::store::NEWEST_FIRST;
 use crate::store::rows::Record;
 use crate::{BotId, PersonId};
@@ -125,7 +125,8 @@ pub(super) struct Push {
 pub struct Allowed {
     /// A new permission has a new id, so what waited for an old one does not go out with it.
     pub id: String,
-    pub channel: String,
+    #[serde(rename = "channel")]
+    pub platform: String,
     /// The address on the platform.
     pub target: String,
     pub by: PersonId,

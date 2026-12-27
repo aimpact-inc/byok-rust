@@ -9,7 +9,7 @@ mod stage;
 mod support;
 
 use async_trait::async_trait;
-use byok_bot_collaboration::channel::*;
+use byok_bot_collaboration::messaging::*;
 use byok_bot_collaboration::routine::New;
 use byok_bot_collaboration::rules::{Authority, Coalesce, Prompt, REPORT_MS, Source};
 use byok_bot_collaboration::views::Views;
@@ -52,7 +52,7 @@ struct Call {
 }
 
 #[derive(Default)]
-struct Platform {
+struct FakeState {
     calls: Vec<Call>,
     then: VecDeque<Then>,
     found: Option<Found>,
@@ -62,7 +62,7 @@ struct Platform {
 
 /// The last thing that was planned repeats.
 #[derive(Clone, Default)]
-struct Fake(Arc<Mutex<Platform>>);
+struct Fake(Arc<Mutex<FakeState>>);
 
 impl Fake {
     fn new(then: impl IntoIterator<Item = Then>) -> Self {
@@ -85,7 +85,7 @@ impl Fake {
 }
 
 #[async_trait]
-impl Channel for Fake {
+impl Platform for Fake {
     async fn send(&self, message: Outgoing<'_>) -> Sent {
         let then = {
             let mut platform = self.0.lock().unwrap();
@@ -145,7 +145,7 @@ fn lost() -> Then {
 
 fn incoming(message: &str, reply_ms: Option<u64>) -> Incoming {
     Incoming {
-        channel: "fake".into(),
+        platform: "fake".into(),
         message: message.into(),
         thread: main_thread(),
         group: None,
@@ -166,8 +166,10 @@ async fn stage(fake: &Fake) -> Stage {
 impl Stage {
     async fn receive(&self, incoming: Incoming) -> Result<Heard, Error> {
         let coalesce = Coalesce::new(10_000, 8, 1024, 32_768).unwrap();
-        let (channels, host) = (self.channels(), self.host());
-        channels.receive(&host, &tenant(), incoming, coalesce).await
+        let (messaging, host) = (self.messaging(), self.host());
+        messaging
+            .receive(&host, &tenant(), incoming, coalesce)
+            .await
     }
 
     async fn hear(&self, incoming: Incoming) -> TurnId {
@@ -182,25 +184,25 @@ impl Stage {
         for _ in 0..9 {
             let failed = self.host().actions().advance().await.unwrap();
             assert!(failed.is_empty(), "{failed:?}");
-            let channels = self.channels();
-            let failed = channels.advance().await.unwrap();
+            let messaging = self.messaging();
+            let failed = messaging.advance().await.unwrap();
             assert!(failed.is_empty(), "{failed:?}");
-            for due in channels.due().await.unwrap() {
-                channels.send(&due).await.unwrap();
+            for due in messaging.due().await.unwrap() {
+                messaging.send(&due).await.unwrap();
             }
-            let next = self.channels().next_wake().await.unwrap();
+            let next = self.messaging().next_wake().await.unwrap();
             if next.is_none_or(|at| at > self.now()) {
                 return;
             }
         }
-        panic!("the channel never comes to rest");
+        panic!("the platform never comes to rest");
     }
 
     /// Sends in the background, until the platform holds the message.
     async fn hold(&self, fake: &Fake) -> JoinHandle<()> {
-        let channels = self.channels();
-        let due = channels.due().await.unwrap().remove(0);
-        let task = tokio::spawn(async move { channels.send(&due).await.unwrap() });
+        let messaging = self.messaging();
+        let due = messaging.due().await.unwrap().remove(0);
+        let task = tokio::spawn(async move { messaging.send(&due).await.unwrap() });
         while !fake.0.lock().unwrap().is_held {
             yield_now().await;
         }
@@ -214,8 +216,8 @@ impl Stage {
 
     /// The oldest first.
     async fn sent(&self) -> Vec<Delivery> {
-        let channels = self.channels();
-        let mut all = channels.deliveries(&tenant(), &bot(), 99).await.unwrap();
+        let messaging = self.messaging();
+        let mut all = messaging.deliveries(&tenant(), &bot(), 99).await.unwrap();
         all.reverse();
         all
     }
@@ -261,10 +263,10 @@ impl Stage {
     }
 
     async fn allow(&self, target: &str) {
-        let (tenant, channel, target) = (tenant(), "fake".into(), target.into());
-        let channels = self.channels();
-        let allowed = channels
-            .allow(&tenant, &owner(), &bot(), channel, target)
+        let (tenant, platform, target) = (tenant(), "fake".into(), target.into());
+        let messaging = self.messaging();
+        let allowed = messaging
+            .allow(&tenant, &owner(), &bot(), platform, target)
             .await;
         allowed.unwrap();
     }
@@ -292,7 +294,10 @@ impl Stage {
 
     /// Whether the token of a message is still in its row. What the product lists never has it.
     async fn has_reply(&self) -> bool {
-        let received = self.channels().received(&tenant(), &main_thread(), 9).await;
+        let received = self
+            .messaging()
+            .received(&tenant(), &main_thread(), 9)
+            .await;
         let received = received.unwrap();
         assert!(
             !serde_json::to_string(&received)
@@ -477,9 +482,9 @@ async fn a_platform_that_hangs_has_15_seconds() {
     let fake = Fake::new([Then::Hang]);
     let mut stage = stage(&fake).await;
     stage.answered("in1", Some(HOUR)).await;
-    let channels = stage.channels();
-    let due = channels.due().await.unwrap().remove(0);
-    let sending = tokio::spawn(async move { channels.send(&due).await.unwrap() });
+    let messaging = stage.messaging();
+    let due = messaging.due().await.unwrap().remove(0);
+    let sending = tokio::spawn(async move { messaging.send(&due).await.unwrap() });
     while fake.calls().is_empty() {
         yield_now().await;
     }
@@ -538,7 +543,7 @@ impl OnDisk {
 }
 
 #[async_trait]
-impl Channel for OnDisk {
+impl Platform for OnDisk {
     async fn send(&self, message: Outgoing<'_>) -> Sent {
         self.moment("before").await;
         let mut platform = fs::OpenOptions::new();
@@ -572,9 +577,9 @@ async fn host() {
         stops,
     };
     let stage = Stage::at(&dir, Arc::new(platform), NOW);
-    let channels = stage.channels();
-    let due = channels.due().await.unwrap().remove(0);
-    channels.send(&due).await.unwrap();
+    let messaging = stage.messaging();
+    let due = messaging.due().await.unwrap().remove(0);
+    messaging.send(&due).await.unwrap();
 }
 
 #[tokio::test]
@@ -667,8 +672,8 @@ async fn after_the_time_for_an_answer_it_goes_where_the_owner_allowed_it() {
     // Then the owner allows it, and sends it again.
     let old = stage.only().await;
     let again = async || {
-        let channels = stage.channels();
-        channels.again(&tenant(), &owner(), &old.id).await
+        let messaging = stage.messaging();
+        messaging.again(&tenant(), &owner(), &old.id).await
     };
     assert!(matches!(again().await, Err(Error::NoRoute)));
     stage.allow("direct").await;
@@ -687,11 +692,11 @@ async fn what_the_owner_switches_off_does_not_go_out() {
 
     stage.allow("direct").await;
     stage.publish("in1", None).await;
-    let channels = stage.channels();
+    let messaging = stage.messaging();
     let other = PersonId::new("other").unwrap();
-    let not_his = channels.disallow(&tenant(), &other, &bot()).await;
+    let not_his = messaging.disallow(&tenant(), &other, &bot()).await;
     assert!(matches!(not_his, Err(Error::NotFound)));
-    channels
+    messaging
         .disallow(&tenant(), &owner(), &bot())
         .await
         .unwrap();
@@ -749,8 +754,8 @@ async fn the_owner_sends_a_message_again_as_a_new_one() {
     stage.publish("in1", Some(2 * HOUR)).await;
     let old = stage.only().await;
     let other = PersonId::new("other").unwrap();
-    let channels = stage.channels();
-    let not_his = channels.again(&tenant(), &other, &old.id).await;
+    let messaging = stage.messaging();
+    let not_his = messaging.again(&tenant(), &other, &old.id).await;
     assert!(matches!(not_his, Err(Error::NotFound)));
     let views = Views::new(stage.store());
     let (tenant, owner, bot) = (tenant(), owner(), bot());
@@ -765,8 +770,8 @@ async fn the_owner_sends_a_message_again_as_a_new_one() {
     assert_eq!(undelivered(old.created_at - 1).await, [""; 0]);
     assert_eq!(undelivered(stage.now()).await, slice::from_ref(&old.id));
     let (tenant, owner) = (|| tenant.clone(), || owner.clone());
-    let first = channels.again(&tenant(), &owner(), &old.id).await.unwrap();
-    let second = channels.again(&tenant(), &owner(), &old.id).await.unwrap();
+    let first = messaging.again(&tenant(), &owner(), &old.id).await.unwrap();
+    let second = messaging.again(&tenant(), &owner(), &old.id).await.unwrap();
     assert_eq!(first, second);
     assert_eq!(undelivered(stage.now()).await, [""; 0]);
     let looks = fake.0.lock().unwrap().looks;
@@ -780,7 +785,7 @@ async fn the_owner_sends_a_message_again_as_a_new_one() {
         (&sent[1].id, sent[1].again.as_ref()),
         (&first, Some(&old.id))
     );
-    let not_again = channels.again(&tenant(), &owner(), &first).await;
+    let not_again = messaging.again(&tenant(), &owner(), &first).await;
     assert!(matches!(not_again, Err(Error::NotAgain)));
 }
 
@@ -894,7 +899,7 @@ async fn only_the_verified_owner_is_heard() {
     assert!(stage.work().await.is_empty());
     // The owner can see who was refused, and no token of theirs was kept.
     let received = stage
-        .channels()
+        .messaging()
         .received(&tenant(), &main_thread(), 9)
         .await;
     let became: Vec<_> = received.unwrap().into_iter().map(|it| it.became).collect();
@@ -926,7 +931,7 @@ async fn an_answer_that_is_ready_too_late_waits_for_the_owner_to_send_it_again()
     assert_eq!(stage.all_shown().await, ["TooLate"]);
     assert!(fake.calls().is_empty());
     let old = stage.only().await.id;
-    let again = async || stage.channels().again(&tenant(), &owner(), &old).await;
+    let again = async || stage.messaging().again(&tenant(), &owner(), &old).await;
     assert!(matches!(again().await, Err(Error::NoRoute)));
     stage.allow("direct").await;
     again().await.unwrap();
@@ -953,7 +958,7 @@ async fn a_copy_that_nobody_verified_takes_nothing_from_the_owner_and_is_forgott
 
     let received = async |stage: &Stage| {
         let received = stage
-            .channels()
+            .messaging()
             .received(&tenant(), &main_thread(), 9)
             .await;
         received.unwrap().len()
@@ -961,7 +966,7 @@ async fn a_copy_that_nobody_verified_takes_nothing_from_the_owner_and_is_forgott
     assert_eq!(received(&stage).await, 2);
     stage.pass_and_run(Strangers::KEPT_MS).await;
     assert_eq!(received(&stage).await, 1);
-    let next = stage.channels().next_wake().await.unwrap();
+    let next = stage.messaging().next_wake().await.unwrap();
     assert_eq!(next, None);
 }
 
@@ -971,8 +976,8 @@ async fn no_row_and_no_look_shows_the_token() {
     let mut stage = stage(&fake).await;
     stage.publish("in1", Some(HOUR)).await;
     let sent = format!("{:?}", stage.sent().await);
-    let channels = stage.channels();
-    let received = channels
+    let messaging = stage.messaging();
+    let received = messaging
         .received(&tenant(), &main_thread(), 9)
         .await
         .unwrap();

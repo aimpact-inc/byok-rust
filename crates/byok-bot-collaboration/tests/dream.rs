@@ -105,7 +105,7 @@ async fn disabled_by_default_never_triggers_or_calls_a_model() {
     // Reopening the Host from disk keeps dreaming disabled.
     let reopened = Stage::at(
         stage.dir(),
-        std::sync::Arc::new(NoopChannel),
+        std::sync::Arc::new(NoopPlatform),
         FIRST + 3 * DAY,
     );
     assert!(!dream(&reopened).await.is_enabled());
@@ -173,7 +173,7 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
     // Restart the Host (fresh Stage + freshly opened SQLite store) on the SAME night at several
     // timestamps: must NEVER trigger a second dreaming turn for 2026-01-01.
     for probe in [FIRST, FIRST + MINUTE, FIRST + 5 * HOUR, FIRST + DAY - 1] {
-        let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopChannel), probe);
+        let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopPlatform), probe);
         assert_eq!(
             restarted.dreaming().next_wake().await.unwrap(),
             Some(FIRST + DAY)
@@ -197,7 +197,7 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
     assert_eq!(closed.deferred_turns, None);
 
     // Night 2 triggers once cleanly after restart.
-    let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopChannel), FIRST + DAY);
+    let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopPlatform), FIRST + DAY);
     advance_dream(&restarted, FIRST + DAY).await;
     let after_n2 = dream(&restarted).await;
     let (turn2, night2, is_late2) = started_turn(&after_n2);
@@ -279,7 +279,7 @@ async fn the_record_survives_restarts_and_only_success_consumes_the_offered_hist
         } else {
             stage.complete(&work, "done").await;
         }
-        let reopened = Stage::at(stage.dir(), Arc::new(NoopChannel), now + 1000);
+        let reopened = Stage::at(stage.dir(), Arc::new(NoopPlatform), now + 1000);
         let record = reopened
             .dreaming()
             .last_record(&tenant(), &bot())
@@ -321,7 +321,7 @@ async fn host_restart_after_trigger_commit_before_dispatch_runs_turn_once() {
     assert_eq!(main_turns(&stage).await, 1);
 
     // Reopen store in a brand new Host process at the same timestamp.
-    let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopChannel), FIRST);
+    let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopPlatform), FIRST);
     advance_dream(&restarted, FIRST).await;
     assert_eq!(main_turns(&restarted).await, 1);
 
@@ -655,7 +655,7 @@ async fn preexisting_per_night_receipt_prevents_duplicate_turn_and_advances_row(
 async fn dreaming_isolated_from_push_deeds_asks_unread_and_main_session() {
     let mut stage = Stage::new(NOW).await;
     stage
-        .channels()
+        .messaging()
         .allow(&tenant(), &owner(), &bot(), "fake".into(), "direct".into())
         .await
         .unwrap();
@@ -686,7 +686,7 @@ async fn dreaming_isolated_from_push_deeds_asks_unread_and_main_session() {
         .unwrap();
     assert!(!before.unread());
     let before_deliveries = stage
-        .channels()
+        .messaging()
         .deliveries(&tenant(), &bot(), 99)
         .await
         .unwrap()
@@ -744,7 +744,7 @@ async fn dreaming_isolated_from_push_deeds_asks_unread_and_main_session() {
 
     // No push delivery was queued for the dreaming reply.
     let after_deliveries = stage
-        .channels()
+        .messaging()
         .deliveries(&tenant(), &bot(), 99)
         .await
         .unwrap()
@@ -873,7 +873,7 @@ async fn a_kill_at_any_dreaming_commit_loses_no_night_and_repeats_none() {
     for point in 0..32 {
         let dir = TempDir::new().unwrap();
         let killed = testing::kill_at_write(TEST, dir.path(), point);
-        let mut recovered = Stage::at(dir.path(), Arc::new(NoopChannel), FIRST);
+        let mut recovered = Stage::at(dir.path(), Arc::new(NoopPlatform), FIRST);
         // After any crash point, replaying enable + advance(FIRST) must reach the exact same
         // single-turn, next-night state without losing or duplicating the night's dream.
         recovered
@@ -926,14 +926,14 @@ impl byok_bot_collaboration::turns::Product for CrashProduct {
     }
 }
 
-struct NoopChannel;
+struct NoopPlatform;
 
 #[async_trait::async_trait]
-impl byok_bot_collaboration::channel::Channel for NoopChannel {
+impl byok_bot_collaboration::messaging::Platform for NoopPlatform {
     async fn send(
         &self,
-        _: byok_bot_collaboration::channel::Outgoing<'_>,
-    ) -> byok_bot_collaboration::channel::Sent {
+        _: byok_bot_collaboration::messaging::Outgoing<'_>,
+    ) -> byok_bot_collaboration::messaging::Sent {
         unreachable!()
     }
 
@@ -942,7 +942,7 @@ impl byok_bot_collaboration::channel::Channel for NoopChannel {
         _: &byok_kernel::TenantId,
         _: &str,
         _: &str,
-    ) -> byok_bot_collaboration::channel::Found {
+    ) -> byok_bot_collaboration::messaging::Found {
         unreachable!()
     }
 }

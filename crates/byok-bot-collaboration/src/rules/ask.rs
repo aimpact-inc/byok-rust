@@ -2,7 +2,7 @@
 //! back to the Bot.
 
 use super::card::Step;
-use super::channel::Audience;
+use super::messaging::Audience;
 use super::thread::New;
 use super::work::WorkClass;
 use super::{
