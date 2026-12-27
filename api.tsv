@@ -121,7 +121,7 @@ byok-bot-collaboration	byok_bot_collaboration::content::ThreadState::status	fiel
 byok-bot-collaboration	byok_bot_collaboration::content::ThreadState::title	field	title	pub byok_bot_collaboration::content::ThreadState::title: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Unfit	struct	Unfit	pub struct byok_bot_collaboration::content::Unfit(_)	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::ended	function	ended	pub fn byok_bot_collaboration::content::ended(&byok_bot_collaboration::rules::Card, &byok_bot_collaboration::rules::CardEnd) -> core::option::Option<alloc::string::String>	all	-
-byok-bot-collaboration	byok_bot_collaboration::content::introduction	function	introduction	pub fn byok_bot_collaboration::content::introduction(&str, &str) -> alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::content::introduction	function	introduction	pub fn byok_bot_collaboration::content::introduction(&str, &str) -> byok_host::runs::homes::HomeText	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::message	function	message	pub fn byok_bot_collaboration::content::message(&str, core::option::Option<&byok_bot_collaboration::content::State>, &[alloc::string::String], &[alloc::string::String]) -> alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::read_answer	function	read_answer	pub fn byok_bot_collaboration::content::read_answer(&byok_bot_collaboration::rules::Turn, &byok_wire::v9::offer::Offer, core::option::Option<&byok_wire::v9::terminal::ResultDocument>) -> core::result::Result<byok_bot_collaboration::content::Asked, byok_bot_collaboration::content::Unfit>	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::request	function	request	pub fn byok_bot_collaboration::content::request(&byok_bot_collaboration::rules::Turn, core::option::Option<&byok_bot_collaboration::content::Cause>) -> core::option::Option<alloc::string::String>	all	-
@@ -4128,6 +4128,7 @@ byok-host	byok_host::runs::Home	struct	Home	pub struct byok_host::runs::Home	all
 byok-host	byok_host::runs::Home::after_run	method	after_run	pub fn byok_host::runs::Home::after_run(&self, &byok_kernel::ids::TenantId, &byok_store::runs::RowCheck, &byok_wire::v9::common::AgentRef, core::option::Option<&byok_wire::v9::terminal::HomeProjection>, u64) -> core::result::Result<core::option::Option<byok_store::runs::RowChange>, byok_host::runs::HomeError>	all	-
 byok-host	byok_host::runs::Home::agent	method	agent	pub fn byok_host::runs::Home::agent(&self) -> &byok_kernel::ids::AgentId	all	-
 byok-host	byok_host::runs::Home::installation	method	installation	pub fn byok_host::runs::Home::installation(&self) -> &byok_kernel::ids::InstallationId	all	-
+byok-host	byok_host::runs::Home::is_text	method	is_text	pub fn byok_host::runs::Home::is_text(&self, &byok_host::runs::HomeText) -> bool	all	-
 byok-host	byok_host::runs::Home::is_there	method	is_there	pub fn byok_host::runs::Home::is_there(&self) -> bool	all	-
 byok-host	byok_host::runs::Home::load	method	load	pub async fn byok_host::runs::Home::load(&dyn byok_store::runs::RunStore, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, &byok_kernel::ids::AgentId) -> core::result::Result<core::option::Option<(Self, byok_store::runs::RowCheck)>, byok_store::StoreError>	all	-
 byok-host	byok_host::runs::Home::message	method	message	pub fn byok_host::runs::Home::message(&self, &byok_kernel::ids::TenantId) -> core::result::Result<byok_wire::v9::agent::HomeProjectionPush, byok_host::runs::HomeError>	all	-
@@ -4139,6 +4140,9 @@ byok-host	byok_host::runs::HomeError	enum	HomeError	pub enum byok_host::runs::Ho
 byok-host	byok_host::runs::HomeError::Store	variant	Store	pub byok_host::runs::HomeError::Store(byok_store::StoreError)	all	-
 byok-host	byok_host::runs::HomeError::Unable	variant	Unable	pub byok_host::runs::HomeError::Unable	all	-
 byok-host	byok_host::runs::HomeError::Unfit	variant	Unfit	pub byok_host::runs::HomeError::Unfit(byok_wire::v9::schema::PayloadError)	all	-
+byok-host	byok_host::runs::HomeText	struct	HomeText	pub struct byok_host::runs::HomeText	all	-
+byok-host	byok_host::runs::HomeText::own	field	own	pub byok_host::runs::HomeText::own: alloc::string::String	all	-
+byok-host	byok_host::runs::HomeText::shared	field	shared	pub byok_host::runs::HomeText::shared: alloc::string::String	all	-
 byok-host	byok_host::runs::Join	trait	Join	pub trait byok_host::runs::Join: core::marker::Send + core::marker::Sync	all	-
 byok-host	byok_host::runs::Join::Refusal	assoc_type	Refusal	pub type byok_host::runs::Join::Refusal: core::marker::Send	all	-
 byok-host	byok_host::runs::Join::join	method	join	pub fn byok_host::runs::Join::join<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 byok_kernel::run::Change) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_host::runs::Added, byok_store::runs::JoinError<Self::Refusal>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait	all	-
@@ -4181,7 +4185,7 @@ byok-host	byok_host::runs::Runs::clean	method	clean	pub async fn byok_host::runs
 byok-host	byok_host::runs::Runs::clean_blobs	method	clean_blobs	pub async fn byok_host::runs::Runs::clean_blobs(&self, u64, core::option::Option<&byok_store::runs::WakingRow>, u32) -> core::result::Result<byok_store::runs::Cleaned<byok_store::runs::WakingRow>, byok_store::StoreError>	all	-
 byok-host	byok_host::runs::Runs::decide_approval	method	decide_approval	pub async fn byok_host::runs::Runs::decide_approval(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::AttemptId, &str, byok_kernel::approval::Verdict, u64) -> core::result::Result<byok_store::Applied, byok_host::runs::ApprovalError>	all	-
 byok-host	byok_host::runs::Runs::get	method	get	pub async fn byok_host::runs::Runs::get(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::RunId) -> core::result::Result<core::option::Option<byok_kernel::run::Run>, byok_store::StoreError>	all	-
-byok-host	byok_host::runs::Runs::give_home	method	give_home	pub async fn byok_host::runs::Runs::give_home(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, &byok_kernel::ids::AgentId, &str, u64) -> core::result::Result<(byok_host::runs::Home, byok_store::runs::RowCheck), byok_host::runs::HomeError>	all	-
+byok-host	byok_host::runs::Runs::give_home	method	give_home	pub async fn byok_host::runs::Runs::give_home(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, &byok_kernel::ids::AgentId, &byok_host::runs::HomeText, u64) -> core::result::Result<(byok_host::runs::Home, byok_store::runs::RowCheck), byok_host::runs::HomeError>	all	-
 byok-host	byok_host::runs::Runs::greet	method	greet	pub async fn byok_host::runs::Runs::greet(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, &[alloc::string::String]) -> core::result::Result<(), byok_store::StoreError>	all	-
 byok-host	byok_host::runs::Runs::new	method	new	pub fn byok_host::runs::Runs::new(alloc::sync::Arc<dyn byok_store::runs::RunStore>, alloc::sync::Arc<dyn byok_store::blobs::BlobStore>, alloc::sync::Arc<dyn byok_host::runs::Follower>) -> Self	all	-
 byok-host	byok_host::runs::Runs::next_wake	method	next_wake	pub async fn byok_host::runs::Runs::next_wake(&self) -> core::result::Result<core::option::Option<u64>, byok_store::StoreError>	all	-
@@ -4213,7 +4217,7 @@ byok-host	byok_host::runs::Work::offer	field	offer	pub byok_host::runs::Work::of
 byok-host	byok_host::runs::Work::retry	field	retry	pub byok_host::runs::Work::retry: byok_kernel::run::Retry	all	-
 byok-host	byok_host::runs::Work::run	field	run	pub byok_host::runs::Work::run: byok_kernel::ids::RunId	all	-
 byok-host	byok_host::runs::Work::wait	field	wait	pub byok_host::runs::Work::wait: u64	all	-
-byok-host	byok_host::runs::fits	function	fits	pub fn byok_host::runs::fits(&str) -> core::result::Result<(), byok_wire::v9::schema::PayloadError>	all	-
+byok-host	byok_host::runs::fits	function	fits	pub fn byok_host::runs::fits(&byok_host::runs::HomeText) -> core::result::Result<(), byok_wire::v9::schema::PayloadError>	all	-
 byok-host	byok_host::schedule	module	schedule	pub mod byok_host::schedule	all	-
 byok-host	byok_host::schedule::Fields	struct	Fields	pub struct byok_host::schedule::Fields	all	-
 byok-host	byok_host::schedule::Fields::day_of_month	field	day_of_month	pub byok_host::schedule::Fields::day_of_month: core::option::Option<i8>	all	-
@@ -5380,6 +5384,7 @@ byok-runtime	byok_runtime::Descriptor::id	field	id	pub byok_runtime::Descriptor:
 byok-runtime	byok_runtime::Descriptor::images	field	images	pub byok_runtime::Descriptor::images: bool	all	-
 byok-runtime	byok_runtime::Descriptor::instructions	field	instructions	pub byok_runtime::Descriptor::instructions: bool	all	-
 byok-runtime	byok_runtime::Descriptor::mcp_servers	field	mcp_servers	pub byok_runtime::Descriptor::mcp_servers: bool	all	-
+byok-runtime	byok_runtime::Descriptor::opening	field	opening	pub byok_runtime::Descriptor::opening: bool	all	-
 byok-runtime	byok_runtime::Descriptor::prepare_input	field	prepare_input	pub byok_runtime::Descriptor::prepare_input: bool	all	-
 byok-runtime	byok_runtime::Descriptor::provider	field	provider	pub byok_runtime::Descriptor::provider: bool	all	-
 byok-runtime	byok_runtime::Descriptor::provider_key	field	provider_key	pub byok_runtime::Descriptor::provider_key: bool	all	-
@@ -5454,6 +5459,7 @@ byok-runtime	byok_runtime::Launch::images	field	images	pub byok_runtime::Launch:
 byok-runtime	byok_runtime::Launch::instructions	field	instructions	pub byok_runtime::Launch::instructions: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::Launch::mcp_servers	field	mcp_servers	pub byok_runtime::Launch::mcp_servers: alloc::vec::Vec<byok_runtime::McpServer>	all	-
 byok-runtime	byok_runtime::Launch::model	field	model	pub byok_runtime::Launch::model: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::Launch::opening	field	opening	pub byok_runtime::Launch::opening: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::Launch::prepared	field	prepared	pub byok_runtime::Launch::prepared: core::option::Option<byok_runtime::PreparedLaunch>	all	-
 byok-runtime	byok_runtime::Launch::provider	field	provider	pub byok_runtime::Launch::provider: core::option::Option<byok_runtime::Provider>	all	-
 byok-runtime	byok_runtime::Launch::provider_key	field	provider_key	pub byok_runtime::Launch::provider_key: core::option::Option<byok_runtime::ProviderKey>	all	-
@@ -5758,6 +5764,7 @@ byok-runtime	byok_runtime::pipe::Launch::images	field	images	pub byok_runtime::p
 byok-runtime	byok_runtime::pipe::Launch::instructions	field	instructions	pub byok_runtime::pipe::Launch::instructions: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::pipe::Launch::mcp_servers	field	mcp_servers	pub byok_runtime::pipe::Launch::mcp_servers: alloc::vec::Vec<byok_runtime::McpServer>	all	-
 byok-runtime	byok_runtime::pipe::Launch::model	field	model	pub byok_runtime::pipe::Launch::model: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::pipe::Launch::opening	field	opening	pub byok_runtime::pipe::Launch::opening: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::pipe::Launch::prepared	field	prepared	pub byok_runtime::pipe::Launch::prepared: core::option::Option<byok_runtime::PreparedLaunch>	all	-
 byok-runtime	byok_runtime::pipe::Launch::provider	field	provider	pub byok_runtime::pipe::Launch::provider: core::option::Option<byok_runtime::Provider>	all	-
 byok-runtime	byok_runtime::pipe::Launch::provider_key	field	provider_key	pub byok_runtime::pipe::Launch::provider_key: bool	all	-

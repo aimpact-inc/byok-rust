@@ -60,6 +60,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 **Agent 的长期指令。** Host 用 `agent.home.projection` 把 Bot 的人设交给设备，`byok_device::profiles` 存进自己的数据库，每次开始和恢复会话都放进 `Launch::instructions`。文件不放在 home 里，所以 agent 改不到自己的指令；任务正在跑也能收下，下一个会话生效。
 
 - 先比 `profileRevision`，再比 `hostRevision`：更新的收下（`applied`），一样的不动（`idempotent`），更旧的不收（`stale`），同一版本内容却不同也不收（`conflict`）。回复走 `PUT /byok/agent-home-projections/{requestId}/completion`，Host 存好之后设备才确认消息。同一个请求再来，回复不变。
+- `persona` 是完整的文字。可选的 `sharedBytes` 说明前面多少个 UTF-8 字节是所有 Bot 相同的，后面是名字和主人的长期指示。`Descriptor::opening` 为真的 runtime 从不丢掉会话的第一条消息，压缩时也不会，设备就把后一段放进 `Launch::opening`，由 driver 写在第一条消息的开头：模型先读工具再读到它，不同 Bot 的请求能共用前面全部内容。别的 runtime 照旧在系统提示里拿到完整的文字，因为它们压缩后不保证留下任何一条消息。不认识这个字段的设备会忽略它。
 - 设备只认 `bot-profile.v1`。别的内容，或者和哈希对不上的，就不确认，游标停在那里，直到设备升级；新的内容格式要先有新的 capability，Host 才能发。
 - offer 写的版本和设备存的不一样，认领前就拒绝，没有代码；设备的版本更旧时可以重试，因为新的可能还在路上。从来没收到过指令的 agent 照常运行。
 - 会话记得自己开始时的 runtime、指令，和用户有没有让它不问直接执行。恢复时有一样不同，或者设备不认识这个会话，就拒绝，代码是 `reader_session_unavailable`，不可重试，Host 随即换新会话。Codex 和 Claude Code 自己发现不了指令换过。设备升级到有这份记录的版本之前开始的会话，也算不认识，会这样被拒绝一次。
@@ -513,7 +514,7 @@ sequenceDiagram
   T->>O: answers
 ```
 
-**说明先到设备，回合才开始。** 两种角色要守的规矩、名字和长期指示是 `introduction`，用 `Runs::give_home` 送到设备，每个 Run 都带着它，会话被压缩也不丢。设备没答应收下之前，线程登记等它，不占槽位；过了 `Place::wait` 或设备拒收，回合停下来让主人看到原因，设备晚些答应了会自己接着跑。`Turns::describe` 改名字或指示，下一个回合先等新的说明到设备，再开新会话。
+**说明先到设备，回合才开始。** 两种角色要守的规矩、名字和长期指示是 `introduction`，用 `Runs::give_home` 送到设备，每个 Run 都带着它，会话被压缩也不丢。规矩是 `HomeText::shared`，名字和指示是 `HomeText::own`，见「Agent 的长期指令」。文字没变、只有分界变了时不重送，因为新的修订号会让每个线程换会话；所以已有的 Bot 要等文字下次改变才用上分界。设备没答应收下之前，线程登记等它，不占槽位；过了 `Place::wait` 或设备拒收，回合停下来让主人看到原因，设备晚些答应了会自己接着跑。`Turns::describe` 改名字或指示，下一个回合先等新的说明到设备，再开新会话。
 
 **一个会话只付一次固定部分的钱。** 工具、动作、结果的 schema 和说明的修订号在会话里不变，它们的摘要是 `Setup::opening`。续接的回合只发角色和新内容。会变的东西（线程的状态、可选的模型、能用的账号、上次没做成的事）都写在消息里，和上次告诉 Bot 的一样就不再写。其中任何一样变了就开新会话，并带上最近 12 个回合。
 

@@ -16,6 +16,7 @@ fn launch() -> Launch {
         model: None,
         effort: None,
         instructions: None,
+        opening: None,
         provider: None,
         subscription: false,
         resume: None,
@@ -65,7 +66,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         "tavily".into(),
         vec![ProviderKey::new("tvly-secret".into())],
     );
-    let cases: [(&str, Launch); 13] = [
+    let cases: [(&str, Launch); 14] = [
         (
             "resume",
             Launch {
@@ -105,6 +106,13 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
             "instructions",
             Launch {
                 instructions: Some("be brief".into()),
+                ..launch()
+            },
+        ),
+        (
+            "opening",
+            Launch {
+                opening: Some("your name is Ada".into()),
                 ..launch()
             },
         ),
