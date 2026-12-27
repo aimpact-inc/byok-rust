@@ -296,8 +296,6 @@ impl Agent {
             provider_key: self.provider_key.is_some(),
             effort: true,
             instructions: true,
-            // Both replace the start of a long session with a summary.
-            opening: false,
             file_scope: false,
             usage_per_request: false,
             read_only: true,
@@ -915,7 +913,6 @@ mod tests {
             model: None,
             effort: None,
             instructions: None,
-            opening: None,
             provider: None,
             subscription: true,
             resume: None,

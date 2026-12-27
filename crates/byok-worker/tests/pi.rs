@@ -913,50 +913,6 @@ async fn remembers_after_a_resume() {
     go_on(&bodies);
 }
 
-/// The first message is the only one that pi never drops, and it has to stay so.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
-async fn keeps_the_opening_when_it_compacts() {
-    const OPENING: &str = "Your name is Ada.";
-    const FIRST: &str = "[[say one]]";
-    let rig = Rig::new();
-    let mut launch = rig.launch();
-    launch.instructions = Some("call me Pi".into());
-    launch.opening = Some(OPENING.into());
-    let small = launch.provider.as_mut().unwrap();
-    (small.context_tokens, small.output_tokens) = (16_000, 1000);
-    let long = "The quick brown fox jumps over the lazy dog. ".repeat(400);
-    for prompt in [FIRST.to_owned()]
-        .into_iter()
-        .chain((0..6).map(|_| format!("{long}[[say two]]")))
-    {
-        let mut session = rig.open(launch.clone()).await.unwrap();
-        let (_, end) = ask(&mut session, prompt).await;
-        assert_eq!(end, TurnEnd::Completed);
-        session.control.close().await.unwrap();
-        launch.resume = Some(session.control.session_ref());
-    }
-    let bodies = rig.bodies();
-    let messages = |body: &Value| body["messages"].as_array().unwrap().len();
-    assert!(
-        bodies
-            .windows(2)
-            .any(|two| messages(&two[1]) < messages(&two[0])),
-        "it did not compact"
-    );
-    // The requests for a summary have another system prompt.
-    let of_session = |body: &&Value| body["system"].to_string().contains("call me Pi");
-    let mut count = 0;
-    for body in bodies.iter().filter(of_session) {
-        assert!(!body["system"].to_string().contains(OPENING));
-        let first = body["messages"][0].to_string();
-        assert!(first.contains(OPENING) && first.contains(FIRST), "{first}");
-        assert_eq!(body.to_string().matches(OPENING).count(), 1);
-        count += 1;
-    }
-    assert!(count >= 7);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn fails_only_when_the_provider_does() {
@@ -2427,45 +2383,6 @@ mod with_a_fake {
             parallel,
             [true, false, false, false, true, false, true, false, true]
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_session_gets_its_opening_once() {
-        const OPENING: &str = "Your name is Ada.";
-        let rig = Rig::new();
-        let mut launch = rig.launch_of(FAKE.into());
-        launch.env.insert(stage::FAKE_PI.into(), "1".into());
-        launch.opening = Some(OPENING.into());
-        // A session that ends before its first prompt still owes the opening.
-        for prompts in [&[][..], &["say one", "say two"], &["say three"]] {
-            let mut session = rig.open(launch.clone()).await.unwrap();
-            for prompt in prompts {
-                let (_, end) = ask(&mut session, format!("[[{prompt}]]")).await;
-                assert_eq!(end, TurnEnd::Completed);
-            }
-            session.control.close().await.unwrap();
-            launch.resume = Some(session.control.session_ref());
-        }
-        let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
-        let frames = heard
-            .lines()
-            .map(|line| -> Value { serde_json::from_str(line).unwrap() });
-        let prompts: Vec<_> = frames
-            .filter(|frame| frame["type"] == "prompt")
-            .map(|frame| frame["message"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(
-            prompts,
-            [
-                "Your name is Ada.\n\n[[say one]]",
-                "[[say two]]",
-                "[[say three]]"
-            ]
-        );
-
-        launch.opening = Some("Your name is Boris.".into());
-        let refused = rig.open(launch).await.unwrap_err();
-        assert!(matches!(refused, OpenError::NotResumable(_)), "{refused:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

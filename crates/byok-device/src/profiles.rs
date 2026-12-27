@@ -83,15 +83,7 @@ pub(crate) struct Brief<'a> {
     agent: AgentId,
     revision: String,
     stored: Option<HomeProjectionPush>,
-    persona: Persona,
-}
-
-/// What the Host says that an agent is told.
-#[derive(Default)]
-struct Persona {
-    text: String,
-    /// Where the part begins that only this agent has, see `HomeText` of byok-host.
-    own_from: Option<usize>,
+    pub instructions: Option<String>,
 }
 
 impl Profiles {
@@ -181,14 +173,14 @@ impl Profiles {
                 .is_ok_and(|revision: i64| order(stored).0 < revision);
             return Err(declined(why, is_older));
         }
-        let persona = stored.as_ref().map(persona).transpose();
-        let persona = persona.map_err(|error| declined(error.to_string(), false))?;
+        let instructions = stored.as_ref().map(persona).transpose();
+        let instructions = instructions.map_err(|error| declined(error.to_string(), false))?;
         Ok(Brief {
             profiles: self,
             agent,
             revision,
             stored,
-            persona: persona.unwrap_or_default(),
+            instructions: instructions.filter(|text| !text.is_empty()),
         })
     }
 
@@ -203,23 +195,6 @@ impl Profiles {
 }
 
 impl Brief<'_> {
-    /// Everything that the agent is told, for a launch whose runtime is not known. It is exactly what
-    /// the Host sent, because a session goes on only with the instructions that it began with.
-    pub fn instructions(&self) -> Option<String> {
-        let text = &self.persona.text;
-        (!text.is_empty()).then(|| text.clone())
-    }
-
-    /// Moves what only this agent has into the first message, for a runtime that never drops that.
-    pub fn open(&self, launch: &mut Launch) {
-        let Persona { text, own_from } = &self.persona;
-        if let Some((shared, own)) = own_from.and_then(|at| text.split_at_checked(at)) {
-            let part = |text: &str| (!text.is_empty()).then(|| text.to_owned());
-            launch.instructions = part(shared.trim());
-            launch.opening = part(own.trim());
-        }
-    }
-
     /// Makes `runtime` keep what its session begins with. A session that began with something else,
     /// or that nobody knows, is refused as lost: not every agent would notice, and the Host can begin
     /// another one at once.
@@ -234,7 +209,7 @@ impl Brief<'_> {
             agent,
             revision,
             stored,
-            persona: _,
+            instructions: _,
         } = self;
         let hash = stored
             .as_ref()
@@ -351,13 +326,12 @@ fn order(push: &HomeProjectionPush) -> (i64, i64) {
 }
 
 /// The instructions in a projection, whose content has to be the one that its hash names.
-fn persona(push: &HomeProjectionPush) -> Result<Persona, ProjectionError> {
+fn persona(push: &HomeProjectionPush) -> Result<String, ProjectionError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Profile {
         schema_version: String,
         persona: String,
-        shared_bytes: Option<usize>,
     }
 
     let refused = |why| Err(ProjectionError::Content(why));
@@ -374,14 +348,8 @@ fn persona(push: &HomeProjectionPush) -> Result<Persona, ProjectionError> {
     match serde_json::from_value(content) {
         Ok(Profile {
             schema_version,
-            persona: text,
-            shared_bytes: own_from,
-        }) if schema_version == SCHEMA => {
-            if own_from.is_some_and(|at| !text.is_char_boundary(at)) {
-                return refused("its own part does not begin in the text");
-            }
-            Ok(Persona { text, own_from })
-        }
+            persona,
+        }) if schema_version == SCHEMA => Ok(persona),
         _ => refused("its content is no profile of a bot"),
     }
 }

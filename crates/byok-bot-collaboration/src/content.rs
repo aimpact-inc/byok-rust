@@ -18,7 +18,6 @@ use crate::rules::{
     WorkingState,
 };
 use crate::{BotId, ThreadId};
-use byok_host::runs::HomeText;
 use byok_host::schedule::Schedule;
 use byok_wire::v9::common::{
     AgentId, AgentProfileRevision, AgentRef, SkillId, TerminalContract, ToolsetId,
@@ -241,23 +240,22 @@ impl FrozenOpening<'_> {
 
 /// What a device puts before every run of a Bot, see
 /// [`Runs::give_home`](byok_host::runs::Runs::give_home). All threads of the Bot have the same text,
-/// so it describes both roles, and each message says which one it has. Only the last part belongs to
-/// this Bot.
-pub fn introduction(name: &str, instructions: &str) -> HomeText {
-    let shared = format!(
+/// so it describes both roles, and each message says which one it has.
+pub fn introduction(name: &str, instructions: &str) -> String {
+    let name = quoted(name);
+    let mut text = format!(
         "You are a Bot with a main thread and other threads. Every message of the Host names \
          the role that you have in it.\n\n\
          # As the main thread\n{MAIN}\n\n\
          # As another thread\n{WORKER}\n\n\
-         # In both roles\n{EVERYONE}"
+         # In both roles\n{EVERYONE}\n\nYour name is {name}."
     );
-    let mut own = format!("Your name is {}.", quoted(name));
     let instructions = instructions.trim();
     if !instructions.is_empty() {
-        own.push_str("\n\n# Standing instructions of the owner\n");
-        own.push_str(instructions);
+        text.push_str("\n\n# Standing instructions of the owner\n");
+        text.push_str(instructions);
     }
-    HomeText { shared, own }
+    text
 }
 
 const MAIN: &str = "\
