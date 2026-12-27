@@ -395,6 +395,57 @@ async fn runs_no_command_and_changes_nothing_outside_when_the_user_wants_to_be_a
     assert_eq!(fs::read(&inside).unwrap(), b"changed");
 }
 
+/// A hook in `.git` runs when the user next uses `git` there, and Codex reads skills in `.agents`.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_in_git_and_agents_only_when_the_user_or_the_host_lets_it() {
+    let refused = [
+        ".git/hooks/pre-commit",
+        ".git/new/deep/note",
+        "sub/.GIT/config",
+        "worktree/.git",
+        ".agents/skills/x/SKILL.md",
+    ];
+    let short: &[&str] = if cfg!(windows) {
+        &["GIT~1/config"]
+    } else {
+        &[]
+    };
+    let allowed = [".gitignore", ".github/x.yml", "agents/x.md"];
+    for without_asking in [false, true] {
+        let scene = scene_of(None, without_asking);
+        for path in [".git/hooks/pre-commit", "worktree/.git"] {
+            fs::create_dir_all(scene.path(path).parent().unwrap()).unwrap();
+            fs::write(scene.path(path), "secret").unwrap();
+        }
+        let absolute = scene.path(".git/config").to_str().unwrap().to_owned();
+        for path in refused.iter().chain(short).copied().chain([&*absolute]) {
+            if without_asking {
+                scene.ok("write", with_path("write", path)).await;
+                continue;
+            }
+            let before = fs::read(scene.path(path)).ok();
+            for tool in ["edit", "write"] {
+                let text = scene.failed(tool, with_path(tool, path)).await;
+                assert_eq!(
+                    text,
+                    format!(
+                        "The user of this device does not let agents write in .git or .agents \
+                         without asking, so {path} was not changed."
+                    )
+                );
+            }
+            assert_eq!(fs::read(scene.path(path)).ok(), before, "{path}");
+        }
+        assert_eq!(scene.path(".agents").exists(), without_asking);
+        for path in allowed {
+            scene.ok("write", with_path("write", path)).await;
+        }
+        scene.ok("read", with_path("read", ".git/hooks")).await;
+    }
+    let scene = scene_with(Some(&[("workspace", true)]));
+    scene.ok("write", with_path("write", ".git/config")).await;
+}
+
 /// Pi refuses to read a folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_is_read_as_its_entries() {

@@ -44,7 +44,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
   worker 在参数里把工作目录标成 `untrusted`。不标的话，Codex 只要能写这个目录，就会往用户的 `config.toml` 里写上信任它，然后读里面的 `.codex`。
   Windows 上 Codex 默认没有沙箱，每条命令都要问，也就全部被拒绝。所以用户没有选过 `windows.sandbox`，也没有打开更早的那三个 `features` 时，worker 选不要管理员权限的 `unelevated`。它挡得住写别处，挡不住命令联网（Codex 0.179.0 实测）。
 - Claude Code 用 `acceptEdits`，另外放行 `WebFetch` 和 `WebSearch`。它只读用户自己的设置（`--setting-sources=user`），不读工作目录里的 `.claude`、`.mcp.json` 和 `CLAUDE.md`。用户的 `allow`、`ask` 和 `deny` 规则仍然有效，`defaultMode` 不生效，要等 `oar` 支持沿用才能补上。它读不了工作目录以外的文件，所以在自己目录里跑的读者看不到 home 里的其他文件，记忆要用 `memory_recall` 读。
-- 内置 Pi 没有自己的配置，也没有沙箱，所以由 worker 拒绝：命令一条都不跑，`write` 和 `edit` 只写工作目录，见[内置 agent 的工具](#内置-agent-的工具)。已知的不同：它能写工作目录里的 `.git` 和 `.agents`，Codex 把它们设成只读，Claude Code 仍然要问；后果见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 的理由。
+- 内置 Pi 没有自己的配置，也没有沙箱，所以由 worker 拒绝：命令一条都不跑，`write` 和 `edit` 只写工作目录，也不写里面的 `.git` 和 `.agents`，见[内置 agent 的工具](#内置-agent-的工具)。已知的不同：它能写工作目录里的 `.codex`，Codex 把它设成只读；理由见 [ADR-0004](adr/0004-runtime-contract-and-worker.md)。
 
 用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`TaskAdmission::with_consent` 收下这个开关，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
 
@@ -281,7 +281,7 @@ sequenceDiagram
 **权限。** `read` 能读用户的每个文件。`bash`、`edit` 和 `write` 看用户有没有打开“不问直接执行”：
 
 - 打开时有用户的全部权限。相对路径从工作目录算起，绝对路径、`~`、`..` 和符号链接都能用。
-- 关着时没有人替用户回答，所以 `bash` 一律拒绝，`edit` 和 `write` 只能写工作目录，路径上有符号链接也拒绝，和下面的范围是同一个检查。拒绝是一次失败的调用（`isError`），附一句能转告用户的话，这一轮接着做。工具清单不变。
+- 关着时没有人替用户回答，所以 `bash` 一律拒绝，`edit` 和 `write` 只能写工作目录，路径上有符号链接也拒绝，和下面的范围是同一个检查。工作目录里任何一层的 `.git` 和 `.agents` 也不能写，不分大小写，读可以。拒绝是一次失败的调用（`isError`），附一句能转告用户的话，这一轮接着做。工具清单不变。
 - 有 `ToolGate` 时由 Host 逐次决定，不看开关。
 
 `read` 一个目录就列出里面的名字，不管开关开没开。`bash` 的拒绝里说了这一点，`read` 的说明没有说，因为改了它，以前开始的会话就不能恢复。关着时 agent 仍然不能搜索、移动和删除文件。
@@ -300,7 +300,7 @@ sequenceDiagram
 
 | 工具 | Pi | 这里 | 原因 |
 | --- | --- | --- | --- |
-| `bash`、`write`、`edit` | 从来不问，有用户的全部权限 | 用户没有打开“不问直接执行”、也没有 `ToolGate` 时，不跑命令，只写工作目录 | 和其他 agent 一样由用户决定（ADR-0004 第 10 条） |
+| `bash`、`write`、`edit` | 从来不问，有用户的全部权限 | 用户没有打开“不问直接执行”、也没有 `ToolGate` 时，不跑命令，只写工作目录，不写 `.git` 和 `.agents` | 和其他 agent 一样由用户决定（ADR-0004 第 10 条） |
 | `write`、`edit` | 原地改写 | 先写临时文件再改名 | 中途被杀不会留下半个文件。代价是需要目录的写权限，不保留所有者、ACL 和扩展属性，硬链接的其他名字保持旧内容，也不能穿过断掉的链接新建文件 |
 | `edit` | 不是 UTF-8 的字节写回去变成 U+FFFD | 拒绝，文件不变 | 会损坏文件 |
 | `edit` | 读到写之间别人改了文件，覆盖掉 | 报错，保留别人的内容 | 会丢掉用户的修改 |
