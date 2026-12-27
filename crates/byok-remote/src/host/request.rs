@@ -67,7 +67,7 @@ pub fn check_http_framing(
 
     for (raw_name, value) in &request.headers {
         let name = raw_name.as_str();
-        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':') {
+        if name.is_empty() || !name.bytes().all(is_token_byte) {
             return Err(400);
         }
         if value.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f) {
@@ -91,11 +91,8 @@ pub fn check_http_framing(
             || name.eq_ignore_ascii_case("access-control-request-headers")
         {
             return Err(403);
-        } else if name.len() >= "sec-fetch-".len()
-            && name[.."sec-fetch-".len()].eq_ignore_ascii_case("sec-fetch-")
-        {
-            let lower_name = name.to_ascii_lowercase();
-            let key_static: &str = match lower_name.as_str() {
+        } else if name.to_ascii_lowercase().starts_with("sec-fetch-") {
+            let key_static: &str = match name.to_ascii_lowercase().as_str() {
                 "sec-fetch-mode" => "sec-fetch-mode",
                 _ => return Err(403),
             };
@@ -106,6 +103,13 @@ pub fn check_http_framing(
             content_length_count += 1;
             content_length_raw = Some(value.trim());
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            // `chunked` once, and only where the version knows it.
+            if has_transfer_encoding
+                || request.version != "HTTP/1.1"
+                || !value.trim().eq_ignore_ascii_case("chunked")
+            {
+                return Err(400);
+            }
             has_transfer_encoding = true;
         }
     }
@@ -149,6 +153,11 @@ pub fn check_http_framing(
     }
 
     Ok(parsed.path().to_owned())
+}
+
+/// A byte that RFC 9110 allows in the name of a header.
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 /// Validates RFC 6455 WebSocket upgrade headers.
@@ -221,10 +230,8 @@ pub(crate) async fn read_http_head<R: AsyncBufReadExt + Unpin>(
     if n == 0 {
         return Ok(None);
     }
-    let req_line = line
-        .strip_suffix("\r\n")
-        .or_else(|| line.strip_suffix('\n'))
-        .ok_or(400u16)?;
+    // A line that ends in a bare LF is one line here and may be half of one in the tunnel.
+    let req_line = line.strip_suffix("\r\n").ok_or(400u16)?;
     let mut parts = req_line.split(' ');
     let method = parts
         .next()
@@ -255,17 +262,11 @@ pub(crate) async fn read_http_head<R: AsyncBufReadExt + Unpin>(
         if n == 0 {
             return Err(400);
         }
-        if line == "\r\n" || line == "\n" {
+        if line == "\r\n" {
             break;
         }
-        let header_line = line
-            .strip_suffix("\r\n")
-            .or_else(|| line.strip_suffix('\n'))
-            .ok_or(400u16)?;
+        let header_line = line.strip_suffix("\r\n").ok_or(400u16)?;
         let (raw_name, raw_value) = header_line.split_once(':').ok_or(400u16)?;
-        if raw_name.is_empty() || raw_name.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(400);
-        }
         headers.push((
             raw_name.to_ascii_lowercase(),
             raw_value.trim_matches(|c| c == ' ' || c == '\t').to_owned(),

@@ -47,21 +47,27 @@ impl<S: FrameSink> SinkSlot<S> {
     }
 
     pub(crate) fn start_binary(&mut self, bytes: Vec<u8>) {
-        if let Self::Idle(mut sink) = std::mem::replace(self, Self::Closed) {
-            *self = Self::Sending(Box::pin(async move {
-                let sent = sink.send_binary(bytes).await;
-                (sink, sent)
-            }));
-        }
+        self.start(|mut sink| async move {
+            let sent = sink.send_binary(bytes).await;
+            (sink, sent)
+        });
+    }
+
+    pub(crate) fn start<F>(&mut self, send: impl FnOnce(S) -> F)
+    where
+        F: Future<Output = (S, bool)> + Send + 'static,
+    {
+        *self = match std::mem::replace(self, Self::Closed) {
+            Self::Idle(sink) => Self::Sending(Box::pin(send(sink))),
+            busy @ (Self::Sending(_) | Self::Closed) => busy,
+        };
     }
 
     pub(crate) fn start_pong(&mut self, bytes: Vec<u8>) {
-        if let Self::Idle(mut sink) = std::mem::replace(self, Self::Closed) {
-            *self = Self::Sending(Box::pin(async move {
-                let sent = sink.send_pong(bytes).await;
-                (sink, sent)
-            }));
-        }
+        self.start(|mut sink| async move {
+            let sent = sink.send_pong(bytes).await;
+            (sink, sent)
+        });
     }
 
     /// Waits for the message on its way, then keeps the sink. Pends when there is no message.

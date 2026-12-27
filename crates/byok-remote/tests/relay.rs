@@ -9,6 +9,7 @@ mod support;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use byok_relay_wire::{
     CLOSE_CODE_SUPERSEDED, CLOSE_CODE_UNAUTHORIZED_HOST, FrameKind, HostHello, HostReady,
@@ -16,14 +17,14 @@ use byok_relay_wire::{
     encode_base64url, room_path, verify_host_hello,
 };
 use byok_remote::{
-    HostKeyMaterial, InMemoryPhoneStore, ListenerConfig, MOBILE_REMOTE_PAIR_PATH,
-    MobileRemoteService, PairedPhoneStore, PhoneBridge, PhoneInbound, RelayConfig,
-    RelayConnectionState, RemoteEndpoint, connect_managed, now_unix_ms,
+    HostKeyMaterial, ListenerConfig, MOBILE_REMOTE_PAIR_PATH, MobileRemoteService,
+    PairedPhoneStore, PhoneBridge, PhoneInbound, RelayConfig, RelayConnectionState, RemoteEndpoint,
+    RevocationStore, connect_managed, now_unix_ms,
 };
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde_json::json;
-use support::{Product, pair, soon};
+use support::{Product, SlowStore, pair, soon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -40,6 +41,8 @@ struct Relay {
     pairings: Arc<Mutex<HashMap<String, PairAnswer>>>,
     /// How many times a host has said hello.
     hellos: Arc<Mutex<usize>>,
+    /// Held by a test for as long as this relay reads nothing from the host.
+    stalled: Arc<tokio::sync::Mutex<()>>,
     /// Turns every host away.
     closed: bool,
 }
@@ -144,6 +147,7 @@ impl Relay {
             }
         });
         while let Some(Ok(message)) = stream.next().await {
+            drop(self.stalled.lock().await);
             let Message::Text(text) = message else {
                 continue;
             };
@@ -242,6 +246,10 @@ struct Setup {
 }
 
 async fn setup(relay: Relay) -> Setup {
+    setup_with_store(relay, Duration::ZERO).await
+}
+
+async fn setup_with_store(relay: Relay, insert: Duration) -> Setup {
     let root = tempfile::tempdir().unwrap();
     let (_, sign_key, keys) = HostKeyMaterial::generate().unwrap();
     let host_key_id = keys.identity().id().to_string();
@@ -249,14 +257,15 @@ async fn setup(relay: Relay) -> Setup {
     let service = MobileRemoteService::new(
         root.path(),
         keys,
-        Arc::new(InMemoryPhoneStore::new()) as Arc<dyn PairedPhoneStore>,
+        RevocationStore::open(root.path()).unwrap(),
+        Arc::new(SlowStore::new(insert)) as Arc<dyn PairedPhoneStore>,
         Arc::new(Product::default()) as Arc<dyn PhoneBridge>,
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
+    let state = service.subscribe_relay_state();
     let mut config = RelayConfig::new(format!("http://127.0.0.1:{port}"), sign_key);
     config.allow_loopback_relay = true;
-    let state = service.enable_relay(config).await.unwrap();
+    service.enable_relay(config).await.unwrap();
     Setup {
         service,
         state,
@@ -319,7 +328,7 @@ async fn a_host_that_lost_its_room_comes_back_only_when_it_is_told_to() {
     until(&mut on.state, |s| *s == RelayConnectionState::Superseded).await;
 
     // Three times the delay of a normal reconnection.
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(*on.relay.hellos.lock(), 1);
     assert_eq!(on.service.relay_state(), RelayConnectionState::Superseded);
 
@@ -346,6 +355,84 @@ async fn a_host_that_the_relay_refuses_does_not_ask_again() {
         |s| matches!(s, RelayConnectionState::Offline { reason } if reason == "unauthorized_host"),
     )
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(*on.relay.hellos.lock(), 1);
+}
+
+/// The answers fill the way to the relay while the pairing writes its phone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_answers_do_not_hold_up_a_pairing_through_the_relay() {
+    let mut on = setup_with_store(Relay::default(), Duration::from_millis(1000)).await;
+    until(&mut on.state, connected).await;
+    let phone = pair(&on.service, &on.endpoint).await;
+    let (connection, _inbound) =
+        connect_managed(&on.endpoint, &phone.paired, Arc::clone(&phone.keys), true)
+            .await
+            .unwrap();
+    let large = || connection.call("large", json!({ "bytes": 1_500_000 }));
+    let answers = async { tokio::join!(large(), large(), large(), large(), large()) };
+    let pairings = async {
+        // The answers are on their way by then.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..2 {
+            pair(&on.service, &on.endpoint).await;
+        }
+    };
+    let all = async { tokio::join!(answers, pairings) };
+    let ((one, two, three, four, five), ()) = tokio::time::timeout(Duration::from_secs(20), all)
+        .await
+        .expect("a deadlock");
+    for answer in [one, two, three, four, five] {
+        assert_eq!(answer.unwrap()["ok"], true);
+    }
+    assert_eq!(on.service.view().phones.len(), 3);
+}
+
+#[tokio::test]
+async fn a_relay_that_reads_nothing_holds_up_neither_revocation_nor_disable() {
+    let mut on = setup(Relay::default()).await;
+    until(&mut on.state, connected).await;
+    let phone = pair(&on.service, &on.endpoint).await;
+    let (connection, _inbound) =
+        connect_managed(&on.endpoint, &phone.paired, Arc::clone(&phone.keys), true)
+            .await
+            .unwrap();
+    let stalled = on.relay.stalled.clone().lock_owned().await;
+    let calls: Vec<_> = (0..12)
+        .map(|_| {
+            let connection = connection.clone();
+            tokio::spawn(async move {
+                connection
+                    .call("large", json!({ "bytes": 1_900_000 }))
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    soon(on.service.revoke_phone(&phone.keys.id().to_string()))
+        .await
+        .unwrap();
+    soon(on.service.disable_relay()).await;
+    assert_eq!(on.service.relay_state(), RelayConnectionState::Disabled);
+    drop(stalled);
+    connection.close();
+    let last = calls.into_iter().next_back().unwrap();
+    assert!(soon(last).await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn disable_ends_a_connection_that_the_relay_never_answers() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = tempfile::tempdir().unwrap();
+    let (_, sign_key, keys) = HostKeyMaterial::generate().unwrap();
+    let service = support::host_with(root.path(), keys, ListenerConfig::default()).service;
+    let mut config = RelayConfig::new(format!("http://127.0.0.1:{port}"), sign_key);
+    config.allow_loopback_relay = true;
+    service.enable_relay(config).await.unwrap();
+    let (mut silent, _) = soon(listener.accept()).await.unwrap();
+
+    soon(service.disable()).await;
+    let mut request = Vec::new();
+    let _ = soon(silent.read_to_end(&mut request)).await;
 }

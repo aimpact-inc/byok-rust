@@ -328,12 +328,22 @@ pub enum PushWakeProvider {
 }
 
 /// Opaque wake target stored per room. Holds no APNs/FCM certificates or signing secrets.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PushWakeTarget {
     pub provider: PushWakeProvider,
     pub endpoint: String,
     pub opaque_token: String,
+}
+
+/// Without the token: whoever has it can wake the phone.
+impl std::fmt::Debug for PushWakeTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushWakeTarget")
+            .field("provider", &self.provider)
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Messages sent from the desktop Host to the relay after `HostHello` authentication.

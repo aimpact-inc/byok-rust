@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
@@ -26,6 +26,8 @@ use crate::framing::{MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH, read_bounde
 use crate::scheduler::HeartbeatTracker;
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Connections of one listener that have not become a session yet. One more is closed at once.
+const MAX_OPEN_REQUESTS: usize = 128;
 
 /// Which socket a connection came in on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +45,7 @@ pub(crate) async fn accept_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let connections = shutdown.clone();
+    let requests = Arc::new(Semaphore::new(MAX_OPEN_REQUESTS));
     loop {
         tokio::select! {
             biased;
@@ -53,22 +56,38 @@ pub(crate) async fn accept_loop(
                     tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                     continue;
                 };
+                let Ok(request) = Arc::clone(&requests).try_acquire_owned() else {
+                    continue;
+                };
                 let shared = Arc::clone(&shared);
                 let shutdown = connections.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, surface, shared, shutdown).await;
+                    let mut stop = shutdown.clone();
+                    let session = tokio::select! {
+                        biased;
+                        () = stopped(&mut stop) => return,
+                        session = handle_request(stream, surface, &shared) => session,
+                    };
+                    drop(request);
+                    if let Ok(Some((socket, count))) = session {
+                        let (sink, source) = socket.split();
+                        let heartbeat = HeartbeatTracker::default();
+                        run_host_session(sink, source, shared, count, shutdown, heartbeat).await;
+                    }
                 });
             }
         }
     }
 }
 
-async fn handle_connection(
+type Session = (WebSocketStream<TcpStream>, WsCountGuard);
+
+/// Answers one request. `Some` when it became a WebSocket.
+async fn handle_request(
     stream: TcpStream,
     surface: Surface,
-    shared: Arc<SharedState>,
-    shutdown: watch::Receiver<bool>,
-) -> io::Result<()> {
+    shared: &Arc<SharedState>,
+) -> io::Result<Option<Session>> {
     let mut reader = BufReader::new(stream);
     let head = match tokio::time::timeout(
         shared.config.head_timeout,
@@ -77,7 +96,7 @@ async fn handle_connection(
     .await
     {
         Ok(Ok(Some(head))) => head,
-        Ok(Ok(None)) => return Ok(()),
+        Ok(Ok(None)) => return Ok(None),
         Ok(Err(status)) => return write_empty(reader.get_mut(), status, &[]).await,
         Err(_) => return write_empty(reader.get_mut(), 408, &[]).await,
     };
@@ -100,7 +119,7 @@ async fn handle_connection(
         if !upgrade {
             return write_empty(reader.get_mut(), 426, &[("Upgrade", "websocket")]).await;
         }
-        return handle_ws_upgrade(reader, &head, shared, shutdown).await;
+        return handle_ws_upgrade(reader, &head, shared).await;
     }
     if path != MOBILE_REMOTE_PAIR_PATH || surface != Surface::Loopback || upgrade {
         return write_empty(reader.get_mut(), 404, &[]).await;
@@ -127,7 +146,7 @@ async fn handle_connection(
         Err(_) => return write_empty(reader.get_mut(), 408, &[]).await,
     };
     let answer = match std::str::from_utf8(&body) {
-        Ok(request) => shared.redeem_pairing(request),
+        Ok(request) => shared.redeem_pairing(request).await,
         Err(_) => PairAnswer::refused(400, "invalid_json"),
     };
     write_pair_answer(reader.get_mut(), &answer).await
@@ -136,9 +155,12 @@ async fn handle_connection(
 async fn handle_ws_upgrade(
     mut reader: BufReader<TcpStream>,
     head: &RawHttpRequest,
-    shared: Arc<SharedState>,
-    shutdown_rx: watch::Receiver<bool>,
-) -> io::Result<()> {
+    shared: &Arc<SharedState>,
+) -> io::Result<Option<Session>> {
+    // A client waits for the answer before it sends a frame. What came early belongs to nobody.
+    if !reader.buffer().is_empty() {
+        return write_empty(reader.get_mut(), 400, &[]).await;
+    }
     let Some(ws_key) = validate_ws_upgrade_headers(&head.headers) else {
         return write_empty(reader.get_mut(), 400, &[]).await;
     };
@@ -150,7 +172,7 @@ async fn handle_ws_upgrade(
         let retry = retry_after_seconds.to_string();
         return write_empty(reader.get_mut(), 429, &[("Retry-After", retry.as_str())]).await;
     }
-    let Some(count_guard) = WsCountGuard::try_acquire(&shared) else {
+    let Some(count_guard) = WsCountGuard::try_acquire(shared) else {
         return write_empty(reader.get_mut(), 429, &[("Retry-After", "1")]).await;
     };
     let accept = derive_accept_key(ws_key.as_bytes());
@@ -166,31 +188,24 @@ async fn handle_ws_upgrade(
     stream.flush().await?;
 
     let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(shared.config.max_handshake_ws_bytes);
-    ws_cfg.max_frame_size = Some(shared.config.max_handshake_ws_bytes);
+    ws_cfg.max_message_size = Some(shared.config.max_ws_message_bytes);
+    ws_cfg.max_frame_size = Some(shared.config.max_ws_message_bytes);
     let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_cfg)).await;
-    let (sink, stream) = ws.split();
-    run_host_session(
-        sink,
-        stream,
-        shared,
-        count_guard,
-        shutdown_rx,
-        HeartbeatTracker::default(),
-    )
-    .await;
-    Ok(())
+    Ok(Some((ws, count_guard)))
 }
 
 async fn write_empty(
     stream: &mut TcpStream,
     status: u16,
     extra: &[(&str, &str)],
-) -> io::Result<()> {
+) -> io::Result<Option<Session>> {
     write_response(stream, status, extra, "").await
 }
 
-async fn write_pair_answer(stream: &mut TcpStream, answer: &PairAnswer) -> io::Result<()> {
+async fn write_pair_answer(
+    stream: &mut TcpStream,
+    answer: &PairAnswer,
+) -> io::Result<Option<Session>> {
     let retry_after = answer.retry_after_secs.map(|seconds| seconds.to_string());
     let mut headers = vec![("Content-Type", "application/json; charset=utf-8")];
     if let Some(seconds) = &retry_after {
@@ -204,7 +219,7 @@ async fn write_response(
     status: u16,
     headers: &[(&str, &str)],
     body: &str,
-) -> io::Result<()> {
+) -> io::Result<Option<Session>> {
     let mut response = format!(
         "HTTP/1.1 {status} {}\r\n\
          Cache-Control: no-store\r\n\
@@ -220,7 +235,8 @@ async fn write_response(
     response.push_str("\r\n");
     response.push_str(body);
     stream.write_all(response.as_bytes()).await?;
-    stream.flush().await
+    stream.flush().await?;
+    Ok(None)
 }
 
 fn status_reason(status: u16) -> &'static str {

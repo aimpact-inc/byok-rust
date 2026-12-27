@@ -4,9 +4,11 @@
 //! any proxy on the way, and a phone that believed it would delete a good pairing.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -38,7 +40,8 @@ use crate::framing::{
 use crate::rng;
 use crate::routes::parse_routes_frame;
 use crate::scheduler::{
-    ChunkReassembler, Reassembled, make_pong_frame, parse_ping_frame, parse_pong_frame,
+    ChunkReassembler, DualPriorityScheduler, Reassembled, make_pong_frame, parse_ping_frame,
+    parse_pong_frame,
 };
 
 pub(crate) type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
@@ -58,16 +61,15 @@ pub enum RemoteEndpoint {
 impl RemoteEndpoint {
     /// Parses a `wss://` URL (or converts `https://` to `wss://`), rejecting cleartext schemes.
     pub fn from_wss_url(raw: &str) -> Result<Self, ClientError> {
-        let mut parsed =
-            Url::parse(raw).map_err(|_| ClientError::InvalidEndpoint(raw.to_owned()))?;
+        let mut parsed = Url::parse(raw).map_err(|_| ClientError::InvalidEndpoint)?;
         match parsed.scheme() {
             "wss" => {}
             "https" => {
                 parsed
                     .set_scheme("wss")
-                    .map_err(|()| ClientError::InvalidEndpoint(raw.to_owned()))?;
+                    .map_err(|()| ClientError::InvalidEndpoint)?;
             }
-            _ => return Err(ClientError::InvalidEndpoint(raw.to_owned())),
+            _ => return Err(ClientError::InvalidEndpoint),
         }
         if parsed.host_str().is_none()
             || !parsed.username().is_empty()
@@ -75,7 +77,7 @@ impl RemoteEndpoint {
             || parsed.query().is_some()
             || parsed.fragment().is_some()
         {
-            return Err(ClientError::InvalidEndpoint(raw.to_owned()));
+            return Err(ClientError::InvalidEndpoint);
         }
         Ok(Self::Wss(parsed))
     }
@@ -132,8 +134,9 @@ enum PairTarget {
 /// Errors produced by pairing or encrypted WebSocket RPC calls.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("Invalid remote endpoint (must be wss:// or https:// without credentials/query): {0}")]
-    InvalidEndpoint(String),
+    /// Without the input, which can hold a password or a QR code.
+    #[error("Invalid remote endpoint (must be wss:// or https:// without credentials/query)")]
+    InvalidEndpoint,
     #[error("Endpoint origin {actual} does not match pinned Host origin {expected}")]
     OriginMismatch { expected: String, actual: String },
     #[error("Stored mobile pairing data is corrupted: {0}")]
@@ -167,6 +170,17 @@ pub enum PhoneInbound {
     Closed,
 }
 
+/// For a pairing, and for a connection with its handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn within_timeout<T>(
+    work: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, ClientError> {
+    tokio::time::timeout(CONNECT_TIMEOUT, work)
+        .await
+        .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()))
+}
+
 /// Performs full QR pairing over HTTP(S) `POST /remote/v1/pair`.
 ///
 /// Returns [`PairedHost`] ONLY after `PendingPairing::finish` verifies the Host-authenticated,
@@ -180,7 +194,7 @@ pub async fn pair_with_host(
 ) -> Result<PairedHost, ClientError> {
     let (request_json, mut pending) =
         PendingPairing::start(qr, phone_keys, phone_label, now_ms, &mut rng())?;
-    let (status, body) = post_json(&endpoint.pair_target(), &request_json).await?;
+    let (status, body) = within_timeout(post_json(&endpoint.pair_target(), &request_json)).await?;
     if status != 200 {
         return Err(ClientError::PairingHttpStatus { status });
     }
@@ -226,13 +240,13 @@ impl PhoneClient {
         phone_keys: Arc<PhoneKeys>,
         include_signing_key: bool,
     ) -> Result<Self, ClientError> {
-        Self::connect_ws_url(
+        within_timeout(Self::connect_ws_url(
             &endpoint.ws_url(),
             matches!(endpoint, RemoteEndpoint::Wss(_)),
             paired_host,
             phone_keys,
             include_signing_key,
-        )
+        ))
         .await
     }
 
@@ -245,7 +259,7 @@ impl PhoneClient {
     ) -> Result<Self, ClientError> {
         let mut session = PhoneSession::new(paired_host, phone_keys)?;
         let (ws, _) = if use_tls {
-            let connector = Connector::Rustls(webpki_tls_config(ws_url)?);
+            let connector = Connector::Rustls(webpki_tls_config()?);
             connect_async_tls_with_config(ws_url, None, false, Some(connector)).await?
         } else {
             connect_async(ws_url).await?
@@ -304,6 +318,8 @@ impl PhoneClient {
                 Some("rpc_result") if message.get("id").and_then(Value::as_u64) == Some(id) => {
                     return Ok(member(&message, "result"));
                 }
+                // The caller of an earlier call gave up.
+                Some("rpc_result") if self.is_stale(&message) => {}
                 Some("event") => self.pending_events.push_back(member(&message, "event")),
                 _ => return Err(ClientError::UnexpectedMessage),
             }
@@ -315,16 +331,28 @@ impl PhoneClient {
         if let Some(event) = self.pending_events.pop_front() {
             return Ok(PhoneInbound::Event(event));
         }
-        match self.receive().await? {
-            Received::Message(message)
-                if message.get("kind").and_then(Value::as_str) == Some("event") =>
-            {
-                Ok(PhoneInbound::Event(member(&message, "event")))
+        loop {
+            let message = match self.receive().await? {
+                Received::Message(message) => message,
+                Received::Revoked(revoked_at_ms) => {
+                    return Ok(PhoneInbound::Revoked { revoked_at_ms });
+                }
+                Received::Closed => return Ok(PhoneInbound::Closed),
+            };
+            match message.get("kind").and_then(Value::as_str) {
+                Some("event") => return Ok(PhoneInbound::Event(member(&message, "event"))),
+                Some("rpc_result") if self.is_stale(&message) => {}
+                _ => return Err(ClientError::UnexpectedMessage),
             }
-            Received::Message(_) => Err(ClientError::UnexpectedMessage),
-            Received::Revoked(revoked_at_ms) => Ok(PhoneInbound::Revoked { revoked_at_ms }),
-            Received::Closed => Ok(PhoneInbound::Closed),
         }
+    }
+
+    /// Whether this is the late answer to a call that nobody waits for.
+    fn is_stale(&self, message: &Value) -> bool {
+        message
+            .get("id")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id < self.next_id)
     }
 
     /// Wipes session keys and closes the WebSocket transport.
@@ -334,8 +362,15 @@ impl PhoneClient {
     }
 
     async fn send(&mut self, message: &Value) -> Result<(), ClientError> {
-        let sealed = self.session.seal_frame(&serde_json::to_vec(message)?)?;
-        Ok(self.sink.send(WsMessage::Binary(sealed.into())).await?)
+        let mut frames = DualPriorityScheduler::default();
+        frames
+            .enqueue_auto(serde_json::to_vec(message)?)
+            .map_err(|_| ClientError::UnexpectedMessage)?;
+        while let Some(frame) = frames.pop_next() {
+            let sealed = self.session.seal_frame(&frame)?;
+            self.sink.send(WsMessage::Binary(sealed.into())).await?;
+        }
+        Ok(())
     }
 
     /// The next message that is not a control frame.
@@ -409,7 +444,7 @@ pub fn generate_phone_keypair() -> (P256PrivateKey, Arc<PhoneKeys>) {
 
 /// Canonicalizes an `https://` or `wss://` endpoint URL for exact paired-origin equality checks.
 fn canonical_https_url(raw: &str) -> Result<String, ClientError> {
-    let parsed = Url::parse(raw).map_err(|_| ClientError::InvalidEndpoint(raw.to_owned()))?;
+    let parsed = Url::parse(raw).map_err(|_| ClientError::InvalidEndpoint)?;
     if !matches!(parsed.scheme(), "https" | "wss")
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
@@ -417,7 +452,7 @@ fn canonical_https_url(raw: &str) -> Result<String, ClientError> {
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        return Err(ClientError::InvalidEndpoint(raw.to_owned()));
+        return Err(ClientError::InvalidEndpoint);
     }
     let host = parsed.host_str().unwrap_or_default();
     let authority = match parsed.port() {
@@ -468,7 +503,7 @@ fn resolve_endpoint_against_pinned(
         if allow_loopback_override {
             return Ok(loopback);
         }
-        return Err(ClientError::InvalidEndpoint(raw.to_owned()));
+        return Err(ClientError::InvalidEndpoint);
     }
     let actual = canonical_https_url(raw)?;
     let expected = canonical_https_url(pinned_host_url)?;
@@ -583,7 +618,7 @@ impl StoredPhonePairing {
     }
 }
 
-pub(crate) fn webpki_tls_config(label: &str) -> Result<Arc<ClientConfig>, ClientError> {
+pub(crate) fn webpki_tls_config() -> Result<Arc<ClientConfig>, ClientError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // Reuse `ring` (same TLS provider as `byok-rust`'s `reqwest`) so mixed CryptoProviders never panic.
@@ -591,7 +626,7 @@ pub(crate) fn webpki_tls_config(label: &str) -> Result<Arc<ClientConfig>, Client
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|_| ClientError::InvalidEndpoint(label.to_owned()))?
+        .map_err(|_| ClientError::InvalidEndpoint)?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))
@@ -604,10 +639,10 @@ async fn post_json(target: &PairTarget, body: &str) -> Result<(u16, Vec<u8>), Cl
             send_post(tcp, &format!("127.0.0.1:{port}"), path, body).await
         }
         PairTarget::Https { host, port, path } => {
-            let connector = TlsConnector::from(webpki_tls_config(host)?);
+            let connector = TlsConnector::from(webpki_tls_config()?);
             let tcp = TcpStream::connect((host.as_str(), *port)).await?;
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| ClientError::InvalidEndpoint(host.clone()))?;
+            let server_name =
+                ServerName::try_from(host.clone()).map_err(|_| ClientError::InvalidEndpoint)?;
             let tls = connector.connect(server_name, tcp).await?;
             let host_header = if *port == 443 {
                 host.clone()

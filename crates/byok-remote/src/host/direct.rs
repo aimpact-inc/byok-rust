@@ -2,7 +2,7 @@
 //! paired already. The sessions are the same as on the other ways in.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use super::listener::{Surface, accept_loop};
 use super::service::SharedState;
-use crate::routes::{DirectRoute, ROUTES, RouteKind};
+use crate::routes::{DirectRoute, ROUTES, RouteKind, classify_direct_ip, is_direct_ip};
 
 /// Opt-in configuration for the desktop `LAN / Tailnet Direct` listener (default **OFF**).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,57 +27,21 @@ pub(crate) fn make_routes_frame(routes: &[DirectRoute]) -> Value {
     json!({ ROUTES: routes })
 }
 
-/// Classifies an interface IP into `Lan` (RFC1918), `Tailnet` (CGNAT `100.64.0.0/10`), or
-/// global unicast `Ipv6`. Loopback, link-local, unspecified, multicast, ULA, and public IPv4
-/// return `None`.
-pub fn classify_direct_ip(ip: IpAddr) -> Option<RouteKind> {
-    match ip {
-        IpAddr::V4(v4) => classify_ipv4(v4),
-        IpAddr::V6(v6) => classify_ipv6(v6),
-    }
-}
-
-fn classify_ipv4(v4: Ipv4Addr) -> Option<RouteKind> {
-    let [a, b, _, _] = v4.octets();
-    if a == 100 && (64..=127).contains(&b) {
-        return Some(RouteKind::Tailnet);
-    }
-    if a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) {
-        return Some(RouteKind::Lan);
-    }
-    None
-}
-
-fn classify_ipv6(v6: Ipv6Addr) -> Option<RouteKind> {
-    let segs = v6.segments();
-    // Global unicast `2000::/3`, excluding documentation range `2001:db8::/32`.
-    if (segs[0] & 0xe000) == 0x2000 && !(segs[0] == 0x2001 && segs[1] == 0x0db8) {
-        Some(RouteKind::Ipv6)
-    } else {
-        None
-    }
-}
-
 /// Parses a `manual_tailnet_addr` (`"ip:port"` or bare `"ip"` combined with `fallback_port`).
+/// `None` for an address that a phone would not try, see [`is_direct_ip`].
 pub fn parse_manual_tailnet_addr(raw: &str, fallback_port: u16) -> Option<SocketAddr> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        if sock.port() == 0 || sock.ip().is_unspecified() || sock.ip().is_multicast() {
-            return None;
-        }
-        return Some(sock);
+        return (sock.port() != 0 && is_direct_ip(sock.ip())).then_some(sock);
     }
     if fallback_port == 0 {
         return None;
     }
     let ip: IpAddr = trimmed.parse().ok()?;
-    if ip.is_unspecified() || ip.is_multicast() {
-        return None;
-    }
-    Some(SocketAddr::new(ip, fallback_port))
+    is_direct_ip(ip).then(|| SocketAddr::new(ip, fallback_port))
 }
 
 /// Discovers local RFC1918 LAN, Tailscale CGNAT `100.64.0.0/10`, global unicast IPv6, and optional
@@ -172,6 +136,8 @@ pub(crate) async fn start_lan_direct_listener(
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     #[test]

@@ -86,6 +86,7 @@
 | 61 | 已登记账号重登后无法确认身份或遇到重复身份时，直接清理已有账号会丢失本地记录和目录 | `packages/client/src/accounts/runtime-accounts.ts:160-178` | 重登前先持久化待核验标记，核验成功才允许再次执行，保留用户暂停选择。只有未登记的临时目录才走失败清理 | M5 区分新增和重登，验证超时后重启仍保留账号且不能派工 |
 | 62 | 手机的连接层直接 import 产品的方法清单和内容过滤，每个产品只能把整个目录复制过去再改 | `examples/desktop-bot-app/src/host/connect/mobile-remote.ts:35-41`、`:852`（`bc9c5c9c6`） | 连接层只认识 `PhoneBridge`，方法和过滤由产品实现，见 [ADR-0026](../adr/0026-remote-crates.md) | [byok-sdk#3499](https://github.com/aimpact-inc/byok-sdk/issues/3499) 定要不要成包；接口可以照用 |
 | 63 | 配对请求的正文没有自己的时限，靠 Node 默认的 5 分钟。显示二维码时，外人能用不发正文的请求一直占着连接 | 同目录 `mobile-listener.ts:206-230` | 正文和请求头一样最多等 10 秒，超时回 408 | 同样加时限 |
+| 64 | 还没有证明身份的连接没有数量上限，外人开很多不说话的连接就能用完进程的文件句柄 | 同目录 `mobile-listener.ts:435` 没有设 `maxConnections` | 每个监听最多 128 个还没有成为会话的连接，多的立刻关掉；关闭监听时一起断开 | 设 `maxConnections` |
 
 Bot 协作规则的改进在 [Bot 协作规则对照](2026-12-23-bot-rules.md) 里，这里不重复。
 

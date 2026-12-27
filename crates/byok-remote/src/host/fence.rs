@@ -13,6 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use byok_wire::direct_channel::{PhoneId, PhoneStatus};
 use byok_wire::hpke::P256PublicKey;
@@ -239,6 +240,9 @@ pub trait SessionRevokeHook: Send + Sync {
     fn on_revoked(&self, revoked_at_ms: u64);
 }
 
+/// A session needs less, see `STOP_SENDING_TIMEOUT` there. This is for a session that hangs.
+const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 type PendingRevokeHook = (watch::Sender<Option<u64>>, Arc<dyn SessionRevokeHook>);
 
 struct SessionEntry {
@@ -430,12 +434,13 @@ impl PhoneCommitCoordinator {
     }
 
     /// Linearizes desktop revocation of `phone_id`:
-    /// 1. Sets the memory fence immediately (prevents any new write from entering).
-    /// 2. Signals all active sessions' abort receivers immediately.
-    /// 3. Acquires the per-`PhoneId` critical section to drain any in-flight write commit.
-    /// 4. Durably persists `<root>/remote/revocations.json` (`0600`, temp + `sync_all` + rename).
-    /// 5. Invokes `on_after_persist` (e.g. deleting the row from the app's `HostStore`).
-    /// 6. Calls every registered [`SessionRevokeHook`] to wipe session keys and disconnect.
+    /// 1. Sets the memory fence and signals every session, so that no new write enters.
+    /// 2. Persists the ledger. This comes before the wait for a write that runs: an app that ends during
+    ///    the wait must not start again with the phone paired.
+    /// 3. Waits for that write.
+    /// 4. Invokes `on_after_persist` (e.g. deleting the row from the app's `HostStore`).
+    /// 5. Calls every registered [`SessionRevokeHook`] and waits until the sessions have let go of
+    ///    their registration, for at most [`SESSION_STOP_TIMEOUT`].
     pub async fn begin_revocation<F>(
         &self,
         store: &RevocationStore,
@@ -449,7 +454,6 @@ impl PhoneCommitCoordinator {
     {
         let gate = self.gate_for(phone_id);
 
-        // Step 1: set memory fence and wake active session abort channels immediately.
         gate.revoked.store(true, Ordering::Release);
         {
             let mut ts = gate.revoked_at_ms.lock();
@@ -469,10 +473,6 @@ impl PhoneCommitCoordinator {
                 .collect()
         };
 
-        // Step 2: drain any already-entered critical section before persisting and returning.
-        let _guard = gate.critical.lock().await;
-
-        // Step 3: durable 0600 write outside snapshot backup directories.
         let store_clone = store.clone();
         let phone_id_owned = phone_id.to_owned();
         let record = tokio::task::spawn_blocking(move || {
@@ -488,13 +488,18 @@ impl PhoneCommitCoordinator {
             source: io::Error::other(err.to_string()),
         })??;
 
-        // Step 4: delete row from app store after durable ledger commit.
+        let _guard = gate.critical.lock().await;
         on_after_persist();
 
-        // Step 5: wipe live session keys and disconnect sockets.
-        for (_tx, hook) in hooks {
+        for (_, hook) in &hooks {
             hook.on_revoked(record.revoked_at_ms);
         }
+        let _ = tokio::time::timeout(SESSION_STOP_TIMEOUT, async {
+            for (abort, _) in &hooks {
+                abort.closed().await;
+            }
+        })
+        .await;
 
         Ok(record)
     }

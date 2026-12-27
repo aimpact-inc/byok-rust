@@ -5053,7 +5053,7 @@ byok-remote	byok_remote::AdmittedCall::access	field	access	pub byok_remote::Admi
 byok-remote	byok_remote::AdmittedCall::run	field	run	pub byok_remote::AdmittedCall::run: core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = byok_remote::ForPhone> + core::marker::Send)>>	all	-
 byok-remote	byok_remote::ClientError	enum	ClientError	pub enum byok_remote::ClientError	all	-
 byok-remote	byok_remote::ClientError::Closed	variant	Closed	pub byok_remote::ClientError::Closed	all	-
-byok-remote	byok_remote::ClientError::InvalidEndpoint	variant	InvalidEndpoint	pub byok_remote::ClientError::InvalidEndpoint(alloc::string::String)	all	-
+byok-remote	byok_remote::ClientError::InvalidEndpoint	variant	InvalidEndpoint	pub byok_remote::ClientError::InvalidEndpoint	all	-
 byok-remote	byok_remote::ClientError::Io	variant	Io	pub byok_remote::ClientError::Io(core::io::error::Error)	all	-
 byok-remote	byok_remote::ClientError::Json	variant	Json	pub byok_remote::ClientError::Json(serde_json::error::Error)	all	-
 byok-remote	byok_remote::ClientError::OriginMismatch	variant	OriginMismatch	pub byok_remote::ClientError::OriginMismatch	all	-
@@ -5109,11 +5109,11 @@ byok-remote	byok_remote::ListenerConfig::head_timeout	field	head_timeout	pub byo
 byok-remote	byok_remote::ListenerConfig::host_metadata	field	host_metadata	pub byok_remote::ListenerConfig::host_metadata: serde_json::map::Map<alloc::string::String, serde_json::value::Value>	all	-
 byok-remote	byok_remote::ListenerConfig::limiters	field	limiters	pub byok_remote::ListenerConfig::limiters: byok_remote::MobileAdmissionLimiterOptions	all	-
 byok-remote	byok_remote::ListenerConfig::max_frames_per_key	field	max_frames_per_key	pub byok_remote::ListenerConfig::max_frames_per_key: u32	all	-
-byok-remote	byok_remote::ListenerConfig::max_handshake_ws_bytes	field	max_handshake_ws_bytes	pub byok_remote::ListenerConfig::max_handshake_ws_bytes: usize	all	-
 byok-remote	byok_remote::ListenerConfig::max_head_bytes	field	max_head_bytes	pub byok_remote::ListenerConfig::max_head_bytes: usize	all	-
 byok-remote	byok_remote::ListenerConfig::max_pair_body_bytes	field	max_pair_body_bytes	pub byok_remote::ListenerConfig::max_pair_body_bytes: usize	all	-
 byok-remote	byok_remote::ListenerConfig::max_pending_ws	field	max_pending_ws	pub byok_remote::ListenerConfig::max_pending_ws: usize	all	-
 byok-remote	byok_remote::ListenerConfig::max_total_ws	field	max_total_ws	pub byok_remote::ListenerConfig::max_total_ws: usize	all	-
+byok-remote	byok_remote::ListenerConfig::max_ws_message_bytes	field	max_ws_message_bytes	pub byok_remote::ListenerConfig::max_ws_message_bytes: usize	all	-
 byok-remote	byok_remote::ListenerConfig::now	field	now	pub byok_remote::ListenerConfig::now: alloc::sync::Arc<(dyn core::ops::function::Fn() -> u64 + core::marker::Send + core::marker::Sync)>	all	-
 byok-remote	byok_remote::ListenerConfig::pairing_ttl_ms	field	pairing_ttl_ms	pub byok_remote::ListenerConfig::pairing_ttl_ms: u64	all	-
 byok-remote	byok_remote::ListenerConfig::port	field	port	pub byok_remote::ListenerConfig::port: core::option::Option<u16>	all	-
@@ -5147,7 +5147,7 @@ byok-remote	byok_remote::MobileRemoteService::event_sender	method	event_sender	p
 byok-remote	byok_remote::MobileRemoteService::has_active_pairing	method	has_active_pairing	pub fn byok_remote::MobileRemoteService::has_active_pairing(&self) -> bool	all	-
 byok-remote	byok_remote::MobileRemoteService::host_keys	method	host_keys	pub fn byok_remote::MobileRemoteService::host_keys(&self) -> &alloc::sync::Arc<byok_wire::direct_channel::keys::HostKeys>	all	-
 byok-remote	byok_remote::MobileRemoteService::lan_direct_routes	method	lan_direct_routes	pub fn byok_remote::MobileRemoteService::lan_direct_routes(&self) -> alloc::vec::Vec<byok_remote::DirectRoute>	all	-
-byok-remote	byok_remote::MobileRemoteService::new	method	new	pub fn byok_remote::MobileRemoteService::new(impl core::convert::Into<std::path::PathBuf>, alloc::sync::Arc<byok_wire::direct_channel::keys::HostKeys>, alloc::sync::Arc<dyn byok_remote::PairedPhoneStore>, alloc::sync::Arc<dyn byok_remote::PhoneBridge>, byok_remote::ListenerConfig) -> core::result::Result<Self, byok_remote::ListenerError>	all	-
+byok-remote	byok_remote::MobileRemoteService::new	method	new	pub fn byok_remote::MobileRemoteService::new(impl core::convert::Into<std::path::PathBuf>, alloc::sync::Arc<byok_wire::direct_channel::keys::HostKeys>, byok_remote::RevocationStore, alloc::sync::Arc<dyn byok_remote::PairedPhoneStore>, alloc::sync::Arc<dyn byok_remote::PhoneBridge>, byok_remote::ListenerConfig) -> Self	all	-
 byok-remote	byok_remote::MobileRemoteService::push_direct_routes	method	push_direct_routes	pub fn byok_remote::MobileRemoteService::push_direct_routes(&self, alloc::vec::Vec<byok_remote::DirectRoute>)	all	-
 byok-remote	byok_remote::MobileRemoteService::relay_state	method	relay_state	pub fn byok_remote::MobileRemoteService::relay_state(&self) -> byok_remote::RelayConnectionState	all	-
 byok-remote	byok_remote::MobileRemoteService::resume_relay	method	resume_relay	pub fn byok_remote::MobileRemoteService::resume_relay(&self) -> core::result::Result<(), byok_remote::ListenerError>	all	-
@@ -5246,7 +5246,7 @@ byok-remote	byok_remote::RelayConnectionState::Superseded	variant	Superseded	pub
 byok-remote	byok_remote::RelayError	enum	RelayError	pub enum byok_remote::RelayError	all	-
 byok-remote	byok_remote::RelayError::Auth	variant	Auth	pub byok_remote::RelayError::Auth(byok_relay_wire::auth::AuthError)	all	-
 byok-remote	byok_remote::RelayError::InvalidInstanceId	variant	InvalidInstanceId	pub byok_remote::RelayError::InvalidInstanceId	all	-
-byok-remote	byok_remote::RelayError::InvalidUrl	variant	InvalidUrl	pub byok_remote::RelayError::InvalidUrl(alloc::string::String)	all	-
+byok-remote	byok_remote::RelayError::InvalidUrl	variant	InvalidUrl	pub byok_remote::RelayError::InvalidUrl	all	-
 byok-remote	byok_remote::RelayError::SigningKeyMismatch	variant	SigningKeyMismatch	pub byok_remote::RelayError::SigningKeyMismatch	all	-
 byok-remote	byok_remote::RemoteEndpoint	enum	RemoteEndpoint	pub enum byok_remote::RemoteEndpoint	all	-
 byok-remote	byok_remote::RemoteEndpoint::LoopbackRelay	variant	LoopbackRelay	pub byok_remote::RemoteEndpoint::LoopbackRelay	all	-

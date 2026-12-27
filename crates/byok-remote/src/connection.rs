@@ -17,7 +17,7 @@ use crate::client::{
     ClientError, PhoneClient, PhoneInbound, RemoteEndpoint, WsSink, WsStream, member, rpc_request,
 };
 use crate::framing::MOBILE_REMOTE_WS_PATH;
-use crate::routes::{DirectRoute, RouteKind, parse_routes_frame};
+use crate::routes::{DirectRoute, RouteKind, is_direct_ip, parse_routes_frame};
 use crate::scheduler::{
     ChunkReassembler, DualPriorityScheduler, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT,
     HeartbeatTracker, Reassembled, make_pong_frame, parse_ping_frame, parse_pong_frame,
@@ -73,6 +73,9 @@ pub struct PhoneConnection {
 
 impl PhoneConnection {
     /// Sends one encrypted RPC request and awaits its matching `rpc_result` frame.
+    ///
+    /// The product decides how long a call may take, so this has no timeout. Dropping it is safe, but the
+    /// host may still do the call.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -91,6 +94,9 @@ impl PhoneConnection {
     }
 
     /// Subscribes to live transport route swaps (`TunnelOrRelay` <-> `TailnetDirect`/`LanDirect`).
+    ///
+    /// Around a swap an event can arrive twice or not at all, because each way has its own order. An app
+    /// reads the state again after one.
     pub fn subscribe_route(&self) -> watch::Receiver<ActiveTransportRoute> {
         self.route_rx.clone()
     }
@@ -229,11 +235,15 @@ impl ManagedTransport {
         }
     }
 
+    /// Says goodbye if the peer still takes it.
     async fn close(mut self) {
         self.session.close();
-        if let Some(mut sink) = self.slot.take().await {
-            let _ = sink.close().await;
-        }
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            if let Some(mut sink) = self.slot.take().await {
+                let _ = sink.close().await;
+            }
+        })
+        .await;
     }
 }
 
@@ -250,6 +260,9 @@ enum End {
     Revoked(u64),
 }
 
+/// For the goodbye of one way when the connection ends.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
 type Direct = (ActiveTransportRoute, ManagedTransport);
 type Reply = oneshot::Sender<Result<Value, ClientError>>;
 
@@ -258,7 +271,7 @@ struct Actor {
     primary: Option<ManagedTransport>,
     direct: Option<Direct>,
     /// A direct route that waits until no call is on its way.
-    ready: Option<Direct>,
+    ready: Option<(Direct, Instant)>,
     probe: Option<JoinHandle<Option<(ActiveTransportRoute, PhoneClient)>>>,
     routes: Vec<DirectRoute>,
     probed: bool,
@@ -278,13 +291,7 @@ impl Actor {
         if let Some(probe) = self.probe.take() {
             probe.abort();
         }
-        let direct = [self.ready.take(), self.direct.take()];
-        for transport in direct.into_iter().flatten().map(|(_, transport)| transport) {
-            transport.close().await;
-        }
-        if let Some(primary) = self.primary.take() {
-            primary.close().await;
-        }
+        // The app hears of the end before the sockets close: a dead link takes its time.
         for (_, (_, reply)) in self.inflight.drain() {
             let _ = reply.send(Err(match end {
                 End::Closed => ClientError::Closed,
@@ -296,6 +303,14 @@ impl Actor {
             End::Closed => PhoneInbound::Closed,
             End::Revoked(revoked_at_ms) => PhoneInbound::Revoked { revoked_at_ms },
         });
+        let ready = self.ready.take().map(|(direct, _)| direct);
+        let direct = [ready, self.direct.take()].into_iter().flatten();
+        for transport in direct
+            .map(|(_, transport)| transport)
+            .chain(self.primary.take())
+        {
+            transport.close().await;
+        }
     }
 
     async fn serve(&mut self, commands: &mut mpsc::UnboundedReceiver<ActorCommand>) -> End {
@@ -306,18 +321,23 @@ impl Actor {
                 return End::Closed;
             }
             // Calls move to another route only between two calls, so no call runs twice.
+            self.inflight.retain(|_, (_, reply)| !reply.is_closed());
             if self.inflight.is_empty() && self.direct.is_none() {
                 match self.ready.take() {
-                    Some(direct) => self.switch_to(direct),
+                    // Nobody answered its heartbeats, so the host may have closed it.
+                    Some((_, since)) if since.elapsed() >= self.options.heartbeat_timeout => {
+                        self.probed = false;
+                    }
+                    Some((direct, _)) => self.switch_to(direct),
                     None => self.start_probe(),
                 }
             }
             if self.primary.as_mut().is_some_and(|t| !t.flush()) {
-                self.lose(TransportId::Primary).await;
+                self.lose(TransportId::Primary);
                 continue;
             }
             if self.direct.as_mut().is_some_and(|(_, t)| !t.flush()) {
-                self.lose(TransportId::Direct).await;
+                self.lose(TransportId::Direct);
                 continue;
             }
 
@@ -338,10 +358,10 @@ impl Actor {
                 () = tokio::time::sleep_until(deadline.into()) => {
                     let now = Instant::now();
                     if self.direct.as_mut().is_some_and(|(_, t)| !t.beat(now)) {
-                        self.lose(TransportId::Direct).await;
+                        self.lose(TransportId::Direct);
                     }
                     if self.primary.as_mut().is_some_and(|t| !t.beat(now)) {
-                        self.lose(TransportId::Primary).await;
+                        self.lose(TransportId::Primary);
                     }
                 }
                 probed = async {
@@ -352,7 +372,8 @@ impl Actor {
                 } => {
                     self.probe = None;
                     if let Ok(Some((route, client))) = probed {
-                        self.ready = Some((route, ManagedTransport::new(client, &self.options)));
+                        let direct = (route, ManagedTransport::new(client, &self.options));
+                        self.ready = Some((direct, Instant::now()));
                     }
                 }
                 event = async {
@@ -446,7 +467,7 @@ impl Actor {
         match received {
             Received::Nothing => {}
             Received::Revoked(revoked_at_ms) => return Some(End::Revoked(revoked_at_ms)),
-            Received::Broken => self.lose(id).await,
+            Received::Broken => self.lose(id),
             Received::Routes(routes) => {
                 if self.routes != routes {
                     self.routes = routes;
@@ -472,14 +493,15 @@ impl Actor {
                         let _ = self.inbound.send(event);
                     }
                 }
-                _ => self.lose(id).await,
+                _ => self.lose(id),
             },
         }
         None
     }
 
-    /// Ends one way and the calls on it. The other way goes on.
-    async fn lose(&mut self, id: TransportId) {
+    /// Ends one way and the calls on it. The other way goes on at once: nothing waits for a socket that
+    /// is broken.
+    fn lose(&mut self, id: TransportId) {
         let transport = match id {
             TransportId::Primary => self.primary.take(),
             TransportId::Direct => {
@@ -490,8 +512,8 @@ impl Actor {
         for (_, (_, reply)) in self.inflight.extract_if(|_, (owner, _)| *owner == id) {
             let _ = reply.send(Err(ClientError::Closed));
         }
-        if let Some(transport) = transport {
-            transport.close().await;
+        if let Some(mut transport) = transport {
+            transport.session.close();
         }
     }
 }
@@ -508,11 +530,8 @@ async fn probe_direct_candidates(
         let Ok(sock) = route.addr.parse::<SocketAddr>() else {
             continue;
         };
-        if sock.port() == 0
-            || sock.ip().is_unspecified()
-            || sock.ip().is_multicast()
-            || (sock.ip().is_loopback() && !allow_loopback_direct)
-        {
+        let ip = sock.ip().to_canonical();
+        if sock.port() == 0 || !(is_direct_ip(ip) || (ip.is_loopback() && allow_loopback_direct)) {
             continue;
         }
         let ws_url = format!("ws://{sock}{MOBILE_REMOTE_WS_PATH}");

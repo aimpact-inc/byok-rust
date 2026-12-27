@@ -5,7 +5,7 @@ mod support;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use byok_remote::{
@@ -13,18 +13,18 @@ use byok_remote::{
     HostKeyMaterial, InMemoryPhoneStore, LanDirectConfig, ListenerConfig, ListenerError,
     MOBILE_REMOTE_PAIR_PATH, MOBILE_REMOTE_WS_PATH, MobileAdmissionLimiterOptions,
     MobileRemoteService, PairedPhoneStore, PhoneBridge, PhoneClient, PhoneCommitCoordinator,
-    PhoneConnectionOptions, PhoneInbound, PhoneRevokedError, PhoneStoreError, RemoteEndpoint,
-    RevocationStore, RouteKind, SessionRevokeHook, StoredPhonePairing, TokenBucketConfig,
-    connect_managed, connect_managed_with_options, generate_phone_keypair, now_unix_ms,
-    pair_with_host, phones_path, resolve_paired_endpoint, resolve_pairing_endpoint,
+    PhoneConnection, PhoneConnectionOptions, PhoneInbound, PhoneRevokedError, PhoneStoreError,
+    RemoteEndpoint, RevocationStore, RouteKind, SessionRevokeHook, StoredPhonePairing,
+    TokenBucketConfig, connect_managed, connect_managed_with_options, generate_phone_keypair,
+    now_unix_ms, pair_with_host, phones_path, resolve_paired_endpoint, resolve_pairing_endpoint,
     revocations_path,
 };
 use byok_wire::direct_channel::{PairingSecret, PhoneKeys, PhoneStatus, QrPayload};
 use byok_wire::hpke::P256PublicKey;
 use serde_json::{Value, json};
-use support::{Host, Product, host, host_keys, host_with, pair, soon};
+use support::{Host, Product, SlowStore, host, host_keys, host_with, pair, soon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Barrier;
 
 fn new_phone_keys() -> Arc<PhoneKeys> {
@@ -111,6 +111,12 @@ async fn fence_linearizes_write_before_revoke_and_rejects_after() {
     });
 
     entered.wait().await;
+    // This write already waits for the first when the revocation comes.
+    let waiting = tokio::spawn({
+        let (coord, phone_id) = (coord.clone(), phone_id.clone());
+        async move { coord.run_write_sync(&phone_id, || ()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
     let c2 = coord.clone();
     let s2 = store.clone();
     let pid2 = phone_id.clone();
@@ -145,6 +151,7 @@ async fn fence_linearizes_write_before_revoke_and_rejects_after() {
 
     release.wait().await;
     assert_eq!(write_task.await.unwrap(), Ok("committed"));
+    assert_eq!(waiting.await.unwrap(), Err(PhoneRevokedError));
     let rec = revoke_task.await.unwrap();
     assert_eq!(rec.phone_id, phone_id);
     assert!(hook.wiped.load(Ordering::SeqCst));
@@ -266,11 +273,11 @@ async fn snapshot_restore_does_not_resurrect_revoked_phone() {
     let svc = MobileRemoteService::new(
         root.path(),
         Arc::clone(&host_keys),
+        RevocationStore::open(root.path()).unwrap(),
         Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
         Arc::new(Product::default()),
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
     let addr = svc.enable().await.unwrap();
     let pairing = svc.start_pairing("https://example.ts.net").unwrap();
     let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
@@ -298,11 +305,11 @@ async fn snapshot_restore_does_not_resurrect_revoked_phone() {
     let restarted = MobileRemoteService::new(
         root.path(),
         host_keys,
+        RevocationStore::open(root.path()).unwrap(),
         Arc::clone(&restored_store) as Arc<dyn PairedPhoneStore>,
         Arc::new(Product::default()),
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
 
     // Startup MUST prune the resurrected row and fence the phone.
     assert!(restored_store.list().is_empty());
@@ -432,6 +439,32 @@ async fn http_framing_smuggling_and_bad_upgrades_rejected() {
             "HTTP/1.1 400",
         ),
         (
+            "header_name_outside_ascii",
+            format!(
+                "GET {MOBILE_REMOTE_WS_PATH} HTTP/1.1\r\nHost: x\r\naaaaaaaaa\u{e9}: 1\r\n\r\n"
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
+            "bare_lf",
+            format!("GET {MOBILE_REMOTE_WS_PATH} HTTP/1.1\r\nHost: x\nX-Hidden: 1\r\n\r\n"),
+            "HTTP/1.1 400",
+        ),
+        (
+            "te_in_http_1_0",
+            format!(
+                "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
+            "data_before_the_upgrade",
+            format!(
+                "GET {MOBILE_REMOTE_WS_PATH} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nearly"
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
             "cookie_forbidden",
             format!(
                 "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\nCookie: sid=abc\r\nContent-Length: 0\r\n\r\n"
@@ -481,9 +514,28 @@ async fn http_framing_smuggling_and_bad_upgrades_rejected() {
     }
 }
 
+/// `usize::from_str_radix` takes a sign, and a tunnel may read the same line in another way.
+#[tokio::test]
+async fn a_chunk_size_has_only_hex_digits() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = host(dir.path()).service;
+    let port = svc.enable().await.unwrap().port();
+    svc.start_pairing("https://tunnel.example").unwrap();
+    for (size, status) in [("2", 403), ("+2", 400), (" 2", 400), ("", 400)] {
+        let request = format!(
+            "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\n{{}}\r\n0\r\n\r\n"
+        );
+        let answer = raw_http_send(port, &request).await;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{size:?}: {answer}"
+        );
+    }
+}
+
 /// The route is open to everybody on the internet while a QR code is shown.
 #[tokio::test]
-async fn a_pairing_request_without_its_body_loses_the_connection() {
+async fn a_request_that_does_not_end_loses_the_connection() {
     let dir = tempfile::tempdir().unwrap();
     let config = ListenerConfig {
         head_timeout: Duration::from_millis(200),
@@ -493,13 +545,15 @@ async fn a_pairing_request_without_its_body_loses_the_connection() {
     let addr = svc.enable().await.unwrap();
     svc.start_pairing("https://tunnel.example").unwrap();
 
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    let head =
-        format!("POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n");
-    stream.write_all(head.as_bytes()).await.unwrap();
-    let mut answer = String::new();
-    soon(stream.read_to_string(&mut answer)).await.unwrap();
-    assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+    let head = format!("POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\n");
+    let without_body = format!("{head}Content-Length: 10\r\n\r\n");
+    for request in [head, without_body] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        soon(stream.read_to_string(&mut answer)).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+    }
     assert!(svc.has_active_pairing());
 }
 
@@ -517,11 +571,11 @@ async fn encrypted_ws_round_trip_push_and_revocation_notice() {
     let svc = MobileRemoteService::new(
         dir.path(),
         host_keys(),
+        RevocationStore::open(dir.path()).unwrap(),
         Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
         Arc::clone(&bridge) as Arc<dyn PhoneBridge>,
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
     let addr = svc.enable().await.unwrap();
     let endpoint = RemoteEndpoint::LoopbackWs { port: addr.port() };
 
@@ -604,11 +658,11 @@ async fn pair_with_host_decodes_chunked_response_without_waiting_for_eof() {
     let svc = MobileRemoteService::new(
         dir.path(),
         host_keys(),
+        RevocationStore::open(dir.path()).unwrap(),
         Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
         Arc::clone(&bridge) as Arc<dyn PhoneBridge>,
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
     let host_addr = svc.enable().await.unwrap();
     let pairing = svc.start_pairing("https://chunked-tunnel.example").unwrap();
     let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
@@ -738,7 +792,7 @@ fn origin_gate_and_stored_pairing_round_trip() {
     // Cleartext loopback allowed ONLY when `allow_loopback_override` is true.
     assert!(matches!(
         resolve_pairing_endpoint("http://127.0.0.1:48210", &qr, false),
-        Err(ClientError::InvalidEndpoint(_))
+        Err(ClientError::InvalidEndpoint)
     ));
     assert_eq!(
         resolve_pairing_endpoint("http://127.0.0.1:48210", &qr, true).unwrap(),
@@ -747,7 +801,7 @@ fn origin_gate_and_stored_pairing_round_trip() {
     // LAN IP rejected even when loopback override is enabled.
     assert!(matches!(
         resolve_pairing_endpoint("http://192.168.1.10:48210", &qr, true),
-        Err(ClientError::InvalidEndpoint(_))
+        Err(ClientError::InvalidEndpoint)
     ));
 
     // StoredPhonePairing round-trip preserves signing identity and loopback override.
@@ -799,11 +853,11 @@ async fn managed_connection_multiplexes_call_and_revocation_without_deadlock() {
     let svc = MobileRemoteService::new(
         dir.path(),
         host_keys(),
+        RevocationStore::open(dir.path()).unwrap(),
         Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
         Arc::clone(&bridge) as Arc<dyn PhoneBridge>,
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
     let addr = svc.enable().await.unwrap();
     let pairing = svc.start_pairing("https://managed.example").unwrap();
     let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
@@ -857,11 +911,11 @@ async fn file_phone_store_and_host_keys_survive_service_restart() {
     let svc = MobileRemoteService::new(
         dir.path(),
         Arc::clone(&host_keys),
+        revocations.clone(),
         Arc::clone(&phone_store) as Arc<dyn PairedPhoneStore>,
         Arc::clone(&bridge) as Arc<dyn PhoneBridge>,
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
     let addr = svc.enable().await.unwrap();
     let pairing = svc.start_pairing("https://persist.example").unwrap();
     let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
@@ -943,11 +997,11 @@ async fn file_phone_store_and_host_keys_survive_service_restart() {
     let svc2 = MobileRemoteService::new(
         dir.path(),
         restored_keys,
+        revocations2.clone(),
         Arc::clone(&phone_store2) as Arc<dyn PairedPhoneStore>,
         Arc::clone(&bridge) as Arc<dyn PhoneBridge>,
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
     assert_eq!(svc2.host_keys().identity().id(), expected_host_key_id);
     let addr2 = svc2.enable().await.unwrap();
     let endpoint2 = RemoteEndpoint::LoopbackWs { port: addr2.port() };
@@ -973,11 +1027,11 @@ async fn file_phone_store_revocation_dominates_across_restart() {
     let svc = MobileRemoteService::new(
         dir.path(),
         Arc::clone(&host_keys),
+        revocations.clone(),
         Arc::clone(&phone_store) as Arc<dyn PairedPhoneStore>,
         Arc::clone(&bridge) as Arc<dyn PhoneBridge>,
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
     let addr = svc.enable().await.unwrap();
     let pairing = svc.start_pairing("https://revoke-persist.example").unwrap();
     let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
@@ -996,17 +1050,13 @@ async fn file_phone_store_revocation_dominates_across_restart() {
     assert!(phone_store.get(&phone_id).is_none());
 
     // Inserting a revoked phone into FilePhoneStore via the shared ledger fails closed.
-    let live_revocations = RevocationStore::open(dir.path()).unwrap();
-    let guarded_store = FilePhoneStore::open(dir.path(), &live_revocations).unwrap();
-    let insert_err = guarded_store.insert(stale_record).unwrap_err();
+    let insert_err = phone_store.insert(stale_record).unwrap_err();
     assert!(insert_err.contains("revoked"));
 
     svc.disable().await;
     drop(svc);
     drop(phone_store);
     drop(revocations);
-    drop(guarded_store);
-    drop(live_revocations);
 
     // Roll back stale phones.json snapshot onto disk.
     std::fs::write(phones_path(dir.path()), &stale_snapshot).unwrap();
@@ -1023,11 +1073,11 @@ async fn file_phone_store_revocation_dominates_across_restart() {
     let svc2 = MobileRemoteService::new(
         dir.path(),
         host_keys2,
+        revocations2.clone(),
         Arc::clone(&phone_store2) as Arc<dyn PairedPhoneStore>,
         Arc::clone(&bridge) as Arc<dyn PhoneBridge>,
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
     let addr2 = svc2.enable().await.unwrap();
     let endpoint2 = RemoteEndpoint::LoopbackWs { port: addr2.port() };
     let err = PhoneClient::connect(&endpoint2, &paired, Arc::clone(&phone_keys), false)
@@ -1211,6 +1261,42 @@ fn host_key_material_validation_and_redacted_debug() {
     assert!(!dbg.contains(&hex_encode_bytes(&raw[32..40])));
 }
 
+/// Less than one answer to `thread.report`, and much more than a few heartbeats.
+const REPORT_BYTES: usize = 20_000;
+
+/// Forwards to the port, and counts the bytes on their way to the phone.
+async fn counting_tunnel(to: u16) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let carried = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&carried);
+    tokio::spawn(async move {
+        while let Ok((phone, _)) = listener.accept().await {
+            let host = TcpStream::connect((Ipv4Addr::LOCALHOST, to)).await.unwrap();
+            let (mut from_phone, mut to_phone) = phone.into_split();
+            let (mut from_host, mut to_host) = host.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_phone, &mut to_host).await });
+            let count = Arc::clone(&count);
+            tokio::spawn(async move {
+                let mut part = [0; 4096];
+                while let Ok(read @ 1..) = from_host.read(&mut part).await {
+                    count.fetch_add(read, Ordering::SeqCst);
+                    to_phone.write_all(&part[..read]).await.unwrap();
+                }
+            });
+        }
+    });
+    (port, carried)
+}
+
+/// How much of a large answer came through the tunnel.
+async fn report_through(connection: &PhoneConnection, carried: &AtomicUsize) -> usize {
+    let before = carried.load(Ordering::SeqCst);
+    let report = soon(connection.call("thread.report", json!({}))).await;
+    assert_eq!(report.unwrap()["ok"], true);
+    carried.load(Ordering::SeqCst) - before
+}
+
 #[tokio::test]
 async fn a_direct_route_takes_the_calls_between_two_of_them_and_gives_them_back() {
     // Default OFF.
@@ -1222,11 +1308,11 @@ async fn a_direct_route_takes_the_calls_between_two_of_them_and_gives_them_back(
     let svc = MobileRemoteService::new(
         dir.path(),
         host_keys,
+        RevocationStore::open(dir.path()).unwrap(),
         Arc::new(InMemoryPhoneStore::new()),
         Arc::clone(&bridge) as Arc<dyn PhoneBridge>,
         ListenerConfig::default(),
-    )
-    .unwrap();
+    );
 
     let tunnel_addr = svc.enable().await.unwrap();
     assert!(svc.lan_direct_routes().is_empty());
@@ -1247,7 +1333,10 @@ async fn a_direct_route_takes_the_calls_between_two_of_them_and_gives_them_back(
             .any(|r| r.addr == "100.64.10.20:49152" && r.kind == RouteKind::Tailnet)
     );
 
-    // Direct listener MUST reject `/remote/v1/pair` with `404` (WS-only).
+    let pairing = svc.start_pairing("https://tunnel.example").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    // Direct listener MUST reject `/remote/v1/pair` with `404` (WS-only), also while a QR code
+    // is shown.
     let mut sock = TcpStream::connect((Ipv4Addr::LOCALHOST, direct_addr.port()))
         .await
         .unwrap();
@@ -1261,8 +1350,6 @@ async fn a_direct_route_takes_the_calls_between_two_of_them_and_gives_them_back(
     assert!(resp.starts_with("HTTP/1.1 404 "), "got: {resp}");
 
     // Pair over loopback tunnel and connect with fast heartbeat & loopback direct enabled.
-    let pairing = svc.start_pairing("https://tunnel.example").unwrap();
-    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
     let endpoint = RemoteEndpoint::LoopbackWs {
         port: tunnel_addr.port(),
     };
@@ -1273,8 +1360,9 @@ async fn a_direct_route_takes_the_calls_between_two_of_them_and_gives_them_back(
 
     // Clear routes first so initial route stays TunnelOrRelay.
     svc.push_direct_routes(Vec::new());
+    let (tunnel_port, carried) = counting_tunnel(tunnel_addr.port()).await;
     let (conn, _rx) = connect_managed_with_options(
-        &endpoint,
+        &RemoteEndpoint::LoopbackWs { port: tunnel_port },
         &paired,
         Arc::clone(&phone_keys),
         true,
@@ -1319,7 +1407,7 @@ async fn a_direct_route_takes_the_calls_between_two_of_them_and_gives_them_back(
     })
     .await
     .unwrap();
-    assert_eq!(conn.call("status", json!({})).await.unwrap()["ok"], true);
+    assert!(report_through(&conn, &carried).await < REPORT_BYTES);
 
     // Drop Direct listener -> seamless fallback to TunnelOrRelay; RPCs continue working.
     svc.disable_lan_direct().await;
@@ -1330,7 +1418,7 @@ async fn a_direct_route_takes_the_calls_between_two_of_them_and_gives_them_back(
     })
     .await
     .unwrap();
-    assert_eq!(conn.call("status", json!({})).await.unwrap()["ok"], true);
+    assert!(report_through(&conn, &carried).await >= REPORT_BYTES);
 
     // Also verify LAN route maps to ActiveTransportRoute::LanDirect.
     let lan_addr = svc
@@ -1388,10 +1476,18 @@ async fn revocation_waits_for_a_write_that_runs_and_not_for_a_read() {
         });
         let early = tokio::time::timeout(Duration::from_millis(300), &mut revoking).await;
         assert_eq!(early.is_err(), waits, "{method}");
+        // An app that ends now must not start again with the phone paired.
+        let on_disk = RevocationStore::open(dir.path()).unwrap();
+        assert!(on_disk.is_revoked(&id), "{method}");
         release.notify_one();
-        if early.is_err() {
-            soon(revoking).await.unwrap().unwrap();
-            assert_eq!(product.written.lock().len(), 1);
+        match early {
+            Ok(revoked) => {
+                revoked.unwrap().unwrap();
+            }
+            Err(_) => {
+                soon(revoking).await.unwrap().unwrap();
+                assert_eq!(product.written.lock().len(), 1);
+            }
         }
         // Even the result of a call that ran is no longer for this phone.
         assert!(soon(call).await.unwrap().is_err(), "{method}");
@@ -1427,15 +1523,15 @@ fn a_relay_room_is_an_endpoint_only_for_its_own_host() {
             &qr,
             false
         ),
-        Err(ClientError::InvalidEndpoint(_))
+        Err(ClientError::InvalidEndpoint)
     ));
     assert!(matches!(
         resolve_pairing_endpoint("http://127.0.0.1:8787/relay/v1/room/wrong", &qr, true),
-        Err(ClientError::InvalidEndpoint(_))
+        Err(ClientError::InvalidEndpoint)
     ));
     assert!(matches!(
         resolve_pairing_endpoint("http://192.168.1.5:8787/relay/v1/room/wrong", &qr, true),
-        Err(ClientError::InvalidEndpoint(_))
+        Err(ClientError::InvalidEndpoint)
     ));
     let loopback_qr_url = format!("http://127.0.0.1:8787/relay/v1/room/{host_key_id}");
     assert!(
@@ -1447,4 +1543,289 @@ fn a_relay_room_is_an_endpoint_only_for_its_own_host() {
         .is_err(),
         "the QR URIs must remain strictly HTTPS"
     );
+}
+
+/// The first write of a phone runs and the second waits for it.
+#[tokio::test]
+async fn a_write_that_waits_never_runs_after_revocation_or_disable() {
+    for revoke in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let Host {
+            service, product, ..
+        } = host(dir.path());
+        let port = service.enable().await.unwrap().port();
+        let endpoint = RemoteEndpoint::LoopbackWs { port };
+        let phone = pair(&service, &endpoint).await;
+        let (connection, _inbound) =
+            connect_managed(&endpoint, &phone.paired, Arc::clone(&phone.keys), true)
+                .await
+                .unwrap();
+        let (entered, release) = product.hold_next_call();
+        let calls: Vec<_> = (1..=2)
+            .map(|n| {
+                let connection = connection.clone();
+                tokio::spawn(async move { connection.call("thread.send", json!({ "n": n })).await })
+            })
+            .collect();
+        soon(entered.notified()).await;
+        soon(async {
+            while product.calls.lock().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        let id = phone.keys.id().to_string();
+        if revoke {
+            let let_it_end = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                release.notify_one();
+            };
+            soon(async { tokio::join!(service.revoke_phone(&id), let_it_end) })
+                .await
+                .0
+                .unwrap();
+        } else {
+            soon(service.disable()).await;
+            release.notify_one();
+        }
+        for call in calls {
+            assert!(soon(call).await.unwrap().is_err());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let written: Vec<_> = product
+            .written
+            .lock()
+            .iter()
+            .map(|p| p["n"].clone())
+            .collect();
+        assert_eq!(written, [1], "revoke: {revoke}");
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_phone_that_reads_nothing_does_not_keep_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ListenerConfig {
+        max_total_ws: 1,
+        ..ListenerConfig::default()
+    };
+    let service = host_with(dir.path(), host_keys(), config).service;
+    let port = service.enable().await.unwrap().port();
+    let endpoint = RemoteEndpoint::LoopbackWs { port };
+    let first = pair(&service, &endpoint).await;
+    let second = pair(&service, &endpoint).await;
+    let mut deaf = PhoneClient::connect(&endpoint, &first.paired, Arc::clone(&first.keys), true)
+        .await
+        .unwrap();
+    // Asks for more than the sockets hold, and reads none of it.
+    for _ in 0..12 {
+        let call = deaf.call("large", json!({ "bytes": 1_900_000 }));
+        assert!(tokio::time::timeout(Duration::ZERO, call).await.is_err());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    soon(service.revoke_phone(&first.keys.id().to_string()))
+        .await
+        .unwrap();
+    // The place is free a moment after the last goodbye.
+    let mut client = soon(async {
+        loop {
+            let keys = Arc::clone(&second.keys);
+            match PhoneClient::connect(&endpoint, &second.paired, keys, true).await {
+                Ok(client) => break client,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await;
+    assert_eq!(client.call("status", json!({})).await.unwrap()["ok"], true);
+}
+
+#[tokio::test]
+async fn a_call_without_a_possible_answer_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = host(dir.path()).service;
+    let port = service.enable().await.unwrap().port();
+    let endpoint = RemoteEndpoint::LoopbackWs { port };
+    let phone = pair(&service, &endpoint).await;
+    for (method, params) in [
+        // An answer is at most 2 MiB.
+        ("large", json!({ "bytes": 2 * 1024 * 1024 + 1 })),
+        ("status", json!({ "panic": true })),
+        ("thread.send", json!({ "panic": true })),
+    ] {
+        let (connection, _inbound) =
+            connect_managed(&endpoint, &phone.paired, Arc::clone(&phone.keys), true)
+                .await
+                .unwrap();
+        let answer = soon(connection.call(method, params)).await;
+        assert!(matches!(answer, Err(ClientError::Closed)), "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_sends_large_requests_and_goes_on_after_a_call_it_gave_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let Host {
+        service, product, ..
+    } = host(dir.path());
+    let port = service.enable().await.unwrap().port();
+    let endpoint = RemoteEndpoint::LoopbackWs { port };
+    let phone = pair(&service, &endpoint).await;
+    let mut client = PhoneClient::connect(&endpoint, &phone.paired, Arc::clone(&phone.keys), true)
+        .await
+        .unwrap();
+    let text = "x".repeat(1_500_000);
+    let sent = soon(client.call("thread.send", json!({ "text": text }))).await;
+    assert_eq!(sent.unwrap()["ok"], true);
+    assert_eq!(product.written.lock()[0]["text"], text);
+
+    let (_entered, release) = product.hold_next_call();
+    let late = client.call("thread.send", json!({}));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), late)
+            .await
+            .is_err()
+    );
+    release.notify_one();
+    let next = soon(client.call("status", json!({}))).await.unwrap();
+    assert_eq!(next["result"]["state"], "running");
+
+    let (connection, _inbound) =
+        connect_managed(&endpoint, &phone.paired, Arc::clone(&phone.keys), true)
+            .await
+            .unwrap();
+    let sent = soon(connection.call("thread.send", json!({ "text": text }))).await;
+    assert_eq!(sent.unwrap()["ok"], true);
+}
+
+#[tokio::test]
+async fn the_direct_way_in_works_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = host(dir.path()).service;
+    let port = service.enable().await.unwrap().port();
+    let phone = pair(&service, &RemoteEndpoint::LoopbackWs { port }).await;
+    let direct = service
+        .enable_lan_direct(LanDirectConfig {
+            enabled: true,
+            ..LanDirectConfig::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    service.disable_loopback().await;
+    let endpoint = RemoteEndpoint::LoopbackWs {
+        port: direct.port(),
+    };
+    let mut client = PhoneClient::connect(&endpoint, &phone.paired, phone.keys, true)
+        .await
+        .unwrap();
+    assert_eq!(client.call("status", json!({})).await.unwrap()["ok"], true);
+}
+
+#[tokio::test]
+async fn disable_ends_the_qr_code_and_connections_that_ask_for_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = host(dir.path()).service;
+    let addr = service.enable().await.unwrap();
+    let pairing = service.start_pairing("https://tunnel.example").unwrap();
+    assert!(!format!("{:?}", service.view()).contains(&pairing.qr_uri));
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    service.disable_loopback().await;
+    // It is closed, well before the ten seconds that a request has.
+    let mut rest = Vec::new();
+    let _ = soon(silent.read_to_end(&mut rest)).await;
+    assert!(rest.is_empty());
+    service.enable().await.unwrap();
+    assert!(!service.has_active_pairing());
+}
+
+#[tokio::test]
+async fn a_qr_code_ends_after_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(now_unix_ms()));
+    let config = ListenerConfig {
+        now: {
+            let clock = Arc::clone(&clock);
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        },
+        ..ListenerConfig::default()
+    };
+    let service = host_with(dir.path(), host_keys(), config).service;
+    let port = service.enable().await.unwrap().port();
+    let pairing = service.start_pairing("https://tunnel.example").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    clock.store(pairing.expires_at_ms + 1, Ordering::SeqCst);
+    let endpoint = RemoteEndpoint::LoopbackWs { port };
+    let late = pair_with_host(&endpoint, &qr, &new_phone_keys(), "Late", now_unix_ms()).await;
+    assert!(
+        matches!(late, Err(ClientError::PairingHttpStatus { status: 404 })),
+        "{late:?}"
+    );
+    assert!(service.view().phones.is_empty());
+}
+
+fn slow_host(root: &std::path::Path) -> (MobileRemoteService, Arc<SlowStore>) {
+    let store = Arc::new(SlowStore::new(Duration::from_millis(100)));
+    let service = MobileRemoteService::new(
+        root,
+        host_keys(),
+        RevocationStore::open(root).unwrap(),
+        Arc::clone(&store) as Arc<dyn PairedPhoneStore>,
+        Arc::new(Product::default()),
+        ListenerConfig::default(),
+    );
+    (service, store)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_all_phones_that_scan_one_qr_code_one_pairs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, store) = slow_host(dir.path());
+    let port = service.enable().await.unwrap().port();
+    let endpoint = RemoteEndpoint::LoopbackWs { port };
+    let pairing = service.start_pairing("https://tunnel.example").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    let phones: Vec<_> = (0..5)
+        .map(|_| {
+            let (endpoint, qr) = (endpoint.clone(), qr.clone());
+            tokio::spawn(async move {
+                pair_with_host(&endpoint, &qr, &new_phone_keys(), "Phone", now_unix_ms()).await
+            })
+        })
+        .collect();
+    let mut paired = 0;
+    for phone in phones {
+        paired += usize::from(soon(phone).await.unwrap().is_ok());
+    }
+    assert_eq!(paired, 1);
+    assert_eq!(store.list().len(), 1);
+}
+
+/// A phone that is paired scans a new code at the moment the user revokes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pairing_does_not_bring_back_a_phone_that_is_being_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, store) = slow_host(dir.path());
+    let port = service.enable().await.unwrap().port();
+    let endpoint = RemoteEndpoint::LoopbackWs { port };
+    let phone = pair(&service, &endpoint).await;
+    soon(store.inserting.notified()).await;
+
+    let pairing = service.start_pairing("https://tunnel.example").unwrap();
+    let qr = QrPayload::decode(&pairing.qr_uri).unwrap();
+    let keys = Arc::clone(&phone.keys);
+    let again =
+        tokio::spawn(
+            async move { pair_with_host(&endpoint, &qr, &keys, "Again", now_unix_ms()).await },
+        );
+    soon(store.inserting.notified()).await;
+    soon(service.revoke_phone(&phone.keys.id().to_string()))
+        .await
+        .unwrap();
+    let _ = soon(again).await.unwrap();
+    assert!(store.list().is_empty());
 }

@@ -9,6 +9,8 @@ pub const MOBILE_REMOTE_WS_PATH: &str = "/remote/v1/ws";
 
 pub(crate) const DEFAULT_MAX_HEAD_BYTES: usize = 16 * 1024;
 pub(crate) const DEFAULT_MAX_PAIR_BODY_BYTES: usize = 64 * 1024;
+/// All lines with the size of a chunk together, in one body.
+const MAX_CHUNK_LINES_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
@@ -97,7 +99,8 @@ async fn read_chunked_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     let mut meta_bytes = 0usize;
     loop {
         line.clear();
-        let n = read_bounded_line(reader, &mut line, 1024, &mut meta_bytes).await?;
+        let n =
+            read_bounded_line(reader, &mut line, MAX_CHUNK_LINES_BYTES, &mut meta_bytes).await?;
         if n == 0 {
             return Err(400);
         }
@@ -106,13 +109,17 @@ async fn read_chunked_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
             .ok_or(400u16)?
             .split(';')
             .next()
-            .unwrap_or("")
-            .trim();
+            .unwrap_or("");
+        // `from_str_radix` also takes a sign.
+        if !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(400);
+        }
         let size = usize::from_str_radix(size_str, 16).map_err(|_| 400u16)?;
         if size == 0 {
             // Require terminating empty line (reject unexpected trailer complexity).
             line.clear();
-            let tail = read_bounded_line(reader, &mut line, 1024, &mut meta_bytes).await?;
+            let tail = read_bounded_line(reader, &mut line, MAX_CHUNK_LINES_BYTES, &mut meta_bytes)
+                .await?;
             if tail == 0 || line != "\r\n" {
                 return Err(400);
             }
@@ -133,7 +140,6 @@ async fn read_chunked_body<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
         if crlf != *b"\r\n" {
             return Err(400);
         }
-        meta_bytes = 0;
     }
     Ok(out)
 }

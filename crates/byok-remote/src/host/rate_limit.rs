@@ -259,7 +259,8 @@ impl MobileAdmissionLimiters {
         self.handshake_by_phone.consume(claimed_phone_id, 1.0)
     }
 
-    pub fn consume_authenticated_frame(&self, phone_id: &str) -> RateLimitResult {
-        self.authenticated_frames.consume(phone_id, 1.0)
+    /// `cost` is a part of one message. A message in chunks must not cost as much as many messages.
+    pub fn consume_authenticated_frame(&self, phone_id: &str, cost: f64) -> RateLimitResult {
+        self.authenticated_frames.consume(phone_id, cost)
     }
 }

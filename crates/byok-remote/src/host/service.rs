@@ -32,11 +32,12 @@ use crate::rng;
 use crate::routes::DirectRoute;
 
 const DEFAULT_PAIRING_TTL_MS: u64 = 10 * 60 * 1000;
-const DEFAULT_HANDSHAKE_WS_BYTES: usize = 64 * 1024;
+const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_PENDING_WS: usize = 32;
 const DEFAULT_MAX_TOTAL_WS: usize = 64;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Errors returned by listener startup, pairing, or revocation orchestration.
 #[derive(Debug, thiserror::Error)]
@@ -101,7 +102,8 @@ pub struct ListenerConfig {
     pub pairing_ttl_ms: u64,
     pub max_pair_body_bytes: usize,
     pub max_head_bytes: usize,
-    pub max_handshake_ws_bytes: usize,
+    /// One WebSocket message of a phone, on every way in. Larger messages of the app come in chunks.
+    pub max_ws_message_bytes: usize,
     pub max_pending_ws: usize,
     pub max_total_ws: usize,
     pub max_frames_per_key: u32,
@@ -130,7 +132,7 @@ impl Default for ListenerConfig {
             pairing_ttl_ms: DEFAULT_PAIRING_TTL_MS,
             max_pair_body_bytes: DEFAULT_MAX_PAIR_BODY_BYTES,
             max_head_bytes: DEFAULT_MAX_HEAD_BYTES,
-            max_handshake_ws_bytes: DEFAULT_HANDSHAKE_WS_BYTES,
+            max_ws_message_bytes: DEFAULT_MAX_WS_MESSAGE_BYTES,
             max_pending_ws: DEFAULT_MAX_PENDING_WS,
             max_total_ws: DEFAULT_MAX_TOTAL_WS,
             max_frames_per_key: DEFAULT_MAX_FRAMES_PER_KEY,
@@ -144,13 +146,24 @@ impl Default for ListenerConfig {
 }
 
 /// Public snapshot of an active QR pairing window.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ActivePairingView {
     pub pairing_id: String,
     pub host_url: String,
+    /// Holds the secret of the pairing. It belongs on the screen and in no log.
     pub qr_uri: String,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
+}
+
+impl std::fmt::Debug for ActivePairingView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActivePairingView")
+            .field("pairing_id", &self.pairing_id)
+            .field("host_url", &self.host_url)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Public status snapshot of [`MobileRemoteService`].
@@ -192,8 +205,6 @@ pub(crate) struct SharedState {
     pub(crate) config: ListenerConfig,
     active_pairing: Mutex<Option<ActivePairing>>,
     ws_counts: Mutex<WsCounts>,
-    pub(crate) enabled: Mutex<bool>,
-    pub(crate) relay_enabled: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -206,35 +217,37 @@ struct WsCounts {
 pub struct MobileRemoteService {
     port: RemotePort,
     shared: Arc<SharedState>,
-    running: tokio::sync::Mutex<Option<RunningListener>>,
-    relay: tokio::sync::Mutex<Option<RelayHandle>>,
+    /// Held while a way in opens or closes, so that `disable` also closes what opens at that moment.
+    lifecycle: tokio::sync::Mutex<()>,
+    running: Mutex<Option<RunningListener>>,
+    relay: Mutex<Option<RelayHandle>>,
     relay_state_tx: watch::Sender<RelayConnectionState>,
-    lan_direct: tokio::sync::Mutex<Option<LanDirectHandle>>,
+    lan_direct: Mutex<Option<LanDirectHandle>>,
 }
 
 impl std::fmt::Debug for MobileRemoteService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MobileRemoteService")
             .field("host_key_id", &self.shared.host_keys.identity().id())
-            .field("enabled", &*self.shared.enabled.lock())
+            .field("enabled", &self.running.lock().is_some())
             .finish()
     }
 }
 
 impl MobileRemoteService {
-    /// Creates a new **disabled** (zero sockets bound) service.
+    /// Creates a service that listens nowhere yet.
     ///
-    /// Opens `<host_storage_root>/remote/revocations.json` immediately and pre-fences every
-    /// persisted revocation in `coordinator`, pruning any resurrected rows in `phone_store`.
+    /// `revocations` is the ledger of the same `host_storage_root`, and the one instance that
+    /// `phone_store` knows too: a second one would not see what this service revokes.
     pub fn new(
         host_storage_root: impl Into<PathBuf>,
         host_keys: Arc<HostKeys>,
+        revocations: RevocationStore,
         phone_store: Arc<dyn PairedPhoneStore>,
         bridge: Arc<dyn PhoneBridge>,
         config: ListenerConfig,
-    ) -> Result<Self, ListenerError> {
+    ) -> Self {
         let root = host_storage_root.into();
-        let revocations = RevocationStore::open(&root)?;
         let coordinator = PhoneCommitCoordinator::new();
         let revoked_ids = revocations.revoked_phone_ids();
         coordinator.mark_revoked(&revoked_ids);
@@ -252,7 +265,7 @@ impl MobileRemoteService {
         let (changes_tx, _) = watch::channel(0u64);
         let (relay_state_tx, _) = watch::channel(RelayConnectionState::Disabled);
 
-        Ok(Self {
+        Self {
             port: RemotePort::new(&root),
             shared: Arc::new(SharedState {
                 host_keys,
@@ -267,14 +280,13 @@ impl MobileRemoteService {
                 config,
                 active_pairing: Mutex::new(None),
                 ws_counts: Mutex::new(WsCounts::default()),
-                enabled: Mutex::new(false),
-                relay_enabled: Mutex::new(false),
             }),
-            running: tokio::sync::Mutex::new(None),
-            relay: tokio::sync::Mutex::new(None),
+            lifecycle: tokio::sync::Mutex::new(()),
+            running: Mutex::new(None),
+            relay: Mutex::new(None),
             relay_state_tx,
-            lan_direct: tokio::sync::Mutex::new(None),
-        })
+            lan_direct: Mutex::new(None),
+        }
     }
 
     pub fn coordinator(&self) -> &PhoneCommitCoordinator {
@@ -304,8 +316,8 @@ impl MobileRemoteService {
     /// Opens the loopback listener. It never binds another address: a stranger on the local network
     /// must not reach the pairing route.
     pub async fn enable(&self) -> Result<SocketAddr, ListenerError> {
-        let mut guard = self.running.lock().await;
-        if let Some(existing) = guard.as_ref() {
+        let _lifecycle = self.lifecycle.lock().await;
+        if let Some(existing) = self.running.lock().as_ref() {
             return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, existing.port)));
         }
 
@@ -318,15 +330,13 @@ impl MobileRemoteService {
         self.port.write(local_addr.port())?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let shared = Arc::clone(&self.shared);
-        *shared.enabled.lock() = true;
         let accept_task = tokio::spawn(accept_loop(
             listener,
             Surface::Loopback,
-            shared,
+            Arc::clone(&self.shared),
             shutdown_rx,
         ));
-        *guard = Some(RunningListener {
+        *self.running.lock() = Some(RunningListener {
             port: local_addr.port(),
             shutdown_tx,
             accept_task,
@@ -335,33 +345,42 @@ impl MobileRemoteService {
         Ok(local_addr)
     }
 
-    /// Immediately stops accepting connections, disconnects Relay & LAN Direct, clears any active
-    /// QR, and tears down all live phone sessions (wiping their session keys).
+    /// Closes every way in, the QR code and all sessions. A write that already runs ends; one that
+    /// still waits for its turn never starts.
     pub async fn disable(&self) {
-        *self.shared.enabled.lock() = false;
-        self.clear_active_pairing();
-        self.disable_lan_direct().await;
-        self.disable_relay().await;
-        self.stop_loopback_listener().await;
-    }
-
-    /// Stops only the `127.0.0.1` loopback listener while keeping an active Relay or LAN Direct
-    /// transport running. Clears active pairing only if Relay is also disabled.
-    pub async fn disable_loopback(&self) {
-        *self.shared.enabled.lock() = false;
-        if !*self.shared.relay_enabled.lock() {
-            self.clear_active_pairing();
-        }
-        self.stop_loopback_listener().await;
+        let _lifecycle = self.lifecycle.lock().await;
+        self.close_lan_direct().await;
+        self.close_relay().await;
+        self.close_loopback().await;
+        self.end_pairing_without_a_way_in();
         self.shared.changed();
     }
 
-    async fn stop_loopback_listener(&self) {
-        let running = self.running.lock().await.take();
+    /// Closes only the loopback listener. The relay and the direct route go on.
+    pub async fn disable_loopback(&self) {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.close_loopback().await;
+        self.end_pairing_without_a_way_in();
+        self.shared.changed();
+    }
+
+    async fn close_loopback(&self) {
+        let running = self.running.lock().take();
         if let Some(running) = running {
             let _ = running.shutdown_tx.send(true);
             running.accept_task.abort();
             let _ = running.accept_task.await;
+        }
+    }
+
+    fn can_pair(&self) -> bool {
+        self.running.lock().is_some() || self.relay.lock().is_some()
+    }
+
+    /// A QR code must not come back to life with the next way in.
+    fn end_pairing_without_a_way_in(&self) {
+        if !self.can_pair() {
+            *self.shared.active_pairing.lock() = None;
         }
     }
 
@@ -370,31 +389,42 @@ impl MobileRemoteService {
         &self,
         config: RelayConfig,
     ) -> Result<watch::Receiver<RelayConnectionState>, ListenerError> {
-        self.disable_relay().await;
-        let handle = spawn_relay_supervisor(Arc::clone(&self.shared), config)?;
-        let rx = handle.state_rx.clone();
-        *self.shared.relay_enabled.lock() = true;
-        *self.relay.lock().await = Some(handle);
+        let _lifecycle = self.lifecycle.lock().await;
+        self.close_relay().await;
+        let state = self.relay_state_tx.clone();
+        let handle = spawn_relay_supervisor(Arc::clone(&self.shared), config, state)?;
+        *self.relay.lock() = Some(handle);
         self.shared.changed();
-        Ok(rx)
+        Ok(self.relay_state_tx.subscribe())
     }
 
-    /// Disconnects the outbound Host Relay connector and transitions state to `Disabled`.
+    /// Disconnects from the relay.
     pub async fn disable_relay(&self) {
-        *self.shared.relay_enabled.lock() = false;
-        let existing = self.relay.lock().await.take();
-        if let Some(handle) = existing {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.close_relay().await;
+        self.end_pairing_without_a_way_in();
+        self.shared.changed();
+    }
+
+    async fn close_relay(&self) {
+        let existing = self.relay.lock().take();
+        if let Some(mut handle) = existing {
             let _ = handle.cmd_tx.send(RelayCmd::Stop);
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
+            if tokio::time::timeout(RELAY_STOP_TIMEOUT, &mut handle.task)
+                .await
+                .is_err()
+            {
+                handle.task.abort();
+                let _ = handle.task.await;
+            }
         }
         self.relay_state_tx
             .send_replace(RelayConnectionState::Disabled);
-        self.shared.changed();
     }
 
     /// Explicitly leaves `Superseded` standby (or `Offline`) and reconnects to the Relay room.
     pub fn resume_relay(&self) -> Result<(), ListenerError> {
-        let guard = self.relay.try_lock().map_err(|_| ListenerError::Disabled)?;
+        let guard = self.relay.lock();
         let Some(handle) = guard.as_ref() else {
             return Err(ListenerError::Disabled);
         };
@@ -406,39 +436,30 @@ impl MobileRemoteService {
 
     /// Current snapshot of the Host Relay connection state.
     pub fn relay_state(&self) -> RelayConnectionState {
-        if let Ok(guard) = self.relay.try_lock()
-            && let Some(handle) = guard.as_ref()
-        {
-            return handle.state_rx.borrow().clone();
-        }
         self.relay_state_tx.borrow().clone()
     }
 
-    /// Subscribes to live Host Relay state transitions (returns the active relay receiver when
-    /// enabled).
+    /// Follows the relay state for as long as the service lives, also over `disable_relay` and the
+    /// next `enable_relay`.
     pub fn subscribe_relay_state(&self) -> watch::Receiver<RelayConnectionState> {
-        if let Ok(guard) = self.relay.try_lock()
-            && let Some(handle) = guard.as_ref()
-        {
-            return handle.state_rx.clone();
-        }
         self.relay_state_tx.subscribe()
     }
 
-    /// Opt-in `LAN / Tailnet Direct` `/remote/v1/ws`-only listener (default **OFF**).
+    /// Opens the direct way in, which serves only the WebSocket. Closes the one that was open.
     ///
-    /// Returns `Ok(None)` when `config.enabled` is `false` (and stops any active Direct listener).
+    /// Returns `Ok(None)` when `config.enabled` is `false`.
     pub async fn enable_lan_direct(
         &self,
         config: LanDirectConfig,
     ) -> Result<Option<SocketAddr>, ListenerError> {
-        self.disable_lan_direct().await;
+        let _lifecycle = self.lifecycle.lock().await;
+        self.close_lan_direct().await;
         if !config.enabled {
             return Ok(None);
         }
         let (handle, routes) = start_lan_direct_listener(Arc::clone(&self.shared), &config).await?;
         let local_addr = handle.local_addr;
-        *self.lan_direct.lock().await = Some(handle);
+        *self.lan_direct.lock() = Some(handle);
         self.shared.routes_tx.send_replace(routes);
         self.shared.changed();
         Ok(Some(local_addr))
@@ -446,7 +467,12 @@ impl MobileRemoteService {
 
     /// Stops the `LAN / Tailnet Direct` listener and broadcasts an empty route update.
     pub async fn disable_lan_direct(&self) {
-        let existing = self.lan_direct.lock().await.take();
+        let _lifecycle = self.lifecycle.lock().await;
+        self.close_lan_direct().await;
+    }
+
+    async fn close_lan_direct(&self) {
+        let existing = self.lan_direct.lock().take();
         if let Some(handle) = existing {
             let _ = handle.shutdown_tx.send(true);
             for task in handle.tasks {
@@ -471,15 +497,10 @@ impl MobileRemoteService {
     }
 
     pub fn view(&self) -> MobileRemoteView {
-        let enabled = *self.shared.enabled.lock();
-        let port = self
-            .running
-            .try_lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|r| r.port));
+        let port = self.running.lock().as_ref().map(|running| running.port);
         let active_pairing = self.current_active_pairing_view();
         MobileRemoteView {
-            enabled,
+            enabled: port.is_some(),
             listening: port.is_some(),
             port,
             local_url: port.map(|p| format!("http://127.0.0.1:{p}")),
@@ -491,9 +512,6 @@ impl MobileRemoteService {
 
     /// Opens a fresh single-use pairing QR window while remote control (loopback or relay) is enabled.
     pub fn start_pairing(&self, host_url: &str) -> Result<ActivePairingView, ListenerError> {
-        if !*self.shared.enabled.lock() && !*self.shared.relay_enabled.lock() {
-            return Err(ListenerError::Disabled);
-        }
         let secret = PairingSecret::generate(&mut rng());
         let qr = QrPayload::new(host_url, self.shared.host_keys.identity().clone(), secret)
             .map_err(|e| ListenerError::InvalidPairing(e.to_string()))?;
@@ -508,19 +526,28 @@ impl MobileRemoteService {
             created_at_ms,
             expires_at_ms,
         };
-        *self.shared.active_pairing.lock() = Some(ActivePairing {
-            pairing_id,
-            qr,
-            qr_uri,
-            created_at_ms,
-            expires_at_ms,
-        });
+        {
+            // Looked at under the lock: the last way in may close at this moment, and it clears the
+            // code after.
+            let mut active = self.shared.active_pairing.lock();
+            if !self.can_pair() {
+                return Err(ListenerError::Disabled);
+            }
+            *active = Some(ActivePairing {
+                pairing_id,
+                qr,
+                qr_uri,
+                created_at_ms,
+                expires_at_ms,
+            });
+        }
         self.shared.changed();
         Ok(view)
     }
 
     pub fn cancel_pairing(&self) {
-        self.clear_active_pairing();
+        *self.shared.active_pairing.lock() = None;
+        self.shared.changed();
     }
 
     pub fn has_active_pairing(&self) -> bool {
@@ -551,11 +578,6 @@ impl MobileRemoteService {
             .await?;
         self.shared.changed();
         Ok(record)
-    }
-
-    fn clear_active_pairing(&self) {
-        *self.shared.active_pairing.lock() = None;
-        self.shared.changed();
     }
 
     fn current_active_pairing_view(&self) -> Option<ActivePairingView> {
@@ -661,12 +683,13 @@ impl SharedState {
     }
 
     /// Redeems the QR code once and stores the phone, after [`Self::admit_pairing`].
-    pub(crate) fn redeem_pairing(&self, request: &str) -> PairAnswer {
+    pub(crate) async fn redeem_pairing(&self, request: &str) -> PairAnswer {
         self.try_redeem_pairing(request)
+            .await
             .unwrap_or_else(|refused| refused)
     }
 
-    fn try_redeem_pairing(&self, request: &str) -> Result<PairAnswer, PairAnswer> {
+    async fn try_redeem_pairing(&self, request: &str) -> Result<PairAnswer, PairAnswer> {
         let inactive = || PairAnswer::refused(404, "pairing_inactive");
         let now = (self.config.now)();
         let (qr, expires_at_ms, pairing_id) = {
@@ -700,13 +723,16 @@ impl SharedState {
         };
 
         let phone_id = redemption.phone_id().to_string();
-        if self.is_revoked(&phone_id) {
-            return Err(PairAnswer::refused(409, "phone_revoked"));
+        let revoked = || PairAnswer::refused(409, "phone_revoked");
+        if self.revocations.is_revoked(&phone_id) {
+            return Err(revoked());
         }
 
-        // One lock over the check, the insert and the end of the QR code: of two phones that scan the
-        // same code, one pairs.
-        let paired_at_ms = {
+        // Pairing a phone again while it is revoked is a write of that phone: it is stored before the
+        // revocation, which then deletes it, or not at all.
+        let commit = || {
+            // One lock over the check, the insert and the end of the QR code: of two phones that scan
+            // the same code, one pairs.
             let mut guard = self.active_pairing.lock();
             let paired_at_ms = (self.config.now)();
             let active = live_pairing(&mut guard, paired_at_ms).ok_or_else(inactive)?;
@@ -715,7 +741,7 @@ impl SharedState {
             }
             self.phone_store
                 .insert(PairedPhoneRecord {
-                    phone_id,
+                    phone_id: phone_id.clone(),
                     label: redemption.phone_label().to_owned(),
                     signing_key_hex: encode_public_key(redemption.phone_key()),
                     paired_at_ms,
@@ -723,8 +749,13 @@ impl SharedState {
                 })
                 .map_err(|_| PairAnswer::refused(500, "store_failed"))?;
             *guard = None;
-            paired_at_ms
+            Ok(paired_at_ms)
         };
+        let paired_at_ms = self
+            .coordinator
+            .run_write_sync(&phone_id, commit)
+            .await
+            .map_err(|_| revoked())??;
         self.changed();
 
         match redemption.confirm(paired_at_ms) {
