@@ -1439,9 +1439,8 @@ mod with_a_fake {
         configured.without_asking = false;
         configured.tool_gate = Some(gate);
         let mut session = rig.open(configured).await.unwrap();
-        let command = concat!(
-            "touch started; while [ ! -f proceed ]; do sleep 0.02; done; printf 'completed'"
-        );
+        let command =
+            "touch started; while [ ! -f proceed ]; do sleep 0.02; done; printf 'completed'";
         session
             .control
             .prompt(handoff_prompt(command, 20.0))
