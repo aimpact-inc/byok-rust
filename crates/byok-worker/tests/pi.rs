@@ -1273,7 +1273,11 @@ mod with_a_fake {
                 } if text.contains("Bash continues in the background") => handed = true,
                 Event::Text { delta } if delta == "steering took effect" => break,
                 Event::TurnEnded(end) => panic!("early turn end: {end:?}"),
-                _ => {}
+                Event::Text { .. }
+                | Event::ToolStarted { .. }
+                | Event::ToolEnded { .. }
+                | Event::Usage { .. }
+                | Event::RateLimits(_) => {}
             }
         }
         assert!(handed);

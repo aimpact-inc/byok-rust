@@ -166,7 +166,7 @@ fn compare_whole_range_edit_cost_and_failures() {
             assert_eq!(result, expected);
             selected.push(result);
         }
-        println!(
+        eprintln!(
             "lines={lines} baseline_bytes={} range_bytes={} estimate_tokens={}/{} baseline={baseline:?} range={selected:?} baseline_ns={baseline_ns} range_ns={}",
             exact.len(),
             hashed.len(),
