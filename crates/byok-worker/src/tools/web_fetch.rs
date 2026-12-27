@@ -4,6 +4,7 @@
 //! Every hop validates scheme, credentials, hostname, DNS resolution, and public IP addresses
 //! before connecting, pinning the validated socket addresses to prevent DNS rebinding.
 
+use super::overflow::Overflow;
 use super::text::{Limit, MAX_BYTES, MAX_LINES, head, size};
 use super::{Answer, Definition, Why};
 use reqwest::Client;
@@ -92,7 +93,7 @@ impl WebFetch {
         Ok(())
     }
 
-    pub(super) async fn run(self) -> Result<Answer, String> {
+    pub(super) async fn run(self) -> Result<Page, String> {
         fetch(&self.url, &NetworkPolicy::Public).await
     }
 }
@@ -257,7 +258,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     !(teredo || benchmarking || orchid || orchid_v2 || documentation || six_to_four)
 }
 
-async fn fetch(raw_url: &str, policy: &NetworkPolicy) -> Result<Answer, String> {
+async fn fetch(raw_url: &str, policy: &NetworkPolicy) -> Result<Page, String> {
     let mut current =
         Url::parse(raw_url.trim()).map_err(|error| format!("Invalid URL: {error}"))?;
     current.set_fragment(None);
@@ -355,13 +356,13 @@ async fn fetch(raw_url: &str, policy: &NetworkPolicy) -> Result<Answer, String> 
             (None, text.into_owned())
         };
 
-        return Ok(Answer::from(format_output(
-            &current,
-            title.as_deref(),
-            media_type.as_deref(),
-            &body,
+        return Ok(Page {
+            url: current,
+            title,
+            media_type,
+            body,
             raw_truncated,
-        )));
+        });
     }
 
     Err(format!("Too many redirects (maximum {MAX_REDIRECTS})"))
@@ -394,12 +395,55 @@ fn looks_like_html(text: &str) -> bool {
     lower.starts_with("<!doctype html") || lower.starts_with("<html") || lower.starts_with("<head")
 }
 
+#[derive(Debug)]
+pub(super) struct Page {
+    url: Url,
+    title: Option<String>,
+    media_type: Option<String>,
+    body: String,
+    raw_truncated: bool,
+}
+
+impl Page {
+    pub(super) fn answer(self, overflow: Option<&Overflow>) -> Answer {
+        let Self {
+            url,
+            title,
+            media_type,
+            body,
+            raw_truncated,
+        } = self;
+        let render = |body| {
+            format_output(
+                &url,
+                title.as_deref(),
+                media_type.as_deref(),
+                body,
+                raw_truncated,
+                overflow,
+            )
+        };
+        let Some(overflow) = overflow else {
+            return Answer::from(render(&body));
+        };
+        let cut = head(body.trim()).by.is_some();
+        let body = overflow.text(body);
+        let mut shown = render(body.as_str());
+        if raw_truncated || cut || head(body.as_str().trim()).by.is_some() {
+            shown.push_str("\n\n");
+            shown.push_str(&overflow.note(&body, true));
+        }
+        Answer::from(shown)
+    }
+}
+
 fn format_output(
     url: &Url,
     title: Option<&str>,
     media_type: Option<&str>,
     body: &str,
     raw_truncated: bool,
+    overflow: Option<&Overflow>,
 ) -> String {
     let mut header = format!("URL: {url}\n");
     if let Some(title) = title.filter(|title| !title.is_empty()) {
@@ -409,6 +453,9 @@ fn format_output(
         header.push_str(&format!("Content-Type: {kind}\n"));
     }
     header.push('\n');
+    if let Some(overflow) = overflow {
+        header = overflow.text(header).as_str().to_owned();
+    }
 
     let body = body.trim();
     if body.is_empty() {
@@ -1195,7 +1242,8 @@ mod tests {
             &policy,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .answer(None);
         assert!(!html.failed);
         assert!(
             html.text
@@ -1218,7 +1266,8 @@ mod tests {
             &policy,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .answer(None);
         assert!(plain.text.contains("<h1>not stripped</h1>\nline 2"));
 
         for path in [
@@ -1258,7 +1307,13 @@ mod tests {
 
     #[tokio::test]
     async fn truncates_long_and_single_line_bodies_with_clear_notice() {
-        let (public_port, _) = spawn_server(|path| match path {
+        const SECRET: &str = "synthetic-web-fetch-key";
+        let scratch = tempfile::tempdir().unwrap();
+        let key = byok_runtime::ProviderKey::new(SECRET.into());
+        let redactor = crate::redact::Redactor::new(Some(&key), &[]);
+        let overflow = Overflow::new(scratch.path().to_path_buf(), redactor).unwrap();
+        let single = |key: &str| format!(r#"{{"data":"{}{key}"}}"#, "a".repeat(MAX_BYTES - 12));
+        let (public_port, _) = spawn_server(move |path| match path {
             "/many-lines" => {
                 let body: String = (1..=2500).map(|n| format!("line {n}\n")).collect();
                 ("200 OK".into(), "Content-Type: text/plain\r\n".into(), body)
@@ -1274,7 +1329,7 @@ mod tests {
             "/single-line" => (
                 "200 OK".into(),
                 "Content-Type: application/json\r\n".into(),
-                format!("{{\"data\":\"{}\"}}", "a".repeat(70_000)),
+                single(SECRET),
             ),
             "/oversized-raw" => (
                 "200 OK".into(),
@@ -1296,8 +1351,23 @@ mod tests {
                 &policy,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .answer(Some(&overflow));
             assert!(!answer.failed);
+            assert!(!answer.text.contains(SECRET));
+            let saved = std::fs::read_dir(scratch.path().join("overflow"))
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .find(|file| answer.text.contains(&file.display().to_string()))
+                .expect("truncated response points to a stored file");
+            let saved = std::fs::read_to_string(saved).unwrap();
+            assert!(!saved.contains(SECRET));
+            match path {
+                "/single-line" => assert_eq!(saved, single("[redacted]")),
+                "/oversized-raw" => assert_eq!(saved, "b".repeat(MAX_RAW_BYTES)),
+                "/many-lines" => assert!(saved.ends_with("line 2500\n")),
+                _ => assert_eq!(saved, format!("{}\n", "x".repeat(200)).repeat(400)),
+            }
             assert!(
                 answer.text.contains("Output truncated"),
                 "{path}: {}",

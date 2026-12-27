@@ -36,6 +36,9 @@ impl Call for Read {
         };
         let mut file = match session.files.open(&path).map_err(failed)? {
             Opened::File(file) => file,
+            Opened::Overflow(file) => {
+                return super::overflow::page(file, first, limit, stop).map(Answer::from);
+            }
             Opened::Folder(folder) => {
                 let names = names(&folder, MOST_ENTRIES, stop, |error| failed(error.into()))?;
                 return answer(&Lines::of_folder(&folder, &names, first, limit, stop)?);
