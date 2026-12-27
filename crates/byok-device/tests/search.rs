@@ -182,6 +182,7 @@ fn plain_launch() -> Launch {
         model: None,
         effort: None,
         instructions: None,
+        opening: None,
         provider: None,
         subscription: false,
         resume: None,
