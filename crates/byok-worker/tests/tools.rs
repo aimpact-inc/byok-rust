@@ -404,6 +404,9 @@ async fn writes_in_git_and_agents_only_when_the_user_or_the_host_lets_it() {
         "sub/.GIT/config",
         "worktree/.git",
         ".agents/skills/x/SKILL.md",
+        // APFS takes the long s for an s, and HFS+ ignores the character of no width.
+        ".agent\u{17f}/skills/x/SKILL.md",
+        ".g\u{200c}it/config",
     ];
     let short: &[&str] = if cfg!(windows) {
         &["GIT~1/config"]
