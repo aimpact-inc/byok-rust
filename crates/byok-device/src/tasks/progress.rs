@@ -210,9 +210,14 @@ impl Streams {
             }
         } else if stream.started && !stream.armed {
             stream.armed = true;
-            let (streams, attempt, pause) = (self.clone(), attempt.clone(), stream.pause);
+            // A sleeping timer must not keep the transport and its device-root lock alive.
+            let shared = Arc::downgrade(&self.0);
+            let (attempt, pause) = (attempt.clone(), stream.pause);
             tokio::spawn(async move {
                 sleep(pause).await;
+                let Some(streams) = shared.upgrade().map(Streams) else {
+                    return;
+                };
                 if let Some(stream) = streams.lock().get_mut(&attempt) {
                     stream.armed = false;
                     streams.send(&attempt, stream);
@@ -740,6 +745,29 @@ mod tests {
             armed: false,
             sealed: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_flush_does_not_keep_the_device_open_after_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = byok_store::SqliteMailbox::open(&dir.path().join("mailbox")).unwrap();
+        let (post, _connection) = crate::mailbox::Connection::open(Arc::new(mailbox))
+            .await
+            .unwrap();
+        let (ingress, receiver) = tokio::sync::watch::channel(None);
+        let speaker = Speaker {
+            device_id: "device".into(),
+            client_version: None,
+            ingress: receiver,
+        };
+        let streams = Streams::new(post, speaker, None);
+        let attempt = AttemptId::new("task").unwrap();
+        streams.lock().insert(attempt.clone(), empty_stream());
+        streams.start(&attempt);
+        streams.push(&attempt, Event::Text { delta: "hi".into() });
+        streams.close(&attempt);
+        drop(streams);
+        assert!(ingress.is_closed());
     }
 
     #[test]

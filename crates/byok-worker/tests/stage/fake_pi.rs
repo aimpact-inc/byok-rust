@@ -89,6 +89,7 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
         pending_order: Vec::new(),
         structured_results: false,
         post_tool_text: None,
+        queued_steer: None,
         results: BTreeMap::new(),
     };
     let is_probe = config["model"] == "probe";
@@ -200,6 +201,7 @@ struct Pi {
     structured_results: bool,
     /// Optional fixed text to emit after the last tool call completes (instead of tool results).
     post_tool_text: Option<String>,
+    queued_steer: Option<String>,
     results: BTreeMap<String, (String, bool)>,
 }
 
@@ -246,6 +248,10 @@ impl Pi {
                 json!({"discarded": discarded.is_some(), "turnId": discarded,
                     "discardedOperations": ops})
             }
+            "queue_message" if self.prompt.starts_with("handoff_bash ") => {
+                self.queued_steer = Some(frame["message"].as_str().unwrap().into());
+                json!({"accepted": true, "entryId": "handoff-steer"})
+            }
             "external_tool_response" => json!({"accepted": true}),
             "abort" => json!({}),
             _ => panic!("{kind}"),
@@ -253,6 +259,7 @@ impl Pi {
         say(&json!({"type": "response", "id": frame["id"], "success": true, "data": data}));
         match kind {
             "prompt" => self.begin(),
+            "queue_message" if self.queued_steer.is_some() => self.write("steer queued"),
             "external_tool_response" => {
                 let request_id = frame["requestId"].as_str().unwrap().to_owned();
                 let (is_error, wire_result, text) = if let Some(error) = frame["error"].as_str() {
@@ -289,6 +296,23 @@ impl Pi {
                         "result": wire_result,
                     }));
                 }
+                if self.prompt.starts_with("handoff_bash ") {
+                    say(&json!({"type":"external_tool_request_closed", "requestId":request_id}));
+                    self.open -= 1;
+                    self.pending = json!([]);
+                    if let Some(steer) = self.queued_steer.take() {
+                        // A crash can happen after the tool result is durable but before settlement.
+                        fs::write(&self.left, self.pending.to_string()).unwrap();
+                        say(&json!({"type":"message_end", "turnId":self.turn,
+                            "message":{"role":"user", "content":steer}}));
+                        self.write("steering took effect");
+                    } else {
+                        let _ = fs::remove_file(&self.left);
+                        self.write(&text);
+                        self.settle("completed", None);
+                    }
+                    return;
+                }
                 self.results.insert(request_id, (text, is_error));
                 self.open -= 1;
                 if self.open == 0 {
@@ -319,6 +343,9 @@ impl Pi {
             }
             "abort" if self.prompt == "hang" => {}
             "abort" => {
+                if self.prompt.starts_with("handoff_bash ") && self.pending == json!([]) {
+                    let _ = fs::remove_file(&self.left);
+                }
                 if self.prompt == "late" {
                     request("late", ASK, &json!({}));
                     // Enough for a call that should not run.
@@ -504,6 +531,14 @@ impl Pi {
                 self.write("frozen");
                 // Ignore stdin EOF completely so only `OwnedTree::end()` can terminate this process.
                 std::thread::sleep(Duration::from_secs(600));
+            }
+            "handoff_bash" => {
+                let args = serde_json::from_str(rest).unwrap();
+                self.pending =
+                    json!([{"operationId":"handoff-bash", "toolName":"bash", "dispatched":true}]);
+                fs::write(&self.left, self.pending.to_string()).unwrap();
+                self.open = 1;
+                self.dispatch("0", "bash", &args);
             }
             "appear_and_bash" => {
                 let spec: Value = serde_json::from_str(rest).unwrap();

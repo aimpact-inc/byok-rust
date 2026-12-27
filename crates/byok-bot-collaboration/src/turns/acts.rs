@@ -6,8 +6,8 @@
 //! of the card is the key that keeps the action from happening twice.
 
 use super::{Turns, backend, new_turn};
-use crate::channel;
 use crate::content::name;
+use crate::messaging;
 use crate::rules::{ActionReport, Ask, Kind, Offer, Proposal, Refusal, Step};
 use crate::store::{Act, Claim, Error, end_of_action};
 use crate::{CardId, ClaimId, ThreadId};
@@ -218,9 +218,9 @@ impl Asker for Cards {
         request: &ActionRequest,
         ending: &Ending,
     ) -> Result<Vec<RowChange>, StoreError> {
-        if request.action == channel::SEND {
+        if request.action == messaging::SEND {
             let now = self.environment.now();
-            return channel::ended(&*self.store, tenant, request, ending, now).await;
+            return messaging::ended(&*self.store, tenant, request, ending, now).await;
         }
         let card = CardId::new(request.key.as_str()).map_err(backend)?;
         let report = match ending.clone() {

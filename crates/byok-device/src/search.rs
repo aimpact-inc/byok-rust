@@ -660,17 +660,11 @@ impl SearchPoolTools {
                 last_error = err.to_string();
                 continue;
             }
-            let key = self
-                .resolved
-                .keys
-                .get(target.credential_slot())
-                .and_then(|keys| keys.first())
-                .map(|secret| Zeroizing::new(secret.expose().to_owned()));
             match execute_tool_target(
                 &self.client,
-                target.provider,
+                target,
                 endpoint,
-                key.as_ref(),
+                &self.resolved.keys,
                 query,
                 count,
                 cost,
@@ -796,22 +790,44 @@ fn tool_backend(search: &WebSearch) -> Option<&SearchToolBackend> {
 
 async fn execute_tool_target(
     client: &Client,
-    provider: SearchToolProvider,
+    target: &SearchToolTarget,
     endpoint: &str,
-    key: Option<&Zeroizing<String>>,
+    keys: &SearchKeys,
     query: &SearchQuery,
     count: u32,
     cost: SearchCostClass,
 ) -> std::result::Result<SearchResponse, String> {
-    let request = adapter::request(client, provider, endpoint, key, query, count)?;
-    let response = request
-        .send()
-        .await
-        .map_err(|_| "search provider request failed".to_owned())?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("search provider returned HTTP {}", status.as_u16()));
-    }
+    let provider = target.provider;
+    let mut seen = BTreeSet::new();
+    let mut candidates = keys
+        .get(target.credential_slot())
+        .unwrap_or_default()
+        .iter()
+        .map(ProviderKey::expose)
+        .filter(|key| seen.insert(*key))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .peekable();
+    // A keyless target still runs once. Only an explicit capacity refusal tries a second key.
+    let response = loop {
+        let request =
+            adapter::request(client, provider, endpoint, candidates.next(), query, count)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|_| "search provider request failed".to_owned())?;
+        let status = response.status();
+        if status.is_success() {
+            break response;
+        }
+        if !matches!(
+            status,
+            reqwest::StatusCode::PAYMENT_REQUIRED | reqwest::StatusCode::TOO_MANY_REQUESTS
+        ) || candidates.peek().is_none()
+        {
+            return Err(format!("search provider returned HTTP {}", status.as_u16()));
+        }
+    };
     let body = response
         .bytes()
         .await
@@ -821,12 +837,11 @@ async fn execute_tool_target(
     }
     let parsed: Value = serde_json::from_slice(&body)
         .map_err(|_| "invalid JSON from search provider".to_owned())?;
-    let secret = key.map(|value| value.as_str()).unwrap_or("");
-    let citations = adapter::citations(provider, &parsed, query, count, secret)?;
+    let citations = adapter::citations(provider, &parsed, query, count, keys)?;
     Ok(SearchResponse {
         summary: parsed["answer"]
             .as_str()
-            .map(|value| redact_secrets(value, std::iter::once(secret))),
+            .map(|value| redact_secrets(value, keys.secrets())),
         provenance: SearchProvenance {
             channel: SearchChannelKind::HttpPool,
             extra_fee_possible: cost.may_incur_extra_fee(),

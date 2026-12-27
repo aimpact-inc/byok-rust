@@ -7,6 +7,7 @@ use super::answer::{Answer, Stop, internal, json, read, refuse};
 use super::events::{ingress, offer_id};
 use super::live::Step;
 use super::{App, secret};
+use crate::runs::messages::NotPublished;
 use crate::runs::{ApprovalError, ApprovalVerdict, NotKept};
 use byok_kernel::approval;
 use byok_kernel::attempt::{Attempt, Command, Decision, Refusal, Report};
@@ -270,12 +271,31 @@ impl App {
                 }
                 return Ok(Received::Report(applied));
             }
+            Payload::AgentMessagePublish(message) => {
+                let byok_wire::v9::agent::MessagePublish::Plain(payload) = &**message else {
+                    return Err(RefusalReason::Unsupported.into());
+                };
+                let attempt = self.own(device, &envelope).await?;
+                let applied = self
+                    .runs
+                    .publish(&device.tenant, &attempt, payload, self.environment.now())
+                    .await
+                    .map_err(|error| match error {
+                        NotPublished::Conflict => Unapplied::Rejected(RefusalReason::StateConflict),
+                        NotPublished::NotPermitted => {
+                            Unapplied::Rejected(RefusalReason::NotPermitted)
+                        }
+                        NotPublished::TooLarge => Unapplied::Rejected(RefusalReason::LimitExceeded),
+                        NotPublished::Invalid => Unapplied::Rejected(RefusalReason::PayloadInvalid),
+                        NotPublished::Store(error) => Unapplied::Stopped(internal(error)),
+                    })?;
+                return Ok(Received::Report(applied));
+            }
             // Nothing decides yet who may send these. The client stops sending a type that got
             // this answer, and keeps its work.
             Payload::TaskSteerRefused(_)
             | Payload::AgentEgressReliable(_)
             | Payload::AgentMessageDraft(_)
-            | Payload::AgentMessagePublish(_)
             | Payload::AgentContentReceipt(_) => return Err(RefusalReason::TypeUnsupported.into()),
             // Only the coordinator sends these.
             Payload::TaskOffer(_)
@@ -371,6 +391,14 @@ impl App {
             return Err(RefusalReason::NotPermitted.into());
         }
         if let Some(content) = reported.content {
+            if !self
+                .runs
+                .accepts_completion(&device.tenant, attempt.id(), &offer, Some(said))
+                .await
+                .map_err(internal)?
+            {
+                return Err(RefusalReason::StateConflict.into());
+            }
             // A refused report must not leave its content behind.
             attempt.decide(reported.command.clone())?;
             self.results

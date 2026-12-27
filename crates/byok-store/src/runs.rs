@@ -464,6 +464,9 @@ pub async fn tell_with(
     store.commit_runs(tenant, commit).await
 }
 
+/// The message body and its disposition belong to the attempt's retained content.
+pub const AGENT_MESSAGES: &str = "agent-messages";
+
 /// Removes what [`Run::forget`] lets go, and ends what its offer names. Without a change when it is
 /// too early or was done before.
 pub async fn forget(
@@ -483,7 +486,22 @@ pub async fn forget(
         let Some(next) = stored.forget(digest(&content)?, keep, now) else {
             return Ok(());
         };
-        let rows = blob_rows::release(store, tenant, run, now).await?;
+        let mut rows = blob_rows::release(store, tenant, run, now).await?;
+        // Keep the revision so an in-flight consumer cannot restore a forgotten body.
+        for attempt in stored.attempts() {
+            if let Some(row) = store
+                .load_row(tenant, AGENT_MESSAGES, attempt.as_str())
+                .await?
+                && !row.value.is_empty()
+            {
+                rows.push(RowChange {
+                    area: AGENT_MESSAGES.into(),
+                    key: attempt.to_string(),
+                    expected: Some(row.revision),
+                    ..RowChange::default()
+                });
+            }
+        }
         match store.forget_run(tenant, &next, &rows).await {
             Err(StoreError::Conflict) => {}
             written => return written,

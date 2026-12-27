@@ -1,7 +1,8 @@
 //! What one MCP server hears and answers. Every answer is one JSON body: without streams there is
 //! nothing that a client could come back for, so a call ends with its connection.
 
-use super::{Grant, Limits, Listed, Permission, Tools};
+use super::discovery::{self, Discovery};
+use super::{Grant, Limits, Listed, Permission, Recorder, ToolAnswer, Tools};
 use byok_runtime::{OpenError, ToolCall};
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -37,12 +38,14 @@ const UNKNOWN: &str = "the tool was stopped while it ran, so its outcome is unkn
 
 pub(super) struct Server {
     name: String,
+    recorder: Option<Recorder>,
     tools: Arc<dyn Tools>,
     permission: Arc<dyn Permission>,
     limits: Limits,
-    /// The answer to `tools/list`, with the tools by name.
+    /// The immutable public surface. Only the admitted inner names can reach `run`.
     list: String,
     names: Vec<String>,
+    discovery: Option<Discovery>,
     session: Grant,
     places: Semaphore,
     calls: Mutex<Calls>,
@@ -98,11 +101,13 @@ impl Message {
 
 impl Server {
     pub(super) fn new(
-        listed: &Listed,
+        listed: &mut Listed,
         tools: Arc<dyn Tools>,
         permission: Arc<dyn Permission>,
         limits: Limits,
         session: Grant,
+        recorder: Option<Recorder>,
+        fold_mcp: bool,
     ) -> Result<Self, OpenError> {
         let name = &listed.server;
         let named: Result<Vec<Named>, _> = serde_json::from_str(&listed.tools);
@@ -124,8 +129,17 @@ impl Server {
             let full = full_name(name, &names[tool]);
             return Err(OpenError::Failed(format!("two tools have the name {full}")));
         }
+        let discovery = if fold_mcp {
+            let index = Discovery::new(&listed.tools).map_err(|error| listed.no_list(&error))?;
+            *listed = discovery::surface(name)?;
+            Some(index)
+        } else {
+            None
+        };
         Ok(Self {
-            name: name.clone(),
+            name: listed.server.clone(),
+            discovery,
+            recorder,
             tools,
             permission,
             limits,
@@ -206,7 +220,28 @@ impl Server {
     }
 
     async fn call(&self, key: CallId, id: &Value, call: Call) -> Response<Full<Bytes>> {
-        if !self.names.contains(&call.name) {
+        let (call, search) = match (&self.discovery, call.name.as_str()) {
+            (None, _) => (call, None),
+            (Some(index), discovery::SEARCH) => (call, Some(index)),
+            (Some(_), discovery::CALL) => {
+                let Some(inner) = call
+                    .arguments
+                    .filter(|raw| raw.get().starts_with('{'))
+                    .and_then(|raw| serde_json::from_str::<discovery::Inner>(raw.get()).ok())
+                else {
+                    return refusal(id, INVALID_PARAMS, "expected a tool name and arguments");
+                };
+                (
+                    Call {
+                        name: inner.name,
+                        arguments: Some(inner.arguments),
+                    },
+                    None,
+                )
+            }
+            (Some(_), _) => return refusal(id, INVALID_PARAMS, "there is no such tool"),
+        };
+        if search.is_none() && !self.names.contains(&call.name) {
             return refusal(id, INVALID_PARAMS, "there is no such tool");
         }
         let arguments = call.arguments.as_ref().map(|arguments| arguments.get());
@@ -229,7 +264,16 @@ impl Server {
             () = self.session.over() => "the session has ended",
             () = running.cancelled.notified() => return empty(StatusCode::ACCEPTED),
             () = sleep(self.limits.time) => "the time for a call is over",
-            answer = self.run(&call.name, arguments, &mut has_begun) => return self.fitting(id, &answer),
+            response = async {
+                if let Some(index) = search {
+                    let Some(matches) = index.search(arguments) else {
+                        return refusal(id, INVALID_PARAMS, "invalid tool search query");
+                    };
+                    return self.fitting(id, None, &Ok(matches.into()));
+                }
+                let answer = self.run(&call.name, arguments, &mut has_begun).await;
+                self.fitting(id, Some((&call.name, arguments)), &answer)
+            } => return response,
         };
         let outcome = if has_begun { UNKNOWN } else { DID_NOT_RUN };
         told(id, &Err(format!("{end}, and {outcome}")))
@@ -240,7 +284,7 @@ impl Server {
         tool: &str,
         arguments: &str,
         has_begun: &mut bool,
-    ) -> Result<String, String> {
+    ) -> Result<ToolAnswer, String> {
         let call = ToolCall {
             name: full_name(&self.name, tool),
             arguments: arguments.into(),
@@ -254,15 +298,25 @@ impl Server {
         tokio::select! {
             biased;
             () = grant.over() => Err(format!("the permission was taken back, and {UNKNOWN}")),
-            answer = self.tools.call(tool, arguments) => answer,
+            answer = self.tools.call_result(tool, arguments) => answer,
         }
     }
 
     /// An agent would end the connection to a server that says too much, and lose all its tools.
-    fn fitting(&self, id: &Value, answer: &Result<String, String>) -> Response<Full<Bytes>> {
+    fn fitting(
+        &self,
+        id: &Value,
+        executed: Option<(&str, &str)>,
+        answer: &Result<ToolAnswer, String>,
+    ) -> Response<Full<Bytes>> {
         let limit = self.limits.answer_bytes;
         let body = tool_result(answer);
         if body.len() <= limit {
+            if let (Some(recorder), Some((tool, arguments)), Ok(answer)) =
+                (&self.recorder, executed, answer)
+            {
+                recorder.record(&self.name, tool, arguments, answer, body.len());
+            }
             return result(id, body);
         }
         let reason = format!("the tool ran, but its answer has more than {limit} bytes");
@@ -384,12 +438,21 @@ fn refusal(id: &Value, code: i32, message: &str) -> Response<Full<Bytes>> {
     reply(id, "error", json!({"code": code, "message": message}))
 }
 
-fn tool_result(answer: &Result<String, String>) -> String {
-    let (Ok(text) | Err(text)) = answer;
+fn tool_result(answer: &Result<ToolAnswer, String>) -> String {
+    let text = match answer {
+        Ok(answer) => &answer.text,
+        Err(reason) => reason,
+    };
     let content = json!([{"type": "text", "text": text}]);
-    json!({"content": content, "isError": answer.is_err()}).to_string()
+    let mut result = json!({"content": content, "isError": answer.is_err()});
+    if let Ok(answer) = answer
+        && let Some(data) = &answer.structured_content
+    {
+        result["structuredContent"] = Value::Object(data.clone());
+    }
+    result.to_string()
 }
 
-fn told(id: &Value, answer: &Result<String, String>) -> Response<Full<Bytes>> {
+fn told(id: &Value, answer: &Result<ToolAnswer, String>) -> Response<Full<Bytes>> {
     result(id, tool_result(answer))
 }

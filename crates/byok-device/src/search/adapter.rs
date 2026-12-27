@@ -5,14 +5,13 @@
 //! on to one that can. Domain filters are checked again on the answer, because two services take
 //! them only as words of the query and three do not take both lists at once.
 
-use super::{SearchCitation, SearchQuery, SearchToolProvider, redact_secrets};
+use super::{SearchCitation, SearchKeys, SearchQuery, SearchToolProvider, redact_secrets};
 use crate::connection::time;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime};
 use url::Url;
-use zeroize::Zeroizing;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -21,7 +20,7 @@ pub(super) fn request(
     client: &Client,
     provider: SearchToolProvider,
     endpoint: &str,
-    key: Option<&Zeroizing<String>>,
+    key: Option<&str>,
     query: &SearchQuery,
     count: u32,
 ) -> Result<RequestBuilder, String> {
@@ -149,7 +148,7 @@ pub(super) fn request(
         }
     };
     let request = request.header(ACCEPT, "application/json");
-    let Some(key) = key.map(|key| key.as_str()) else {
+    let Some(key) = key else {
         return Ok(request);
     };
     Ok(match provider {
@@ -170,7 +169,7 @@ pub(super) fn citations(
     answer: &Value,
     query: &SearchQuery,
     count: u32,
-    secret: &str,
+    keys: &SearchKeys,
 ) -> Result<Vec<SearchCitation>, String> {
     let (list, snippet, published) = match provider {
         SearchToolProvider::Tavily => ("/results", "content", "published_date"),
@@ -201,7 +200,7 @@ pub(super) fn citations(
             }
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => return None,
         };
-        (!text.is_empty()).then(|| redact_secrets(&text, [secret]))
+        (!text.is_empty()).then(|| redact_secrets(&text, keys.secrets()))
     };
     let found: Vec<_> = items
         .iter()
@@ -211,7 +210,7 @@ pub(super) fn citations(
             if !matches!(url.scheme(), "https" | "http")
                 || !url.username().is_empty()
                 || url.password().is_some()
-                || (!secret.is_empty() && raw.contains(secret))
+                || keys.secrets().any(|secret| raw.contains(secret))
             {
                 return None;
             }

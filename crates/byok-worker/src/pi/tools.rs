@@ -152,8 +152,13 @@ impl PiTools {
     /// What the model reads about them, always in the same order.
     pub(super) fn definitions(&self) -> Value {
         let built_in = self.definitions_of_built_in().map(|tool| {
-            json!({"name": tool.name, "description": tool.description,
-                "inputSchema": tool.input_schema})
+            let mut definition = json!({"name": tool.name, "description": tool.description,
+                "inputSchema": tool.input_schema});
+            // These Pi tools repair common model mistakes before asking the gate.
+            if matches!(tool.name.as_str(), "read" | "write" | "edit" | "bash") {
+                definition["hostValidates"] = true.into();
+            }
+            definition
         });
         let subagent = self.exposes_subagent().then(subagent::definition);
         built_in
@@ -179,6 +184,16 @@ impl PiTools {
         (name == SUBAGENT_TOOL && self.exposes_subagent()) || self.only_reads(name)
     }
 
+    pub(super) fn checked_arguments(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        match self
+            .definitions_of_built_in()
+            .find(|tool| tool.name == name)
+        {
+            Some(tool) => tool.checked_arguments(arguments),
+            None => Ok(arguments),
+        }
+    }
+
     /// Ask the gate first. A cancelled command has ended when this returns, with everything that it
     /// had started.
     pub(super) async fn call(
@@ -186,6 +201,7 @@ impl PiTools {
         name: &str,
         arguments: Value,
         cancelled: impl Future<Output = ()> + Send,
+        handed: Option<crate::tools::BashHandoff>,
     ) -> Result<Value, String> {
         // Defense-in-depth: even if a subagent hallucinates a parent-exclusive tool name, reject
         // it before touching built-in or Host dispatch.
@@ -243,12 +259,20 @@ impl PiTools {
             }));
         }
         if self.definitions_of_built_in().any(|tool| tool.name == name) {
-            return Ok(result(self.built_in.call(name, arguments, cancelled).await));
+            return Ok(result(
+                self.built_in
+                    .call_checked(name, arguments, cancelled, handed)
+                    .await,
+            ));
         }
         tokio::select! {
             biased;
             () = cancelled => Err("the call was cancelled".into()),
-            result = self.host.call(name, arguments) => result,
+            result = async {
+                let result = self.host.call(name, arguments).await?;
+                let can_read = self.definitions_of_built_in().any(|tool| tool.name == "read");
+                self.built_in.bound_mcp_result(result, can_read).await
+            } => result,
         }
     }
 }
@@ -316,7 +340,7 @@ fn host_search_structured_content(response: &SearchResponse) -> Value {
 }
 
 /// In the form of MCP, which is also that of pi.
-fn result(answer: Answer) -> Value {
+pub(super) fn result(answer: Answer) -> Value {
     let mut content = vec![json!({"type": "text", "text": answer.text})];
     content.extend(answer.image.as_ref().map(Image::content));
     let mut value = json!({"content": content, "isError": answer.failed});
@@ -897,7 +921,12 @@ mod tests {
         );
         assert!(!hidden.can_run_in_parallel(SUBAGENT_TOOL));
         let err = hidden
-            .call(SUBAGENT_TOOL, json!({"task": "x"}), std::future::pending())
+            .call(
+                SUBAGENT_TOOL,
+                json!({"task": "x"}),
+                std::future::pending(),
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err, "there is no such tool");
@@ -924,7 +953,7 @@ mod tests {
             "mcp__byokagentmessage__send_agent_message",
         ] {
             let err = sub_rw
-                .call(forbidden, json!({}), std::future::pending())
+                .call(forbidden, json!({}), std::future::pending(), None)
                 .await
                 .unwrap_err();
             assert!(
@@ -938,7 +967,7 @@ mod tests {
         let narrow_names: Vec<&str> = sub_narrow.names().collect();
         assert_eq!(narrow_names, ["read", "web_fetch"]);
         let mcp_err = sub_narrow
-            .call("mcp__host__look", json!({}), std::future::pending())
+            .call("mcp__host__look", json!({}), std::future::pending(), None)
             .await
             .unwrap_err();
         assert_eq!(mcp_err, "there is no such tool");

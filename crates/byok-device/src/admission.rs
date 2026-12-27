@@ -318,6 +318,7 @@ impl Admission for TaskAdmission {
                     chosen_launch.executable.as_deref(),
                     chosen_provider.as_ref(),
                     requested_model_id.as_deref(),
+                    chosen_launch.effort.as_deref(),
                     &tool_names,
                     &tool_manifest_digest,
                     preparations.now_ms(),
@@ -332,6 +333,7 @@ impl Admission for TaskAdmission {
                     return Err(declined);
                 }
             };
+            chosen_launch.effort = pinned.effort;
             chosen_launch.instructions = Some(pinned.system_prompt);
             chosen_launch.provider = Some(pinned.provider);
             chosen_launch.prepared = Some(pinned.launch);

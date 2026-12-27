@@ -8,7 +8,7 @@ mod register;
 mod stage;
 mod support;
 
-use byok_bot_collaboration::dream::{Became, Dream, Error, Nightly};
+use byok_bot_collaboration::dream::{Became, Dream, DreamOutcome, DreamReason, Error, Nightly};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{self, Bots, Call, Intent, Request};
 use byok_bot_collaboration::turns::Profile;
@@ -83,6 +83,14 @@ async fn disabled_by_default_never_triggers_or_calls_a_model() {
     assert_eq!(initial.schedule(), None);
     assert_eq!(initial.next(), None);
     assert_eq!(initial.last(), None);
+    assert_eq!(
+        stage
+            .dreaming()
+            .last_record(&tenant(), &bot())
+            .await
+            .unwrap(),
+        None
+    );
     assert_eq!(stage.dreaming().next_wake().await.unwrap(), None);
 
     // Advance across multiple nights without enabling: zero turns, zero model offers.
@@ -97,7 +105,7 @@ async fn disabled_by_default_never_triggers_or_calls_a_model() {
     // Reopening the Host from disk keeps dreaming disabled.
     let reopened = Stage::at(
         stage.dir(),
-        std::sync::Arc::new(NoopChannel),
+        std::sync::Arc::new(NoopPlatform),
         FIRST + 3 * DAY,
     );
     assert!(!dream(&reopened).await.is_enabled());
@@ -165,7 +173,7 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
     // Restart the Host (fresh Stage + freshly opened SQLite store) on the SAME night at several
     // timestamps: must NEVER trigger a second dreaming turn for 2026-01-01.
     for probe in [FIRST, FIRST + MINUTE, FIRST + 5 * HOUR, FIRST + DAY - 1] {
-        let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopChannel), probe);
+        let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopPlatform), probe);
         assert_eq!(
             restarted.dreaming().next_wake().await.unwrap(),
             Some(FIRST + DAY)
@@ -177,8 +185,19 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
     stage.set(FIRST + DAY - 1);
     assert!(stage.work().await.is_empty());
 
+    let closed = stage
+        .dreaming()
+        .last_record(&tenant(), &bot())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.outcome, DreamOutcome::Succeeded);
+    assert_eq!(closed.template.as_deref(), Some("fast"));
+    assert_eq!(closed.fallback, None);
+    assert_eq!(closed.deferred_turns, None);
+
     // Night 2 triggers once cleanly after restart.
-    let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopChannel), FIRST + DAY);
+    let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopPlatform), FIRST + DAY);
     advance_dream(&restarted, FIRST + DAY).await;
     let after_n2 = dream(&restarted).await;
     let (turn2, night2, is_late2) = started_turn(&after_n2);
@@ -201,6 +220,93 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
 }
 
 #[tokio::test]
+async fn the_record_survives_restarts_and_only_success_consumes_the_offered_history() {
+    let mut stage = Stage::new(NOW).await;
+    stage
+        .dreaming()
+        .enable(&tenant(), &owner(), &bot(), &default_utc(), NOW)
+        .await
+        .unwrap();
+    let history = ["first", "second", "third"].map(|text| {
+        (
+            TurnId::new(text).unwrap(),
+            byok_bot_collaboration::content::Earlier {
+                request: format!("record-{text}:{}", "a".repeat(19_000)),
+                reply: "ok".into(),
+            },
+        )
+    });
+    for (day, fails) in [(0, true), (1, false), (2, false)] {
+        let rows = history.clone();
+        let now = FIRST + day * DAY;
+        stage.dream_policy = Arc::new(move |placement, after| {
+            let from = if day == 2 {
+                assert_eq!(after.map(TurnId::as_str), Some("second"));
+                2
+            } else {
+                assert!(after.is_none());
+                0
+            };
+            placement.history = rows[from..].to_vec();
+            placement.fallback = Some(day != 0);
+        });
+        advance_dream(&stage, now).await;
+        let previous = stage
+            .dreaming()
+            .last_record(&tenant(), &bot())
+            .await
+            .unwrap();
+        assert_eq!(
+            previous.as_ref().map(|record| record.at),
+            (day != 0).then_some(now - DAY)
+        );
+        let work = stage.work().await.remove(0);
+        assert_eq!(work.text.contains("record-first:"), day < 2);
+        assert_eq!(work.text.contains("record-second:"), day < 2);
+        assert_eq!(work.text.contains("record-third:"), day == 2);
+        stage.claim(&work).await;
+        assert_eq!(
+            stage
+                .dreaming()
+                .last_record(&tenant(), &bot())
+                .await
+                .unwrap(),
+            previous
+        );
+        stage.pass(1000);
+        if fails {
+            stage.fail(&work).await;
+        } else {
+            stage.complete(&work, "done").await;
+        }
+        let reopened = Stage::at(stage.dir(), Arc::new(NoopPlatform), now + 1000);
+        let record = reopened
+            .dreaming()
+            .last_record(&tenant(), &bot())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.at, now);
+        assert_eq!(record.template.as_deref(), Some("fast"));
+        assert_eq!(record.fallback, Some(day != 0));
+        assert_eq!(record.deferred_turns, (day < 2).then_some(1));
+        assert_eq!(
+            record.outcome,
+            if fails {
+                DreamOutcome::Failed
+            } else {
+                DreamOutcome::Succeeded
+            }
+        );
+        assert_eq!(record.reason, None);
+        assert_eq!(
+            record.occurrence_key,
+            format!("dream/\"bot\"/UTC/2026-01-0{}", day + 1)
+        );
+    }
+}
+
+#[tokio::test]
 async fn host_restart_after_trigger_commit_before_dispatch_runs_turn_once() {
     let mut stage = Stage::new(NOW).await;
     stage
@@ -215,7 +321,7 @@ async fn host_restart_after_trigger_commit_before_dispatch_runs_turn_once() {
     assert_eq!(main_turns(&stage).await, 1);
 
     // Reopen store in a brand new Host process at the same timestamp.
-    let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopChannel), FIRST);
+    let restarted = Stage::at(stage.dir(), std::sync::Arc::new(NoopPlatform), FIRST);
     advance_dream(&restarted, FIRST).await;
     assert_eq!(main_turns(&restarted).await, 1);
 
@@ -438,6 +544,23 @@ async fn ownership_bot_standing_and_multi_bot_isolation() {
     ));
     assert_eq!(main_turns(&stage).await, 0);
     assert!(stage.work().await.is_empty());
+    let skipped = stage
+        .dreaming()
+        .last_record(&tenant(), &bot())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(skipped.outcome, DreamOutcome::Skipped);
+    assert_eq!(skipped.reason, Some(DreamReason::BotSuspended));
+    assert_eq!((skipped.template, skipped.fallback), (None, None));
+    assert_eq!(
+        stage
+            .dreaming()
+            .last_record(&tenant(), &other_bot)
+            .await
+            .unwrap(),
+        None
+    );
 
     // Active again on Night 2: `bot` triggers once; `bot2` stays at 0 turns.
     set_standing(&stage, Standing::Active).await;
@@ -532,7 +655,7 @@ async fn preexisting_per_night_receipt_prevents_duplicate_turn_and_advances_row(
 async fn dreaming_isolated_from_push_deeds_asks_unread_and_main_session() {
     let mut stage = Stage::new(NOW).await;
     stage
-        .channels()
+        .messaging()
         .allow(&tenant(), &owner(), &bot(), "fake".into(), "direct".into())
         .await
         .unwrap();
@@ -563,7 +686,7 @@ async fn dreaming_isolated_from_push_deeds_asks_unread_and_main_session() {
         .unwrap();
     assert!(!before.unread());
     let before_deliveries = stage
-        .channels()
+        .messaging()
         .deliveries(&tenant(), &bot(), 99)
         .await
         .unwrap()
@@ -621,7 +744,7 @@ async fn dreaming_isolated_from_push_deeds_asks_unread_and_main_session() {
 
     // No push delivery was queued for the dreaming reply.
     let after_deliveries = stage
-        .channels()
+        .messaging()
         .deliveries(&tenant(), &bot(), 99)
         .await
         .unwrap()
@@ -679,6 +802,16 @@ async fn offline_device_supersedes_queued_dreaming_turns_across_nights() {
     assert_eq!(stage.ending(&turn1).await, Some(Ending::Superseded));
     assert_eq!(stage.ending(&turn2).await, Some(Ending::Superseded));
     assert_eq!(stage.ending(&turn3).await, None);
+    let replaced = stage
+        .dreaming()
+        .last_record(&tenant(), &bot())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replaced.at, FIRST + DAY);
+    assert_eq!(replaced.outcome, DreamOutcome::Superseded);
+    assert_eq!(replaced.reason, Some(DreamReason::Superseded));
+    assert_eq!(replaced.template, None);
 
     // When the device comes online, only the latest dreaming turn dispatches.
     stage.set(FIRST + 2 * DAY);
@@ -740,7 +873,7 @@ async fn a_kill_at_any_dreaming_commit_loses_no_night_and_repeats_none() {
     for point in 0..32 {
         let dir = TempDir::new().unwrap();
         let killed = testing::kill_at_write(TEST, dir.path(), point);
-        let mut recovered = Stage::at(dir.path(), Arc::new(NoopChannel), FIRST);
+        let mut recovered = Stage::at(dir.path(), Arc::new(NoopPlatform), FIRST);
         // After any crash point, replaying enable + advance(FIRST) must reach the exact same
         // single-turn, next-night state without losing or duplicating the night's dream.
         recovered
@@ -793,14 +926,14 @@ impl byok_bot_collaboration::turns::Product for CrashProduct {
     }
 }
 
-struct NoopChannel;
+struct NoopPlatform;
 
 #[async_trait::async_trait]
-impl byok_bot_collaboration::channel::Channel for NoopChannel {
+impl byok_bot_collaboration::messaging::Platform for NoopPlatform {
     async fn send(
         &self,
-        _: byok_bot_collaboration::channel::Outgoing<'_>,
-    ) -> byok_bot_collaboration::channel::Sent {
+        _: byok_bot_collaboration::messaging::Outgoing<'_>,
+    ) -> byok_bot_collaboration::messaging::Sent {
         unreachable!()
     }
 
@@ -809,7 +942,7 @@ impl byok_bot_collaboration::channel::Channel for NoopChannel {
         _: &byok_kernel::TenantId,
         _: &str,
         _: &str,
-    ) -> byok_bot_collaboration::channel::Found {
+    ) -> byok_bot_collaboration::messaging::Found {
         unreachable!()
     }
 }

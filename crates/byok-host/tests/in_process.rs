@@ -21,6 +21,7 @@ use byok_device::workspaces::AgentWorkspaces;
 use byok_host::http::{AddressKey, App, Failure, Live, Settings, Usage};
 use byok_host::runs::Runs;
 use byok_kernel::Executor;
+use byok_kernel::attempt::{Attempt, Outcome, Phase, Report, Settlement};
 use byok_platform::key_store::KeyStoreError;
 use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root as TreeRoot};
 use byok_runtime::testing::ScriptedRuntime;
@@ -364,7 +365,7 @@ async fn start_device(
     (watched, blobs, running)
 }
 
-async fn wait_outcome(app: &App, owner: &str, attempt: &str) -> String {
+async fn wait_outcome(app: &App, owner: &str, attempt: &str) -> Attempt {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let state = app
@@ -378,8 +379,8 @@ async fn wait_outcome(app: &App, owner: &str, attempt: &str) -> String {
             .unwrap()
             .unwrap()
             .value;
-        if let Some(outcome) = state.outcome() {
-            return format!("{outcome:?}");
+        if state.outcome().is_some() {
+            return state;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -582,7 +583,22 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
         hold_ms: 10_000,
         ..Settings::default()
     };
-    let (app, contents) = make_app(&place, settings);
+    struct Inbox;
+    #[async_trait]
+    impl byok_host::runs::AgentMessageConsumer for Inbox {
+        async fn consume(
+            &self,
+            input: byok_host::runs::AgentMessageInput<'_>,
+        ) -> Result<byok_host::runs::AgentMessageDecision, byok_store::StoreError> {
+            assert_eq!(input.payload.body.as_str(), "first reply");
+            Ok(byok_host::runs::AgentMessageDecision {
+                outcome: byok_wire::v9::agent::Disposition::Accepted,
+                reason_code: None,
+            })
+        }
+    }
+    let (mut app, contents) = make_app(&place, settings);
+    app.runs = app.runs.with_agent_messages(Arc::new(Inbox));
     let logged = Arc::new(Mutex::new(Vec::<String>::new()));
     let poll_active = Arc::new(AtomicUsize::new(0));
     let poll_dropped = Arc::new(Notify::new());
@@ -682,6 +698,7 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
         runtime: Arc::new(RecordingRuntime {
             inner: ScriptedRuntime::new(Descriptor {
                 id: Executor::new("pi").unwrap(),
+                mcp_servers: true,
                 ..ScriptedRuntime::plain().descriptor().clone()
             }),
             prompts: prompts.clone(),
@@ -718,11 +735,10 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
     submit_offer(&app, "a", "first", &device_id, &offer1)
         .await
         .unwrap();
-    assert!(
-        wait_outcome(&app, "a", "first.1")
-            .await
-            .starts_with("Completed")
-    );
+    assert!(matches!(
+        wait_outcome(&app, "a", "first.1").await.outcome(),
+        Some(Outcome::Completed { .. })
+    ));
 
     // Wait past the 2-second token lifetime so task 2 forces token renewal + blob download.
     tokio::time::sleep(Duration::from_millis(2_500)).await;
@@ -744,11 +760,10 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
     submit_offer(&app, "a", "second", &device_id, &offer2)
         .await
         .unwrap();
-    assert!(
-        wait_outcome(&app, "a", "second.1")
-            .await
-            .starts_with("Completed")
-    );
+    assert!(matches!(
+        wait_outcome(&app, "a", "second.1").await.outcome(),
+        Some(Outcome::Completed { .. })
+    ));
 
     // Direct Blobs::fetch against the readable blob returns exact bytes.
     let blob_ref = BlobRef {
@@ -775,7 +790,32 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
         );
     }
 
-    // Task 3: Host cancellation stops a running task and preserves Cancelled outcome (I3).
+    // A real device waits for the Host disposition before completing.
+    let mut reply = offer_payload("agent");
+    reply["agentMemory"] = json!("none");
+    reply["instruction"] = json!("first reply");
+    reply["messageEgress"] = json!({
+        "mode": "required", "contract": "conversation-turn/v1",
+        "contentType": "text/markdown", "maxBytes": 65536,
+    });
+    submit_offer(&app, "a", "reply", &device_id, &reply)
+        .await
+        .unwrap();
+    assert!(matches!(
+        wait_outcome(&app, "a", "reply.1").await.outcome(),
+        Some(Outcome::Completed { .. })
+    ));
+    assert!(
+        watched
+            .answers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, answer)| *kind == MessageType::AgentMessagePublish
+                && *answer == MailAnswer::Accepted)
+    );
+
+    // Host cancellation stops a running task and preserves Cancelled outcome (I3).
     let mut offer3 = offer_payload("agent");
     offer3["agentMemory"] = json!("none");
     offer3["instruction"] = json!("endless");
@@ -804,8 +844,11 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
         )
         .await
         .unwrap();
-    let outcome = wait_outcome(&app, "a", "cancel-me.1").await;
-    assert!(outcome.starts_with("Cancelled"), "{outcome}");
+    let attempt = wait_outcome(&app, "a", "cancel-me.1").await;
+    assert!(
+        matches!(attempt.outcome(), Some(Outcome::Cancelled { .. })),
+        "{attempt:?}"
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         while !closed.load(SeqCst) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -939,6 +982,21 @@ impl Control for ChildControl {
 }
 
 fn assert_no_listening_tcp_sockets() {
+    #[cfg(windows)]
+    {
+        let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; @(Get-NetTCPConnection | Where-Object { $_.State -eq 'Listen' -and $_.OwningProcess -eq [int]$env:BYOK_TEST_PID }).Count"])
+        .env("BYOK_TEST_PID", std::process::id().to_string())
+        .output().expect("inspect TCP listeners");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let listeners = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(listeners.trim(), "0", "unexpected listening TCP sockets");
+    }
     #[cfg(target_os = "macos")]
     {
         let pid = std::process::id().to_string();
@@ -1257,10 +1315,18 @@ async fn in_process_sigkill_crash_recovery_and_zero_tcp_sockets() {
     );
 
     // I7: the already-started task must NOT execute again after restart.
-    let outcome = wait_outcome(&app, "a", "crash-run.1").await;
+    let attempt = wait_outcome(&app, "a", "crash-run.1").await;
     assert!(
-        !outcome.starts_with("Completed"),
-        "expected non-completed recovery outcome, got {outcome}"
+        matches!(
+            attempt.phase(),
+            Phase::Settled {
+                settlement: Settlement::Installation {
+                    report: Report::Interrupted,
+                    ..
+                }
+            }
+        ),
+        "expected the original attempt to report interruption, got {attempt:?}"
     );
     assert_eq!(
         starts.load(SeqCst),

@@ -4,7 +4,7 @@
 //! commit-ordered `change_seq`. Business bodies stay in their owning rows (`Answer`, `Card`,
 //! `Question`, `Thread`, and host approval rows).
 
-use super::channel::{Attention, Audience, BlockKind};
+use super::messaging::{Attention, Audience, BlockKind};
 use crate::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId};
 use byok_kernel::AttemptId;
 use serde::{Deserialize, Serialize};

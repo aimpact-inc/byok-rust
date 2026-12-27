@@ -2,11 +2,11 @@
 
 use super::acts::kind;
 use super::{Choice, Product, backend};
-use crate::channel;
 use crate::content::{
     self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
     ProposedChange, Reported, Role, RoutineState, State, ThreadState, cut, message, read_answer,
 };
+use crate::messaging;
 use crate::rules::{
     Action, Authority, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines,
     Outcome, Plan, Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
@@ -361,7 +361,7 @@ pub(super) fn proposable(
     let names: BTreeSet<_> = actions.iter().collect();
     let proposable = names.into_iter().map(|name| {
         // It is a tool of the Host, and what it sends has no card.
-        if name == channel::SEND {
+        if name == messaging::SEND {
             return Err(NotOffered(name.clone()));
         }
         let definition = registry.action(name)?.definition();
@@ -541,7 +541,7 @@ impl Listener for Ear {
             Some(Heard::NotStarted { .. }) | None => None,
         };
         let (thread, turn, now) = (ended.thread, ended.turn, ended.step.now);
-        rows.extend(channel::queue(store, tenant, thread, turn, text, made, now).await?);
+        rows.extend(messaging::queue(store, tenant, thread, turn, text, made, now).await?);
         Ok(rows)
     }
 }

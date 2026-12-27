@@ -4,6 +4,7 @@
 //! from the handle of one of its directories, one name at a time and through no link. So nothing
 //! outside is reached, also when a name is swapped during the call.
 
+use super::overflow::Overflow;
 use byok_platform::directory::{Directory, FileVersion, Kind, ReplaceError};
 use byok_platform::shell;
 use byok_runtime::FileRoot;
@@ -12,12 +13,14 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 pub(super) struct Files {
     cwd: PathBuf,
     home: Option<PathBuf>,
     limit: Option<Limit>,
+    pub(super) overflow: Option<Arc<Overflow>>,
 }
 
 /// The only directories that a call may use.
@@ -145,6 +148,7 @@ fn not_regular() -> io::Error {
 /// What can be read at a path.
 pub(super) enum Opened {
     File(File),
+    Overflow(File),
     Folder(Directory),
 }
 
@@ -183,6 +187,7 @@ impl Files {
             cwd,
             home,
             limit: limit.transpose()?,
+            overflow: None,
         })
     }
 
@@ -243,10 +248,18 @@ impl Files {
     }
 
     fn open_exactly(&self, path: &Path) -> Result<Opened, Failure> {
+        if let Some(overflow) = &self.overflow
+            && let Some(relative) = overflow.relative(path)
+        {
+            return overflow
+                .open(relative)
+                .map(Opened::Overflow)
+                .map_err(Into::into);
+        }
         if let Some(limit) = &self.limit
             && limit.by == By::Task
         {
-            let target = limit.target(path, false)?;
+            let target = limit.target(path, false, self.overflow.as_deref())?;
             return match target.open() {
                 Err(error) if error.is(io::ErrorKind::IsADirectory) => {
                     let folder = target.directory.open_dir(&target.path);
@@ -256,6 +269,15 @@ impl Files {
                 }
                 file => file.map(Opened::File),
             };
+        }
+        // An alias cannot turn a worker-owned result into a general file read.
+        if let Some(overflow) = &self.overflow
+            && overflow.has_files()
+            && path
+                .canonicalize()
+                .is_ok_and(|path| overflow.relative(&path).is_some())
+        {
+            return Err(Failure::Denied(By::Task, Denial::Link));
         }
         // Looked at first, because to open a pipe can take forever.
         let metadata = fs::metadata(path)?;
@@ -268,14 +290,34 @@ impl Files {
         Ok(Opened::File(File::open(path)?))
     }
 
+    fn refuse_overflow_write(&self, path: &Path) -> Result<(), Failure> {
+        if self
+            .overflow
+            .as_ref()
+            .is_some_and(|overflow| overflow.relative(path).is_some())
+        {
+            return Err(Failure::Denied(By::Task, Denial::ReadOnly));
+        }
+        Ok(())
+    }
+
     /// Creates the directories above a file.
     pub(super) fn create_parents(&self, path: &Path) -> Result<(), Failure> {
+        self.refuse_overflow_write(path)?;
         if let Some(limit) = &self.limit {
-            let target = limit.target(path, true)?;
+            let target = limit.target(path, true, self.overflow.as_deref())?;
             let parent = target.path.parent().unwrap_or(Path::new(""));
             let created = target.directory.create_shared_dir_all(parent);
             created.map_err(|error| target.explain(error))?;
         } else if let Some(parent) = path.parent() {
+            if self
+                .overflow
+                .as_ref()
+                .is_some_and(|overflow| overflow.has_files())
+                && let Some(existing) = parent.ancestors().find_map(|dir| dir.canonicalize().ok())
+            {
+                self.refuse_overflow_write(&existing)?;
+            }
             fs::create_dir_all(parent)?;
         }
         Ok(())
@@ -283,8 +325,9 @@ impl Files {
 
     /// The file that a change of `path` is for. Without a limit that is what a link leads to.
     pub(super) fn target(&self, path: &Path) -> Result<Target, Failure> {
+        self.refuse_overflow_write(path)?;
         if let Some(limit) = &self.limit {
-            return limit.target(path, true);
+            return limit.target(path, true, self.overflow.as_deref());
         }
         let is_directory = || io::Error::from(io::ErrorKind::IsADirectory);
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -297,6 +340,7 @@ impl Files {
             }
             real => real?,
         };
+        self.refuse_overflow_write(&real)?;
         if real.is_dir() {
             return Err(is_directory().into());
         }
@@ -313,7 +357,12 @@ impl Files {
 
 impl Limit {
     /// The deepest root above the path decides.
-    fn target(&self, path: &Path, write: bool) -> Result<Target, Failure> {
+    fn target(
+        &self,
+        path: &Path,
+        write: bool,
+        overflow: Option<&Overflow>,
+    ) -> Result<Target, Failure> {
         let by = self.by;
         let found = self.roots.iter().flat_map(|root| {
             let below = root
@@ -333,12 +382,27 @@ impl Limit {
         let mut writable = root.writable;
         // A root inside this one can be spelled in another case, or with a short name.
         let mut directory = target.directory.open_dir(Path::new(""))?;
+        let refuse = |id| {
+            if overflow.is_some_and(|overflow| overflow.is_directory(id)) {
+                let reason = if write {
+                    Denial::ReadOnly
+                } else {
+                    Denial::Link
+                };
+                return Err(Failure::Denied(by, reason));
+            }
+            Ok(())
+        };
+        if overflow.is_some() {
+            refuse(directory.id()?)?;
+        }
         let mut parts = below.components();
         while let Some(part) = parts.next()
             && let Ok(next) = directory.open_dir(part.as_ref())
         {
             directory = next;
             let id = directory.id()?;
+            refuse(id)?;
             for root in &self.roots {
                 if root.directory.id()? == id {
                     writable = root.writable;

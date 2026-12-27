@@ -301,3 +301,6 @@ fn line_ending(text: &str, at: usize) -> &'static str {
         None => "\n",
     }
 }
+
+#[cfg(test)]
+mod hashline;

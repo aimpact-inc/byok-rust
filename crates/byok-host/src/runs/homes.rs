@@ -72,6 +72,8 @@ const PREPARATION_CAPABILITY: &str = "agent-input-preparation-v9";
 pub(crate) struct Greeting {
     pub(crate) takes_homes: bool,
     #[serde(default)]
+    pub(crate) messages: bool,
+    #[serde(default)]
     pub(crate) takes_preparations: bool,
 }
 
@@ -306,6 +308,9 @@ impl Runs {
         capabilities: &[String],
     ) -> Result<(), StoreError> {
         let said = Greeting {
+            messages: capabilities
+                .iter()
+                .any(|name| name == "agent-message-egress"),
             takes_homes: capabilities.iter().any(|name| name == CAPABILITY),
             takes_preparations: capabilities
                 .iter()

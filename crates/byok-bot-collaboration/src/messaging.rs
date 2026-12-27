@@ -1,4 +1,4 @@
-//! Talks with the owner of a Bot over a channel, such as a chat platform.
+//! Talks with the owner of a Bot over a chat platform.
 //!
 //! What goes out is a [`Delivery`]: it is queued in the commit that ends its turn, and each attempt
 //! to send it is one action of [`Actions`]. So an attempt is never repeated, and one without an
@@ -6,13 +6,13 @@
 //! of its own.
 //!
 //! What comes in starts a turn only when the owner sent it, and the adapter of the platform has to
-//! verify who sent it. The product owns the clock: [`Channels::due`] lists messages to send or
-//! retract. Each needs a task of its own because [`Channels::send`] waits for the platform.
+//! verify who sent it. The product owns the clock: [`Messaging::due`] lists messages to send or
+//! retract. Each needs a task of its own because [`Messaging::send`] waits for the platform.
 
 mod out;
 mod route;
 
-pub use crate::rules::channel::{
+pub use crate::rules::messaging::{
     Attention, Audience, Became, BlockKind, Content, Delivery, DeliveryPolicy, OutputDecision,
     OutputKind, Received, Refused, Sender, Shown, Strangers, Unheard, Waits, attention,
     decide_output,
@@ -22,7 +22,7 @@ pub use out::{ended, queue, send_action};
 pub use route::{Allowed, Reply, Token};
 
 use crate::content::name;
-use crate::rules::channel::{NoRoute, Route, hear};
+use crate::rules::messaging::{NoRoute, Route, hear};
 use crate::rules::{Coalesce, Message, Root, Thread};
 use crate::store::rows::{Record, change};
 use crate::store::{Error as BotError, Find, Request};
@@ -49,23 +49,23 @@ const MAX_CONFLICTS: usize = 32;
 
 /// The adapter of the chat platforms. It verifies and translates; the Host decides.
 #[async_trait]
-pub trait Channel: Send + Sync {
+pub trait Platform: Send + Sync {
     /// Sends one message. Whoever is not sure whether it arrived says [`Sent::Unknown`]. It is
     /// dropped after [`SEND_MS`].
     async fn send(&self, message: Outgoing<'_>) -> Sent;
 
     /// Whether the platform has the delivery with this id. The answer has to be certain, because
     /// one that is not there is sent again.
-    async fn find(&self, tenant: &TenantId, channel: &str, delivery: &str) -> Found;
+    async fn find(&self, tenant: &TenantId, platform: &str, delivery: &str) -> Found;
 
     /// Whether the adapter supports retracting or marking handled an already-accepted message.
-    fn supports_retract(&self, _channel: &str) -> bool {
+    fn supports_retract(&self, _platform: &str) -> bool {
         false
     }
 
     /// Best-effort retract/update for an already-accepted message. Returns `false` when the
     /// platform does not support it or retraction failed; message history is preserved either way.
-    async fn retract(&self, _tenant: &TenantId, _channel: &str, _message_id: &str) -> bool {
+    async fn retract(&self, _tenant: &TenantId, _platform: &str, _message_id: &str) -> bool {
         false
     }
 }
@@ -75,7 +75,7 @@ pub struct Outgoing<'a> {
     pub tenant: &'a TenantId,
     /// The same in every attempt, so it can be the idempotency key of the platform.
     pub delivery: &'a str,
-    pub channel: &'a str,
+    pub platform: &'a str,
     pub to: To<'a>,
     pub content: &'a Content,
 }
@@ -114,10 +114,10 @@ pub enum Found {
     Unknown,
 }
 
-/// A message that came in over a channel.
+/// A message that came in from a chat platform.
 #[derive(Clone, Debug)]
 pub struct Incoming {
-    pub channel: String,
+    pub platform: String,
     /// The id of the message on the platform. It can be unique only within its conversation.
     pub message: String,
     /// The main thread of the Bot in whose conversation it stands.
@@ -162,7 +162,7 @@ pub enum Error {
     Store(#[from] StoreError),
 }
 
-/// A delivery whose time has come. See [`Channels::send`].
+/// A delivery whose time has come. See [`Messaging::send`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Due {
     pub tenant: TenantId,
@@ -171,18 +171,18 @@ pub struct Due {
 
 /// `actions` has [`send_action`] in its registry, and its asker calls [`ended`].
 #[derive(Clone)]
-pub struct Channels {
+pub struct Messaging {
     store: Arc<dyn RunStore>,
     actions: Actions,
 }
 
-impl fmt::Debug for Channels {
+impl fmt::Debug for Messaging {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Channels").finish_non_exhaustive()
+        f.debug_struct("Messaging").finish_non_exhaustive()
     }
 }
 
-impl Channels {
+impl Messaging {
     pub fn new(store: Arc<dyn RunStore>, actions: Actions) -> Self {
         Self { store, actions }
     }
@@ -242,12 +242,12 @@ impl Channels {
             return Ok(Heard::Unheard(why));
         }
         let conversation = incoming.group.as_deref().unwrap_or_default();
-        let platform = format!("{}/{conversation}/{}", incoming.channel, incoming.message);
+        let platform = format!("{}/{conversation}/{}", incoming.platform, incoming.message);
         let key = name(incoming.thread.as_str(), &platform, 0);
         let received = Received {
             key: key.clone(),
             thread: incoming.thread.clone(),
-            channel: incoming.channel,
+            platform: incoming.platform,
             message: incoming.message,
             at: now,
             became: heard.map_or_else(Became::Unheard, |()| Became::Nothing),
@@ -343,7 +343,7 @@ impl Channels {
         for _ in 0..MAX_CONFLICTS {
             let found = self.load::<Delivery>(tenant, delivery).await?;
             let found = found.filter(|(delivery, _)| {
-                delivery.channel == incoming.channel && delivery.bot == *thread.bot()
+                delivery.platform == incoming.platform && delivery.bot == *thread.bot()
             });
             let Some((delivery, revision)) = found else {
                 return Ok(false);
@@ -414,10 +414,10 @@ impl Channels {
         tenant: &TenantId,
         by: &PersonId,
         bot: &BotId,
-        channel: String,
+        platform: String,
         target: String,
     ) -> Result<(), Error> {
-        self.switch(tenant, by, bot, Some((channel, target))).await
+        self.switch(tenant, by, bot, Some((platform, target))).await
     }
 
     /// Takes that back. Nothing more goes out that way, also not what waits.
@@ -443,17 +443,17 @@ impl Channels {
             let revision = row.as_ref().map(|(_, revision)| *revision);
             let before = row.and_then(|(push, _)| push.allowed);
             let is_same = match (&before, &to) {
-                (Some(before), Some((channel, target))) => {
-                    before.channel == *channel && before.target == *target
+                (Some(before), Some((platform, target))) => {
+                    before.platform == *platform && before.target == *target
                 }
                 (None, None) => true,
                 (Some(_), None) | (None, Some(_)) => false,
             };
             if !is_same {
                 let count = revision.unwrap_or_default();
-                let allowed = to.as_ref().map(|(channel, target)| Allowed {
+                let allowed = to.as_ref().map(|(platform, target)| Allowed {
                     id: name(bot.as_str(), &format!("push/{count}"), 0),
-                    channel: channel.clone(),
+                    platform: platform.clone(),
                     target: target.clone(),
                     by: by.clone(),
                     at: self.now(),
@@ -521,7 +521,7 @@ impl Channels {
                 return Err(Error::NotAgain);
             }
             let (to, check) = match way(&*self.store, tenant, &old, now).await? {
-                Ok(way) => ((old.route.clone(), old.channel.clone()), way.check()),
+                Ok(way) => ((old.route.clone(), old.platform.clone()), way.check()),
                 Err(_) => {
                     let allowed = allowed(&*self.store, tenant, &old.bot).await?;
                     let (allowed, check) = allowed.ok_or(Error::NoRoute)?;

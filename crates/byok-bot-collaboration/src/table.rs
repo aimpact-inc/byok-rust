@@ -1,4 +1,4 @@
-//! What [`channel`](crate::channel), [`dream`](crate::dream) and [`routine`](crate::routine) do
+//! What [`messaging`](crate::messaging), [`dream`](crate::dream) and [`routine`](crate::routine) do
 //! with the rows of their own.
 
 use crate::store::rows::{Record, decode};

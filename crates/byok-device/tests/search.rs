@@ -111,6 +111,14 @@ async fn recording_provider(body: String) -> (String, Arc<AtomicUsize>, Sent) {
 }
 
 async fn provider_response(status: StatusCode, body: String) -> (String, Arc<AtomicUsize>, Sent) {
+    reply_sequence(status, status, body).await
+}
+
+async fn reply_sequence(
+    first: StatusCode,
+    later: StatusCode,
+    body: String,
+) -> (String, Arc<AtomicUsize>, Sent) {
     let sent = Sent::default();
     let sent_task = sent.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -131,7 +139,11 @@ async fn provider_response(status: StatusCode, body: String) -> (String, Arc<Ato
                     let sent = sent.clone();
                     let body = body.clone();
                     async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
+                        let status = if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            first
+                        } else {
+                            later
+                        };
                         let headers = req.headers().clone();
                         let address = format!("http://mock{}", req.uri());
                         let pairs: BTreeMap<String, String> = url::Url::parse(&address)
@@ -461,6 +473,14 @@ fn target_at(provider: SearchToolProvider, endpoint: String) -> SearchToolTarget
 }
 
 async fn ask(providers: Vec<SearchToolTarget>, arguments: Value) -> Result<Value, String> {
+    ask_with_keys(providers, arguments, &[SEARCH_KEY_MARKER]).await
+}
+
+async fn ask_with_keys(
+    providers: Vec<SearchToolTarget>,
+    arguments: Value,
+    keys: &[&str],
+) -> Result<Value, String> {
     let dir = tempfile::tempdir().unwrap();
     let root = DeviceRoot::open(&dir.path().canonicalize().unwrap().join("root")).unwrap();
     let search = Search::open(&root, Box::new(MemorySecrets::default())).unwrap();
@@ -472,7 +492,11 @@ async fn ask(providers: Vec<SearchToolTarget>, arguments: Value) -> Result<Value
         }),
         max_searches: None,
     };
-    let key = SlotChange::Set(vec![ProviderKey::new(SEARCH_KEY_MARKER.into())]);
+    let key = SlotChange::Set(
+        keys.iter()
+            .map(|key| ProviderKey::new((*key).into()))
+            .collect(),
+    );
     search
         .put(policy, BTreeMap::from([("slot".into(), key)]))
         .unwrap();
@@ -691,4 +715,42 @@ async fn a_filter_that_a_provider_cannot_take_is_refused_before_a_request() {
         assert!(refused.is_err());
     }
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn only_an_explicit_capacity_rejection_advances_the_slot_key() {
+    let provider = SearchToolProvider::Tavily;
+    let second = "another-local-fixture";
+    let mut body = answer_of(provider, "https://example.com/");
+    body["answer"] = json!(format!("{SEARCH_KEY_MARKER} {second}"));
+    for status in [
+        StatusCode::PAYMENT_REQUIRED,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::BAD_REQUEST,
+    ] {
+        let (endpoint, _, sent) = reply_sequence(status, StatusCode::OK, body.to_string()).await;
+        let result = ask_with_keys(
+            vec![target_at(provider, endpoint)],
+            json!({"query":"rust","allowedDomains":["example.com"]}),
+            &[SEARCH_KEY_MARKER, second],
+        )
+        .await;
+        let requests = sent.lock().unwrap();
+        if status == StatusCode::BAD_REQUEST {
+            assert!(result.is_err());
+            assert_eq!(requests.len(), 1);
+            continue;
+        }
+        let found = result.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, requests[1].0);
+        assert_eq!(
+            requests[0].1["authorization"],
+            format!("Bearer {SEARCH_KEY_MARKER}")
+        );
+        assert_eq!(requests[1].1["authorization"], format!("Bearer {second}"));
+        assert_eq!(found["results"][0]["url"], "https://example.com/");
+        assert!(!found.to_string().contains(SEARCH_KEY_MARKER));
+        assert!(!found.to_string().contains(second));
+    }
 }

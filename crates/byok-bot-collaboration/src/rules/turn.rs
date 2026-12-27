@@ -1,4 +1,4 @@
-use super::channel::Audience;
+use super::messaging::Audience;
 use super::work::WorkClass;
 use super::{Quote, Refusal, Refused, Said};
 use crate::{CardId, QuestionId, ThreadId, TurnId};
@@ -64,7 +64,7 @@ pub enum Source {
     /// Something outside the conversation happened: a schedule came due, or a product reports an
     /// event.
     Event { request: String },
-    /// Nightly memory consolidation on the main thread. Never pushes to channels, never polls the
+    /// Nightly memory consolidation on the main thread. Never pushes to a chat platform, never polls the
     /// owner or opens threads/routines, and runs in its own fresh session.
     Dream { request: String },
     /// Another turn of the Bot asked for it. It opened this thread, gave it more work, or goes on

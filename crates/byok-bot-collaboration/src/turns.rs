@@ -63,6 +63,28 @@ const LATER_MS: u64 = 60 * 60 * 1000;
 /// What a product decides about its Bots.
 #[async_trait]
 pub trait Product: Send + Sync {
+    /// Require one message in addition to the result document. The product must
+    /// install its consumer when constructing Turns. Dreams never publish messages.
+    async fn message_egress(
+        &self,
+        _tenant: &TenantId,
+        _thread: &Thread,
+        _turn: &Turn,
+    ) -> Result<Option<byok_wire::v9::offer::MessageEgress>, StoreError> {
+        Ok(None)
+    }
+
+    /// Select a scheduled dream's template and optional completed history together. `after`
+    /// is the last turn covered by a successful dream, not the last one offered.
+    async fn dream_placement(
+        &self,
+        tenant: &TenantId,
+        thread: &Thread,
+        _after: Option<&TurnId>,
+    ) -> Result<crate::dream::DreamPlacement, StoreError> {
+        self.place(tenant, thread).await.map(Into::into)
+    }
+
     /// Called before publishing a successful coordinated main-thread answer. Products with
     /// mutable assignments return their conditional writes or withhold the answer. No external
     /// effects here: a write conflict repeats this decision against the latest assignment.
@@ -80,6 +102,17 @@ pub trait Product: Send + Sync {
 
     /// What a new thread of a Bot can work with. The Bot chooses from it when it opens the thread.
     async fn choice(&self, tenant: &TenantId, bot: &BotId) -> Result<Choice, StoreError>;
+
+    /// Restrictions and current draft choices for this Bot and turn. Include mutable
+    /// catalog revisions in [`Place::basis`] when they must still hold at commit.
+    async fn outcome_offer(
+        &self,
+        _tenant: &TenantId,
+        _thread: &Thread,
+        _turn: &Turn,
+    ) -> Result<Option<content::OutcomeOffer>, StoreError> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +247,21 @@ impl fmt::Debug for Turns {
 
 impl Turns {
     pub fn new(parts: Parts) -> Self {
+        Self::build(parts, None)
+    }
+
+    /// Both the HTTP application and the Bot writer must use [`Self::runs`].
+    pub fn new_with_agent_messages(
+        parts: Parts,
+        consumer: Arc<dyn byok_host::runs::AgentMessageConsumer>,
+    ) -> Self {
+        Self::build(parts, Some(consumer))
+    }
+
+    fn build(
+        parts: Parts,
+        consumer: Option<Arc<dyn byok_host::runs::AgentMessageConsumer>>,
+    ) -> Self {
         let Parts {
             store,
             actions,
@@ -231,7 +279,10 @@ impl Turns {
             store: store.clone(),
             environment: environment.clone(),
         };
-        let runs = Runs::new(store, blobs, Arc::new(ear));
+        let mut runs = Runs::new(store, blobs, Arc::new(ear));
+        if let Some(consumer) = consumer {
+            runs = runs.with_agent_messages(consumer);
+        }
         Self {
             bots: Bots::new(runs.clone()),
             runs,
@@ -359,6 +410,26 @@ impl Turns {
             },
         };
         self.command(tenant, by, &call, now).await
+    }
+
+    /// Cancels the turn returned by [`Self::say`]. Coalesced messages share one turn.
+    /// A new call observes progress since the last one without repeating the stop.
+    pub async fn cancel_turn(
+        &self,
+        tenant: &TenantId,
+        by: &PersonId,
+        turn: &TurnId,
+        now: u64,
+    ) -> Result<crate::rules::TurnCancelResult, Error> {
+        let known = self.bots.turn(tenant, turn).await?.ok_or(Error::NotFound)?;
+        let call = Call::of_host(Intent::CancelTurn {
+            thread: known.thread,
+            turn: turn.clone(),
+        });
+        let Reply::Cancel(receipt) = self.command(tenant, by, &call, now).await? else {
+            unreachable!("a keyless cancel always returns its cancellation receipt")
+        };
+        Ok(receipt)
     }
 
     /// Carries out a command of `by`, whom the Host has verified. Only the owner of a Bot has a say
@@ -1011,7 +1082,7 @@ impl Turns {
             self.bots.execute(tenant, &call, now).await?;
             Ok(Waits::No)
         };
-        let Some(request) = context
+        let Some(mut request) = context
             .request
             .clone()
             .filter(|_| turn.images().next().is_none())
@@ -1019,7 +1090,20 @@ impl Turns {
             let reason = "this version of the Host cannot give this request to an agent";
             return block(reason.into(), Vec::new()).await;
         };
-        let place = match self.product.place(tenant, &thread).await? {
+        let (placement, dream) = if turn.is_dream() {
+            crate::dream::placement(
+                &*self.product,
+                store,
+                tenant,
+                &thread,
+                &turn.id,
+                &mut request,
+            )
+            .await?
+        } else {
+            (self.product.place(tenant, &thread).await?, None)
+        };
+        let place = match placement {
             Placed::At(place) => *place,
             Placed::Nowhere { reason, basis } => return block(reason, basis).await,
         };
@@ -1054,16 +1138,6 @@ impl Turns {
             Introduced::Waits => return Ok(Waits::ForDevice),
             Introduced::Never(reason) => return block(reason, basis).await,
         };
-        let state = ear::state(store, &*self.product, tenant, &thread, &actions).await?;
-        let told = context.told(id, &turn.id, state.as_ref(), &actions);
-        let (before, revision) = load::<Told>(store, tenant, id.as_str()).await?;
-        // Only a turn that ended well has certainly read its message.
-        let knows = before.is_some_and(|before| {
-            let read = thread.last().is_some_and(|last| {
-                last.turn == before.turn && matches!(last.ending, Ending::Succeeded { .. })
-            });
-            read && before.state == told.state
-        });
         let tools_version = place.tools_version;
         let opening = context.opening(
             turn.authority,
@@ -1073,6 +1147,24 @@ impl Turns {
             tools_version,
             actions,
         );
+        let policy = self.product.outcome_offer(tenant, &thread, &turn).await?;
+        let mut opening = match opening.freeze(policy.as_ref()) {
+            Ok(opening) => opening,
+            Err(error) => return block(error.to_string(), basis).await,
+        };
+        if !turn.is_dream() {
+            opening.message_egress = self.product.message_egress(tenant, &thread, &turn).await?;
+        }
+        let state = ear::state(store, &*self.product, tenant, &thread, &opening.actions).await?;
+        let told = context.told(id, &turn.id, state.as_ref(), &opening.actions);
+        let (before, revision) = load::<Told>(store, tenant, id.as_str()).await?;
+        // Only a turn that ended well has certainly read its message.
+        let knows = before.is_some_and(|before| {
+            let read = thread.last().is_some_and(|last| {
+                last.turn == before.turn && matches!(last.ending, Ending::Succeeded { .. })
+            });
+            read && before.state == told.state
+        });
         let envelope = ear::envelope(&home, place.egress)?;
         let digest = match opening.digest(&envelope) {
             Ok(digest) => digest,
@@ -1096,7 +1188,9 @@ impl Turns {
             limits: place.limits,
             wait: place.wait,
             basis,
-            beside: vec![change(&told, revision)?],
+            beside: std::iter::once(change(&told, revision)?)
+                .chain(dream)
+                .collect(),
         };
         // Trying again would not help, so the owner has to know.
         let unfit = Mutex::new(None);

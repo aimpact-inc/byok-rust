@@ -11,7 +11,7 @@ mod message;
 mod servers;
 
 use crate::blobs::BlobError;
-use crate::gateway::{Gateway, Limits, Serving};
+use crate::gateway::{Gateway, Index, Limits, McpObservations, Serving};
 use crate::home::Homes;
 use crate::images::Images;
 use crate::mailbox::pause;
@@ -233,7 +233,7 @@ pub struct Turn {
     /// Why the turn failed. `None` when it did not, or when the device ended it.
     pub failure: Option<FailureClass>,
     /// See [`Workspaces::memory_evidence`]. Empty too when a cancellation or the limit of time ended
-    /// the turn, because that report does not wait for the end of the agent.
+    /// the turn, because that report does not require proof of the end of the agent.
     pub memory: MemoryEvidence,
     /// A completed execution has it when [`Work::result`] asks for one.
     pub document: Option<ResultDocument>,
@@ -262,8 +262,9 @@ pub struct Usage {
 
 /// Where messages to the coordinator go. No call may wait for the coordinator.
 pub trait Outbox: Send + Sync {
-    /// Makes the bytes of the report that `execution` has. They are stored with it, so this happens
-    /// once. `offer` is the stored content of the offer: a report is sealed for the terms in it, and
+    /// Makes the bytes of the report that `execution` has. A timeout may be encoded again with
+    /// final usage before the first send. All deliveries replay identical stored bytes.
+    /// `offer` is the stored content of the offer: a report is sealed for the terms in it, and
     /// after a restart nobody else has them. `turn` is `None` when no session was opened since the
     /// device started. A completed execution always has one. `cancel_reason` is that of the cancellation
     /// that fixed the report.
@@ -371,6 +372,13 @@ impl fmt::Debug for Executions {
 }
 
 impl Executions {
+    /// Reads this installation's toolset results for a live attempt. The index starts
+    /// when the worker is requested and is removed on revocation. Nothing is journaled.
+    pub fn mcp_observations(&self, attempt: &AttemptId) -> Option<McpObservations> {
+        let index = lock(&self.0.parts).observations.get(attempt).cloned()?;
+        Some(index.snapshot())
+    }
+
     /// Recovers every execution of the journal, before anything else can reach it. Nothing is
     /// recovered when one of them cannot be read.
     ///
@@ -541,6 +549,8 @@ struct Given {
     steer: Option<Steer>,
     /// With [`Input::Admitted`], and how long that took.
     work: Option<(Work, Duration)>,
+    /// Only the time limit asks the event reader for final accounting before encoding.
+    drain: Option<watch::Sender<bool>>,
     /// With an [`Input::Fail`] before the first turn.
     no_turn: Option<NoTurn>,
     /// With [`Input::Cancel`].
@@ -558,6 +568,7 @@ impl From<Input> for Given {
             content: String::new(),
             steer: None,
             work: None,
+            drain: None,
             no_turn: None,
             cancel_reason: None,
             body: None,
@@ -607,6 +618,7 @@ async fn until(is_true: &mut watch::Receiver<bool>) {
 /// What of the executions runs, or can still start something.
 #[derive(Default)]
 struct Parts {
+    observations: BTreeMap<AttemptId, Index>,
     /// At most one for an execution. It removes itself under the lock, when nothing waits.
     tasks: BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>,
     /// How many admissions go on. The task of an execution does not wait for its own.
@@ -720,6 +732,19 @@ impl Shared {
                 .chain(addresses),
         );
         Ok(servings)
+    }
+
+    async fn commit(&self, entry: &Entry, pinned_preparation: Option<&PreparationEntry>) {
+        while let Err(error) = match pinned_preparation {
+            Some(preparation) => {
+                self.journal
+                    .commit_with_preparation(entry, preparation)
+                    .await
+            }
+            None => self.journal.commit(entry).await,
+        } {
+            self.again(error).await;
+        }
     }
 
     async fn again(&self, error: impl fmt::Display) {
@@ -847,6 +872,7 @@ struct Reins {
     accepted: watch::Receiver<bool>,
     started: watch::Sender<Option<Started>>,
     steers: mpsc::UnboundedReceiver<Waiting>,
+    draining: watch::Receiver<bool>,
 }
 
 /// A steer, and how to acknowledge it.
@@ -880,6 +906,46 @@ enum Started {
 }
 
 impl Worker {
+    /// The time limit won the input queue. The event reader can still account for usage
+    /// flushed on shutdown. A timeout here is never proof of cleanup for StopWorker.
+    async fn drain_usage(&self, drain: watch::Sender<bool>, shared: &Shared, entry: &mut Entry) {
+        let Some(Started::Open(control, turn, _)) = self.started.borrow().clone() else {
+            return;
+        };
+        if drain.send(true).is_err() {
+            return;
+        }
+        let _ = tokio::time::timeout(byok_runtime::pipe::CLOSE_WITHIN, async {
+            let _ = control.interrupt().await;
+            let _ = control.close().await;
+            drain.closed().await;
+        })
+        .await;
+
+        // A crash before this commit replays the original timeout. No report has yet been
+        // sent. If the final usage cannot be sealed, keep the already sealed report.
+        let updated = {
+            let turn = lock(&turn);
+            if turn.last_usage.is_none() {
+                return;
+            }
+            shared
+                .outbox
+                .encode(&entry.execution, &entry.offer, Some(&turn), None, None)
+        };
+        match updated {
+            Ok(bytes) => {
+                entry.report = Some(bytes);
+                shared.commit(entry, None).await;
+            }
+            Err(error) => {
+                shared
+                    .trouble
+                    .send_replace(format!("cannot encode final timeout usage: {error:?}"));
+            }
+        }
+    }
+
     fn turn(&self) -> Option<Arc<Mutex<Turn>>> {
         match &*self.started.borrow() {
             Some(Started::Open(_, turn, _)) => Some(turn.clone()),
@@ -895,6 +961,7 @@ impl Task {
             content,
             mut steer,
             mut work,
+            mut drain,
             no_turn,
             cancel_reason,
             body,
@@ -907,8 +974,13 @@ impl Task {
             },
             _ => None,
         };
-        let (decision, report) =
-            self.decide(input, &content, no_turn.as_ref(), cancel_reason.as_deref());
+        let (decision, report) = self.decide(
+            input,
+            &content,
+            no_turn.as_ref(),
+            cancel_reason.as_deref(),
+            &mut drain,
+        );
         let effects = match decision {
             Decision::Commit { next, effects } => {
                 let pinned = if matches!(next.phase(), Phase::Claiming { .. }) {
@@ -988,6 +1060,9 @@ impl Task {
                         unreachable!("a claim from before a restart is never started")
                     };
                     let servers = Servers::new(at, &work);
+                    lock(&shared.parts)
+                        .observations
+                        .insert(at.attempt.clone(), servers.index.clone());
                     let right = work.tools.take().map(|tools| tools.right);
                     let tools = Arc::new(Tools {
                         at: at.clone(),
@@ -999,10 +1074,12 @@ impl Task {
                     let (ended, end) = watch::channel(false);
                     let (accepted, acceptance) = watch::channel(false);
                     let tools_of = tools.clone();
+                    let (drain, draining) = watch::channel(false);
                     if let Some(limit) = work.time_limit {
-                        at.spawn(end_after(at.clone(), limit, end.clone()));
+                        at.spawn(end_after(at.clone(), limit, end.clone(), drain));
                     }
                     let reins = Reins {
+                        draining,
                         ended: end,
                         accepted: acceptance,
                         started: sender,
@@ -1019,11 +1096,17 @@ impl Task {
                     });
                 }
                 Effect::RevokeTools => {
+                    lock(&shared.parts).observations.remove(&at.attempt);
                     shared.workspaces.expect_release(&at.attempt, true);
                     if let Some(worker) = &mut self.worker {
                         worker.right = None;
                         worker.ended.send_replace(true);
                         worker.tools.revoke();
+                        if let Some(drain) = drain.take()
+                            && let Some(entry) = self.entry.as_mut()
+                        {
+                            worker.drain_usage(drain, shared, entry).await;
+                        }
                     }
                 }
                 Effect::StopWorker => {
@@ -1096,11 +1179,13 @@ impl Task {
         content: &str,
         no_turn: Option<&NoTurn>,
         cancel_reason: Option<&str>,
+        drain: &mut Option<watch::Sender<bool>>,
     ) -> (Decision, Option<String>) {
         let current = self.entry.as_ref().map(|entry| &entry.execution);
         let offer = self.entry.as_ref().map_or(content, |entry| &entry.offer);
         let outbox = &self.at.shared.outbox;
         let is_fixed = current.is_some_and(|current| current.report().is_some());
+        let decision = decide(current, input);
         let turn = self.worker.as_ref().and_then(Worker::turn);
         let encode = |decision: &Decision, no_turn| match fixed(decision).filter(|_| !is_fixed) {
             Some((next, ending)) if next.offer().seals_output && !ending.is_sealed() => {
@@ -1114,13 +1199,14 @@ impl Task {
             }
             None => Ok(None),
         };
-        let decision = decide(current, input);
         let (reason, has_key) = match encode(&decision, no_turn) {
             Ok(report) => return (decision, report),
             Err(Unsealable::TooLong) => (REPORT_TOO_LONG, true),
             Err(Unsealable::Report) => (REPORT_UNSEALABLE, true),
             Err(Unsealable::Key) => (REPORT_UNSEALABLE, false),
         };
+        // An encoding failure has its own terminal report, never a usage update.
+        *drain = None;
         let (reason, retryable) = (reason.into(), false);
         let mut decision = decide(current, Input::Fail { reason, retryable });
         if has_key && let Ok(report) = encode(&decision, None) {
@@ -1168,17 +1254,7 @@ impl Task {
                 message,
             },
         };
-        while let Err(error) = match &pinned_preparation {
-            Some(preparation) => {
-                shared
-                    .journal
-                    .commit_with_preparation(&entry, preparation)
-                    .await
-            }
-            None => shared.journal.commit(&entry).await,
-        } {
-            shared.again(error).await;
-        }
+        shared.commit(&entry, pinned_preparation.as_ref()).await;
         self.entry = Some(entry);
     }
 
@@ -1268,19 +1344,25 @@ async fn admit(at: At, offer: Offer, content: String) {
     });
 }
 
-async fn end_after(at: At, limit: Duration, mut ended: watch::Receiver<bool>) {
+async fn end_after(
+    at: At,
+    limit: Duration,
+    mut ended: watch::Receiver<bool>,
+    drain: watch::Sender<bool>,
+) {
     tokio::select! {
         () = until(&mut ended) => {}
-        () = sleep(limit) => at.give(fail(
-            format!("resource limit exceeded: maxDurationMs of {}", limit.as_millis()),
-            false,
-        )),
+        () = sleep(limit) => at.give(Given {
+            drain: Some(drain),
+            ..fail(format!("resource limit exceeded: maxDurationMs of {}", limit.as_millis()), false)
+        }),
     }
 }
 
 /// Opens the session, runs its one turn and reports the end. [`stop_worker`] closes it.
 async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, reins: Reins) {
     let Reins {
+        draining,
         mut ended,
         mut accepted,
         started,
@@ -1438,6 +1520,9 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
             }
         }
     }
+    if *draining.borrow() {
+        return;
+    }
     // Before the prompt: a turn can ask for an approval before its prompt has returned.
     at.give(Input::WorkerStarted.into());
     // From here on the agent may have done something, so no failure is retryable.
@@ -1461,6 +1546,15 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         let Some(event) = events.recv().await else {
             break None;
         };
+        if *draining.borrow() {
+            match event {
+                Event::TurnEnded(_) => return,
+                Event::Usage { .. } | Event::RateLimits(_) => {}
+                Event::Text { .. } | Event::ToolStarted { .. } | Event::ToolEnded { .. } => {
+                    continue;
+                }
+            }
+        }
         output += weight(&event);
         if output > MOST_OUTPUT_BYTES {
             let reason =
@@ -1518,13 +1612,17 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
             | Event::RateLimits(_) => None,
         };
         // After the report the Host has no use for it.
-        if !*ended.borrow() {
+        if !*ended.borrow() && !*draining.borrow() {
             at.shared.outbox.send(&at.attempt, Outgoing::Event(event));
         }
         if end.is_some() {
             break end;
         }
     };
+    if *draining.borrow() {
+        return;
+    }
+    drop(draining);
     opened_servers.close_all().await;
     if is_prepared {
         match &end {

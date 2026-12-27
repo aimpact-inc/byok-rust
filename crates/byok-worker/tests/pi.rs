@@ -322,6 +322,15 @@ struct Host {
 impl Host {
     /// Without an answer the call never returns.
     fn start(rig: &Rig, schema: Value, answer: Option<&'static str>) -> Self {
+        Self::with_result(
+            rig,
+            schema,
+            answer.map(|answer| json!({"content": [{"type":"text", "text":answer}]})),
+        )
+    }
+
+    fn with_result(rig: &Rig, schema: Value, answer: Option<Value>) -> Self {
+        let answer = answer.map(Arc::new);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (told, heard) = unbounded_channel();
@@ -332,8 +341,16 @@ impl Host {
             for stream in listener.incoming().flatten() {
                 let (schema, told, file) = (schema.clone(), told.clone(), file.clone());
                 let turned = turned.clone();
+                let answer = answer.clone();
                 std::thread::spawn(move || {
-                    drop(serve(stream, &schema, answer, &told, &file, &turned));
+                    drop(serve(
+                        stream,
+                        &schema,
+                        answer.as_deref(),
+                        &told,
+                        &file,
+                        &turned,
+                    ));
                 });
             }
         });
@@ -403,7 +420,7 @@ fn think(stream: &mut TcpStream, body: &Value) -> io::Result<()> {
 fn serve(
     stream: TcpStream,
     schema: &Value,
-    answer: Option<&str>,
+    answer: Option<&Value>,
     told: &UnboundedSender<String>,
     ran: &PathBuf,
     (turned, both): &(AtomicBool, Barrier),
@@ -457,7 +474,7 @@ fn serve(
                 if body["params"]["name"] == "look" {
                     both.wait();
                 }
-                json!({"content": [{"type": "text", "text": answer}]})
+                answer.clone()
             }
             _ => {
                 let _ = told.send(method.into());
@@ -622,6 +639,53 @@ async fn passes_the_checks_of_a_driver() {
         endless: "[[endless]]",
     };
     check_runtime(&runtime, launch, prompts).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn the_gate_decides_on_the_repaired_edit() {
+    let rig = Rig::new();
+    let (gate, questions) = gate();
+    let mut launch = rig.launch();
+    launch.tool_gate = Some(gate);
+    let note = rig.stage.path("workspace/note");
+    fs::write(&note, "old\n").unwrap();
+    let mut session = rig.open(launch).await.unwrap();
+    let raw = json!({"path":"note", "oldText":"old", "newText":"new"});
+    let expected = json!({"path":"note","edits":[{"oldText":"old","newText":"new"}]});
+    for allow in [false, true] {
+        session
+            .control
+            .prompt(format!("[[use edit {raw}]]").into())
+            .await
+            .unwrap();
+        let (call, answer) = tokio::select! {
+            question = question(&questions) => question,
+            done = turn(&mut session.events) => panic!("no approval request: {done:?}"),
+        };
+        assert_eq!(call.name, "edit");
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.arguments).unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(&note).unwrap(), b"old\n");
+        answer
+            .send(if allow {
+                Verdict::Allow
+            } else {
+                Verdict::Deny {
+                    reason: "denied".into(),
+                }
+            })
+            .unwrap();
+        let (_, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert_eq!(
+            fs::read(&note).unwrap(),
+            if allow { b"new\n" } else { b"old\n" }
+        );
+    }
+    session.control.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1045,6 +1109,53 @@ async fn asks_each_service_in_its_own_way_to_keep_the_conversation() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn effort_reaches_the_provider_in_its_own_format() {
+    for (vendor, effort, field, expected) in [
+        (
+            "openai",
+            Some("medium"),
+            "reasoning_effort",
+            json!("medium"),
+        ),
+        ("qwen", Some("high"), "enable_thinking", json!(true)),
+        ("qwen", Some("off"), "enable_thinking", json!(false)),
+        ("qwen", None, "enable_thinking", Value::Null),
+    ] {
+        let rig = Rig::new();
+        let mut launch = rig.launch();
+        launch.provider = Some(Provider {
+            protocol: Protocol::OpenAiChat,
+            vendor: Some(vendor.into()),
+            ..provider(rig.model.url("v1"))
+        });
+        launch.effort = effort.map(str::to_owned);
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let (events, end) = ask(&mut session, "[[say hi]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        session.control.close().await.unwrap();
+        assert_eq!(rig.bodies()[0][field], expected, "{vendor} {effort:?}");
+        if effort == Some("medium") {
+            launch.resume = Some(session.control.session_ref());
+            launch.effort = Some("low".into());
+            assert!(matches!(
+                rig.open(launch).await,
+                Err(OpenError::NotResumable(_))
+            ));
+            assert_eq!(rig.bodies().len(), 1);
+        }
+    }
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    launch.effort = Some("invented".into());
+    assert!(matches!(
+        rig.open(launch).await,
+        Err(OpenError::Unsupported(_))
+    ));
+    assert!(rig.model.received().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn forwards_plans_local_presets_and_custom_headers() {
     // Direct API subscription plan with custom headers.
     let rig = Rig::new();
@@ -1126,6 +1237,310 @@ mod with_a_fake {
     use stage::HEARD;
 
     const KEY: &str = "sk-marker-7f3a-0000000000";
+
+    fn handoff_launch(rig: &Rig) -> Launch {
+        let mut configured = rig.launch_of(FAKE.into());
+        let command = tool_stage::launch(&rig.stage);
+        configured.env.extend(command.env);
+        configured.env.insert(stage::FAKE_PI.into(), "1".into());
+        configured
+            .env
+            .insert("BYOK_TEST_BASH_HANDOFF".into(), "1".into());
+        configured.without_asking = true;
+        configured
+    }
+
+    fn handoff_prompt(command: &str, seconds: f64) -> UserInput {
+        let arguments = json!({"command": command, "timeout": seconds});
+        format!("handoff_bash {arguments}").into()
+    }
+
+    async fn handoff_observed(session: &mut Session) {
+        timeout(
+            Duration::from_secs(6),
+            session.control.steer("take a new direction".into()),
+        )
+        .await
+        .expect("steer did not wait for background Bash")
+        .unwrap();
+        let mut handed = false;
+        loop {
+            match next(&mut session.events).await.unwrap() {
+                Event::ToolEnded {
+                    output: Some(ToolText::Whole(text)),
+                    failed: false,
+                    ..
+                } if text.contains("Bash continues in the background") => handed = true,
+                Event::Text { delta } if delta == "steering took effect" => break,
+                Event::TurnEnded(end) => panic!("early turn end: {end:?}"),
+                Event::Text { .. }
+                | Event::ToolStarted { .. }
+                | Event::ToolEnded { .. }
+                | Event::Usage { .. }
+                | Event::RateLimits(_) => {}
+            }
+        }
+        assert!(handed);
+    }
+
+    fn captured_text(rig: &Rig) -> Option<String> {
+        let file = fs::read_dir(rig.stage.path("scratch/overflow"))
+            .ok()?
+            .next()?
+            .ok()?;
+        fs::read_to_string(file.path()).ok()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_keeps_the_bash_output_and_original_process() {
+        let rig = Rig::new();
+        let mut session = rig.open(handoff_launch(&rig)).await.unwrap();
+        // More than the inline limit on both sides of the handoff. Use shell builtins so output order
+        // and byte counts are fixed. The second write waits for the actual steer acknowledgement.
+        let left = "printf 'a%.0s' {1..60000}";
+        let right = "printf 'z%.0s' {1..60000}";
+        let command = format!(
+            "printf 'spawn\n' >>starts; {left}; touch ready; while [ ! -f proceed ]; do sleep 0.02; done; {right}"
+        );
+        session
+            .control
+            .prompt(handoff_prompt(&command, 15.0))
+            .await
+            .unwrap();
+        rig.stage.until("Bash output before steer", || {
+            rig.stage.path("workspace/ready").is_file()
+        });
+        handoff_observed(&mut session).await;
+        assert!(captured_text(&rig).is_none());
+        fs::write(rig.stage.path("workspace/proceed"), "").unwrap();
+        rig.stage.until("the final output is saved", || {
+            captured_text(&rig).is_some()
+        });
+        assert_eq!(
+            captured_text(&rig).unwrap(),
+            "a".repeat(60_000) + &"z".repeat(60_000)
+        );
+        assert_eq!(
+            fs::read_to_string(rig.stage.path("workspace/starts")).unwrap(),
+            "spawn\n"
+        );
+        session.control.interrupt().await.unwrap();
+        let (_, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Interrupted);
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_uses_the_same_deadline_and_reaps_children() {
+        let rig = Rig::new();
+        let command = tool_stage::run_actor("parent");
+        let mut session = rig.open(handoff_launch(&rig)).await.unwrap();
+        let start = std::time::Instant::now();
+        session
+            .control
+            .prompt(handoff_prompt(&command, 12.0))
+            .await
+            .unwrap();
+        rig.stage
+            .until("child spawned", || rig.stage.is_up("child"));
+        // Give the initial clock an appreciable lead over a clock incorrectly reset on handoff.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !rig.stage.is_dead("parent"),
+            "setup did not reach the handoff in time"
+        );
+        handoff_observed(&mut session).await;
+        timeout(Duration::from_secs(9), async {
+            while !(rig.stage.is_dead("parent") && rig.stage.is_dead("child")) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("tree did not end at the original Bash deadline");
+        assert!(start.elapsed() >= Duration::from_secs(11));
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_keeps_bash_under_close_or_abort() {
+        for close in [false, true] {
+            let rig = Rig::new();
+            let mut session = rig.open(handoff_launch(&rig)).await.unwrap();
+            session
+                .control
+                .prompt(handoff_prompt(&tool_stage::run_actor("parent"), 30.0))
+                .await
+                .unwrap();
+            rig.stage
+                .until("child spawned", || rig.stage.is_up("child"));
+            handoff_observed(&mut session).await;
+            assert!(!rig.stage.is_dead("parent") && !rig.stage.is_dead("child"));
+            if !close {
+                session.control.interrupt().await.unwrap();
+                let (_, end) = turn(&mut session.events).await;
+                assert_eq!(end, TurnEnd::Interrupted);
+                assert!(rig.stage.is_dead("parent") && rig.stage.is_dead("child"));
+            }
+            session.control.close().await.unwrap();
+            assert!(rig.stage.is_dead("parent") && rig.stage.is_dead("child"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_does_not_start_unapproved_bash() {
+        let rig = Rig::new();
+        let (gate, questions) = gate();
+        let mut configured = handoff_launch(&rig);
+        configured.tool_gate = Some(gate);
+        configured.without_asking = false;
+        configured.file_scope = Some(vec![FileRoot {
+            path: configured.cwd.clone(),
+            writable: false,
+        }]);
+        let mut session = rig.open(configured).await.unwrap();
+        session
+            .control
+            .prompt(handoff_prompt("touch forbidden", 15.0))
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "bash");
+        let control = session.control.clone();
+        let steer = tokio::spawn(async move { control.steer("keep it read only".into()).await });
+        rig.stage
+            .until("steer queued while approval is pending", || {
+                fs::read_to_string(rig.stage.path(HEARD))
+                    .is_ok_and(|heard| heard.contains("queue_message"))
+            });
+        answer
+            .send(Verdict::Deny {
+                reason: "not approved".into(),
+            })
+            .unwrap();
+        timeout(LONG, steer).await.unwrap().unwrap().unwrap();
+        session.control.interrupt().await.unwrap();
+        let (events, end) = turn(&mut session.events).await;
+        assert_eq!(end, TurnEnd::Interrupted);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::ToolEnded { failed: true, .. }))
+        );
+        assert!(!rig.stage.path("workspace/forbidden").exists());
+        assert!(captured_text(&rig).is_none());
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_queued_during_approval_hands_off_after_spawn() {
+        let rig = Rig::new();
+        let (gate, questions) = gate();
+        let mut configured = handoff_launch(&rig);
+        configured.without_asking = false;
+        configured.tool_gate = Some(gate);
+        let mut session = rig.open(configured).await.unwrap();
+        let command =
+            "touch started; while [ ! -f proceed ]; do sleep 0.02; done; printf 'completed'";
+        session
+            .control
+            .prompt(handoff_prompt(command, 20.0))
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "bash");
+        let control = session.control.clone();
+        let steer = tokio::spawn(async move {
+            control
+                .steer("steer while waiting for approval".into())
+                .await
+        });
+        // The fixture emits this text after its queue receipt, so the driver must already have
+        // recorded the accepted steer when the gate opens.
+        until_text(&mut session.events).await;
+        assert!(!rig.stage.path("workspace/started").exists());
+        answer.send(Verdict::Allow).unwrap();
+        timeout(Duration::from_secs(10), steer)
+            .await
+            .expect("steer did not hand off approved Bash")
+            .unwrap()
+            .unwrap();
+        rig.stage
+            .until("Bash started under its original approval", || {
+                rig.stage.path("workspace/started").is_file()
+            });
+        assert!(
+            captured_text(&rig).is_none(),
+            "Bash should still be waiting for release"
+        );
+        fs::write(rig.stage.path("workspace/proceed"), "").unwrap();
+        rig.stage.until("the handed off Bash command finished", || {
+            captured_text(&rig).is_some()
+        });
+        assert_eq!(captured_text(&rig).unwrap(), "completed");
+        session.control.close().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_recovers_after_worker_death_without_replaying_bash() {
+        let rig = Rig::new();
+        let worker_link = rig.stage.path("byok-worker");
+        std::os::unix::fs::symlink(FAKE, &worker_link).unwrap();
+        let mut launch = handoff_launch(&rig);
+        let workers = Workers::open(worker_link, &rig.stage.path("records")).unwrap();
+        let runtime = workers
+            .runtimes(launch.env.clone())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.descriptor().id.as_str() == "pi")
+            .unwrap();
+        let mut session = timeout(LONG, open(&runtime, launch.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        let command = format!(
+            "printf 'spawn\n' >>starts; {}",
+            tool_stage::run_actor("parent")
+        );
+        session
+            .control
+            .prompt(handoff_prompt(&command, 30.0))
+            .await
+            .unwrap();
+        rig.stage
+            .until("child spawned", || rig.stage.is_up("child"));
+        handoff_observed(&mut session).await;
+        let session_ref = session.control.session_ref();
+        on_unix::kill(&on_unix::worker(&rig));
+        let (_, end) = turn(&mut session.events).await;
+        assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
+        session.control.close().await.unwrap();
+        assert!(rig.stage.is_dead("parent") && rig.stage.is_dead("child"));
+        // A new attempt gets fresh scratch even though the durable Pi session is the same.
+        launch.resume = Some(session_ref);
+        launch.scratch = rig.stage.path("resumed");
+        fs::create_dir(&launch.scratch).unwrap();
+        let mut resumed = timeout(LONG, open(&runtime, launch))
+            .await
+            .unwrap()
+            .unwrap();
+        let (events, end) = ask(&mut resumed, "say new work").await;
+        assert_eq!(end, TurnEnd::Completed);
+        assert_eq!(text(&events), "new work");
+        resumed.control.close().await.unwrap();
+        assert_eq!(
+            fs::read_to_string(rig.stage.path("workspace/starts")).unwrap(),
+            "spawn\n"
+        );
+        let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
+        assert_eq!(
+            heard.matches("\"type\":\"discard_turn\"").count(),
+            1,
+            "{heard}"
+        );
+        assert_eq!(heard.matches("handoff_bash ").count(), 1, "{heard}");
+    }
 
     fn launch(rig: &Rig, host: &Host) -> (Launch, Questions) {
         let (gate, questions) = gate();
@@ -1217,6 +1632,216 @@ mod with_a_fake {
         let (events, end) = turn(&mut session.events).await;
         assert_eq!(end, TurnEnd::Completed);
         text(&events)
+    }
+
+    fn last_mcp_result(rig: &Rig) -> Value {
+        fs::read_to_string(rig.stage.path(HEARD))
+            .unwrap()
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find_map(|mut frame| {
+                (frame["type"] == "external_tool_response").then(|| frame["result"].take())
+            })
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spilled_mcp_text_stays_readable_and_read_only_in_the_worker() {
+        // Both sessions use a real worker process. The fixture Pi subprocess scripts the calls.
+        for scoped in [false, true] {
+            let rig = Rig::new();
+            // One long line in the scoped session. In the other, each block fits on its own.
+            let body = format!("{KEY}{}", "界".repeat(if scoped { 21_000 } else { 11_000 }));
+            let public = body.replace(KEY, "[redacted]");
+            let extra = format!(
+                "{}second text block",
+                if scoped {
+                    String::new()
+                } else {
+                    "ß".repeat(11_000)
+                }
+            );
+            let structured = json!({"details": {"source": "local fixture"}});
+            let host = Host::with_result(
+                &rig,
+                plain(),
+                Some(json!({
+                    "content": [{"type":"text", "text":body}, {"type":"text", "text":extra}],
+                    "structuredContent": structured,
+                    "isError": false,
+                })),
+            );
+            let (mut launch, questions) = launch(&rig, &host);
+            if scoped {
+                launch.file_scope = Some(vec![FileRoot {
+                    path: rig.stage.path("workspace"),
+                    writable: true,
+                }]);
+            }
+            let mut session = rig.open(launch).await.unwrap();
+            let overflow = rig.stage.path("scratch").join("overflow");
+            allow(&mut session, &questions, ASK, json!({})).await;
+            let result = last_mcp_result(&rig);
+            let shown = result["content"].to_string();
+            assert_eq!(result["structuredContent"], structured);
+            assert_eq!(result["isError"], false);
+            let files: Vec<_> = fs::read_dir(&overflow)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(files.len(), 1);
+            let path = &files[0];
+            assert!(result["content"].as_array().unwrap().iter().any(|block| {
+                block["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&path.display().to_string())
+            }));
+            assert!(!shown.contains(KEY));
+            assert!(!shown.contains("second text block"));
+            let whole = format!("{public}\n{extra}");
+            assert_eq!(fs::read_to_string(path).unwrap(), whole);
+            // The second identical call refers to the same stored file.
+            allow(&mut session, &questions, ASK, json!({})).await;
+            assert_eq!(last_mcp_result(&rig), result);
+            assert_eq!(fs::read_dir(&overflow).unwrap().count(), 1);
+
+            let first = allow(
+                &mut session,
+                &questions,
+                "read",
+                json!({"path": path, "limit": 1}),
+            )
+            .await;
+            let (first, note) = first.split_once("\n\n[More overflow text.").unwrap();
+            assert!(note.contains("offset=2"));
+            let rest = allow(
+                &mut session,
+                &questions,
+                "read",
+                json!({"path": path, "offset": 2}),
+            )
+            .await;
+            assert_eq!(format!("{first}{rest}"), whole);
+
+            let denied = allow(
+                &mut session,
+                &questions,
+                "write",
+                json!({"path": path, "content": "change"}),
+            )
+            .await;
+            assert!(denied.contains("read_only"), "{denied}");
+            let outside = rig.stage.path("home/note");
+            fs::write(&outside, "outside spill").unwrap();
+            #[cfg(unix)]
+            {
+                let alias = rig.stage.path("workspace/alias");
+                std::os::unix::fs::symlink(path, &alias).unwrap();
+                let denied = allow(
+                    &mut session,
+                    &questions,
+                    "write",
+                    json!({"path": alias, "content": "change"}),
+                )
+                .await;
+                assert!(
+                    denied.contains("read_only") || denied.contains("symlink"),
+                    "{denied}"
+                );
+                let planted = overflow.join("planted");
+                std::os::unix::fs::symlink(&outside, &planted).unwrap();
+                let refused =
+                    allow(&mut session, &questions, "read", json!({"path": planted})).await;
+                assert!(!refused.contains("outside spill"), "{refused}");
+            }
+            let escaped = overflow.join("../..").join("home/note");
+            if scoped {
+                let denied =
+                    allow(&mut session, &questions, "read", json!({"path": escaped})).await;
+                assert!(denied.contains("outside_scope"), "{denied}");
+            }
+            assert_eq!(fs::read_to_string(path).unwrap(), whole);
+            #[cfg(unix)]
+            {
+                fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink(&outside, path).unwrap();
+                let refused = allow(&mut session, &questions, "read", json!({"path": path})).await;
+                assert!(
+                    !refused.is_empty() && !refused.contains("outside spill"),
+                    "{refused}"
+                );
+            }
+            assert_eq!(fs::read_to_string(outside).unwrap(), "outside spill");
+            session.control.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_truncated_mcp_reply_keeps_captions_next_to_their_images() {
+        let rig = Rig::new();
+        let caption_a =
+            json!({"type":"text", "text":"caption A", "annotations":{"audience":["assistant"]}});
+        let image_a = json!({"type":"image", "mimeType":"image/png", "data":"iVBORw0KGgo="});
+        let caption_b = json!({"type":"text", "text":"caption B", "annotations":{"priority":0.8}});
+        let image_b = json!({"type":"image", "mimeType":"image/jpeg", "data":"/9j/4A=="});
+        let long = format!("prefix {KEY} {} omitted-tail", "a".repeat(60 * 1024));
+        let later = "later text";
+        let host = Host::with_result(
+            &rig,
+            plain(),
+            Some(json!({
+                "content": [caption_a, image_a, caption_b, image_b, {"type":"text", "text":long},
+                    {"type":"text", "text":later}],
+            })),
+        );
+        let (mut launch, questions) = launch(&rig, &host);
+        launch.images = true;
+        let mut session = rig.open(launch).await.unwrap();
+        allow(&mut session, &questions, ASK, json!({})).await;
+
+        let result = last_mcp_result(&rig);
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 5);
+        assert_eq!(&content[..4], &[caption_a, image_a, caption_b, image_b]);
+        let shown = content[4]["text"].as_str().unwrap();
+        assert!(shown.starts_with("prefix [redacted] "));
+        let (preview, note) = shown.split_once("\n\n[Output truncated.]").unwrap();
+        assert!(preview.len() + "caption A\ncaption B\n".len() <= 50 * 1024);
+        let path = fs::read_dir(rig.stage.path("scratch").join("overflow"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(note.contains(&path.display().to_string()));
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!(
+                "caption A\ncaption B\n{}\n{later}",
+                long.replace(KEY, "[redacted]")
+            )
+        );
+        session.control.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mcp_frame_over_the_transport_limit_never_spills() {
+        let rig = Rig::new();
+        let host = Host::with_result(
+            &rig,
+            plain(),
+            Some(json!({
+                "content": [{"type":"text", "text":"x".repeat(4 * 1024 * 1024)}],
+            })),
+        );
+        let (launch, questions) = launch(&rig, &host);
+        let mut session = rig.open(launch).await.unwrap();
+        let refused = allow(&mut session, &questions, ASK, json!({})).await;
+        assert!(refused.contains("more than 4194304 bytes"), "{refused}");
+        assert!(!rig.stage.path("scratch/overflow").exists());
+        session.control.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1802,7 +2427,14 @@ mod with_a_fake {
 
         launch.provider = Some(provider.clone());
         launch.resume = Some(began.control.session_ref());
-        let mut launches = [(); 6].map(|()| launch.clone());
+        let mut invalid = launch.clone();
+        invalid.effort = Some("unknown-level".into());
+        assert!(matches!(
+            rig.open(invalid).await,
+            Err(OpenError::Unsupported(_))
+        ));
+        let mut launches = [(); 7].map(|()| launch.clone());
+        launches[6].effort = Some("high".into());
         launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
         // Known before anybody claims the task.
         let runtime = rig.runtime(&launch).await;
@@ -1826,6 +2458,7 @@ mod with_a_fake {
             "another `model`",
             "another `base_url`",
             "another `vendor`",
+            "another reasoning effort",
         ]) {
             let refused = rig.open(launch).await.unwrap_err();
             assert!(
@@ -4764,6 +5397,8 @@ mod track_2a {
             env.insert(name.into(), rig.stage.path("home").into());
         }
         PrepareInput {
+            reasoning: None,
+            effort: None,
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
             records: rig.stage.path("records"),
@@ -4815,6 +5450,7 @@ mod track_2a {
         launch.env.insert(stage::FAKE_PI.into(), "1".into());
         launch.instructions = Some("prepared-system".into());
         launch.prepared = Some(PreparedLaunch {
+            reasoning: None,
             session_id: session_id.into(),
             history: input.history.clone(),
             expected_request_body_sha256: prepared.body_sha256.clone(),
@@ -4844,6 +5480,7 @@ mod track_2a {
             .insert(stage::FAKE_PI.into(), "1".into());
         mismatch_launch.instructions = Some("prepared-system".into());
         mismatch_launch.prepared = Some(PreparedLaunch {
+            reasoning: None,
             session_id: mismatch_id.into(),
             history: input.history,
             expected_request_body_sha256: "f".repeat(64),
@@ -5114,6 +5751,12 @@ mod track_2a {
         let session_id = "33333333-3333-4333-8333-333333333333";
 
         let prep_input = PrepareInput {
+            reasoning: Some(byok_runtime::PreparedReasoning {
+                mapped_effort: Some("vendor-medium".into()),
+                thinking_format: Some("openai".into()),
+                supports_reasoning_effort: Some(true),
+            }),
+            effort: Some("medium".into()),
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
             records: rig.stage.path("records"),
@@ -5128,7 +5771,7 @@ mod track_2a {
                 model: "fixture".into(),
                 context_tokens: 32000,
                 output_tokens: 2048,
-                cache_retention: Some(CacheRetention::Off),
+                cache_retention: None,
                 allow_lan_http: false,
                 ca_cert_path: None,
                 headers: std::collections::BTreeMap::new(),
@@ -5177,9 +5820,11 @@ mod track_2a {
         });
 
         let mut tamper_launch = launch.clone();
+        launch.effort = prep_input.effort.clone();
         launch.provider = Some(prep_input.provider.clone());
         launch.instructions = prep_input.instructions.clone();
         launch.prepared = Some(PreparedLaunch {
+            reasoning: prep_input.reasoning.clone(),
             session_id: session_id.into(),
             history: prep_input.history.clone(),
             expected_request_body_sha256: prepared.body_sha256.clone(),
@@ -5189,6 +5834,10 @@ mod track_2a {
         let (events, end) = ask(&mut session, "final question").await;
         assert_eq!(end, TurnEnd::Completed);
         let posted = server.await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&posted).unwrap()["reasoning_effort"],
+            "vendor-medium"
+        );
         assert_eq!(sha256_hex(&posted), prepared.body_sha256);
         assert_eq!(posted.len() as u64, prepared.body_bytes);
         let rl = events.iter().find_map(|event| match event {
@@ -5204,9 +5853,11 @@ mod track_2a {
         session.control.close().await.unwrap();
 
         // Tampered digest produces request_digest_mismatch with zero HTTP requests.
+        tamper_launch.effort = prep_input.effort;
         tamper_launch.provider = Some(prep_input.provider);
         tamper_launch.instructions = prep_input.instructions;
         tamper_launch.prepared = Some(PreparedLaunch {
+            reasoning: prep_input.reasoning,
             session_id: "44444444-4444-4444-8444-444444444444".into(),
             history: prep_input.history,
             expected_request_body_sha256: "0".repeat(64),

@@ -11,8 +11,8 @@
 mod retention;
 
 use self::retention::Head;
-use crate::channel::{self, Content, Waits};
-use crate::rules::channel::{Attention, Audience, BlockKind, OutputKind, attention};
+use crate::messaging::{self, Content, Waits};
+use crate::rules::messaging::{Attention, Audience, BlockKind, OutputKind, attention};
 use crate::rules::outbox::{
     OpenItem, OutboxEvent, OutboxItem, OutboxPage, Subject, next_state, open_item, transition,
 };
@@ -447,8 +447,8 @@ impl<'a> OutboxBatch<'a> {
                 .store
                 .places(
                     self.tenant,
-                    channel::Delivery::AREA,
-                    channel::SUBJECT_INDEX,
+                    messaging::Delivery::AREA,
+                    messaging::SUBJECT_INDEX,
                     &group,
                     last.as_ref(),
                     PAGE,
@@ -465,7 +465,7 @@ impl<'a> OutboxBatch<'a> {
             if self.written_deliveries.contains(&key) {
                 continue;
             }
-            let found = load::<channel::Delivery>(self.store, self.tenant, &key).await?;
+            let found = load::<messaging::Delivery>(self.store, self.tenant, &key).await?;
             if let (Some(delivery), Some(revision)) = found
                 && let Some(next) = delivery.cancel(self.now)
             {
@@ -932,7 +932,7 @@ async fn sync_blocks_diff(
                 title: after.title().as_str().into(),
                 why: Waits::Blocked(*kind),
             };
-            if let Some(delivery) = channel::queue_subject_delivery(
+            if let Some(delivery) = messaging::queue_subject_delivery(
                 batch.store,
                 batch.tenant,
                 after.bot(),
@@ -1075,7 +1075,7 @@ pub(crate) async fn apply_tool_approval_event(
                     title: thread.title().as_str().into(),
                     why: Waits::ToolApproval,
                 };
-                if let Some(delivery) = channel::queue_subject_delivery(
+                if let Some(delivery) = messaging::queue_subject_delivery(
                     store,
                     tenant,
                     thread.bot(),
@@ -1145,7 +1145,7 @@ mod register;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::channel::Delivery;
+    use crate::rules::messaging::Delivery;
     use crate::rules::{Audience, Authority, Command, Decision, Source, Title, decide};
     use crate::store::rows::change;
     use crate::turns::Profile;
@@ -1214,9 +1214,9 @@ mod tests {
             turn: turn_id.clone(),
             owner: owner.clone(),
         };
-        let push = crate::channel::Allowed {
+        let push = crate::messaging::Allowed {
             id: "push-1".into(),
-            channel: "fake".into(),
+            platform: "fake".into(),
             target: "direct".into(),
             by: owner.clone(),
             at: 1,

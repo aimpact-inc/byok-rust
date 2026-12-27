@@ -6,9 +6,11 @@
 //! there too, and the rules refuse it: the text of the tools and the schema stay as they are.
 
 mod answer;
+mod outcome;
 mod schema;
 
 pub use answer::{Asked, Proposal as ProposedChange, Proposed, Unfit, read_answer};
+pub use outcome::{DRAFT_CHOICE_VALUES_MAX, DraftChoices, OutcomeOffer};
 
 use crate::rules::{
     ActionOutcome, ActionReport, Authority, Card, CardEnd, CardEnding, Later, Lifecycle, Message,
@@ -35,7 +37,7 @@ pub const CONTRACT: &str = "bot-turn-outcome.v4";
 /// Earlier turns that a new session of an old thread reads.
 pub const HISTORY_TURNS: usize = 12;
 /// The space for all of them, and for one text among them.
-const HISTORY_BYTES: usize = 40 * 1024;
+pub(crate) const HISTORY_BYTES: usize = 40 * 1024;
 const HISTORY_TEXT_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +94,8 @@ pub struct Proposable {
 /// Why nobody can make an offer.
 #[derive(Debug, thiserror::Error)]
 pub enum OfferError {
+    #[error("invalid outcome offer: {0}")]
+    InvalidOutcome(String),
     #[error(transparent)]
     Offer(#[from] PayloadError),
     #[error("the schema of an action is not JSON: {0}")]
@@ -106,7 +110,52 @@ pub struct Envelope {
     pub egress: EgressPolicy,
 }
 
+/// An immutable snapshot used both for the session identity and the actual offer.
+#[derive(Debug)]
+pub struct FrozenOpening<'a> {
+    opening: &'a Opening,
+    schema: ResultSchema,
+    pub(crate) actions: std::borrow::Cow<'a, [Proposable]>,
+    pub(crate) message_egress: Option<byok_wire::v9::offer::MessageEgress>,
+}
+
 impl Opening {
+    /// Apply this Bot's policy once. Without a policy the host keeps the registered
+    /// actions and the routine calendar's full set of time zones.
+    pub fn freeze(&self, policy: Option<&OutcomeOffer>) -> Result<FrozenOpening<'_>, OfferError> {
+        let actions = match policy {
+            Some(policy) => std::borrow::Cow::Owned(policy.narrow(self.role, &self.actions)?),
+            None => std::borrow::Cow::Borrowed(self.actions.as_slice()),
+        };
+        let schema = schema::of(self.role, &actions, policy)?;
+        Ok(FrozenOpening {
+            message_egress: None,
+            opening: self,
+            schema,
+            actions,
+        })
+    }
+
+    /// The session identity without a product policy.
+    pub fn digest(&self, envelope: &Envelope) -> Result<String, OfferError> {
+        self.freeze(None)?.digest(envelope)
+    }
+
+    /// A turn without a product policy. See [`Self::freeze`] for a narrower contract.
+    pub fn offer(
+        &self,
+        plan: &Plan,
+        earlier: &[Earlier],
+        working_state: Option<&WorkingState>,
+        message: &str,
+        envelope: &Envelope,
+    ) -> Result<Offer, OfferError> {
+        self.freeze(None)?
+            .offer(plan, earlier, working_state, message, envelope)
+    }
+}
+
+impl FrozenOpening<'_> {
     /// See [`Setup::opening`](crate::rules::Setup::opening).
     pub fn digest(&self, envelope: &Envelope) -> Result<String, OfferError> {
         let first = self.offer(&Plan::Fresh { reset: None }, &[], None, "", envelope)?;
@@ -114,7 +163,7 @@ impl Opening {
         let Ok(Json::Object(offer)) = Json::parse(&encoded) else {
             unreachable!("an offer is an object")
         };
-        let mut parts = vec![self.tools_version.clone()];
+        let mut parts = vec![self.opening.tools_version.clone()];
         for (name, value) in offer.iter() {
             if name != "egressPolicy" {
                 parts.push(format!("{name}={}", value.to_text()));
@@ -152,38 +201,38 @@ impl Opening {
                 (SessionSelection::Resume { session_ref }, message.to_owned())
             }
         };
-        let role = match self.role {
+        let role = match self.opening.role {
             Role::Main => "the main thread",
             Role::Worker => "another thread",
         };
         let instruction = format!("You are {role}.\n\n{instruction}");
         let terms = OfferTerms {
             agent_ref: AgentRef {
-                agent_id: AgentId::new(self.bot.as_str())?,
+                agent_id: AgentId::new(self.opening.bot.as_str())?,
                 profile_revision: envelope.profile_revision.clone(),
             },
             session,
             images: None,
             preparation: None,
-            agent_memory: Some(self.memory),
+            agent_memory: Some(self.opening.memory),
             agent_memory_commit: None,
             native_sessions: None,
             // The Host sets it from the home of the run.
             home_access: None,
-            required_toolsets: self.toolsets.clone(),
-            required_skills: self.skills.clone(),
-            target: self.target.clone(),
+            required_toolsets: self.opening.toolsets.clone(),
+            required_skills: self.opening.skills.clone(),
+            target: self.opening.target.clone(),
             terminal_projection: Some(TerminalProjection::ResultDocument {
                 contract: TerminalContract::new(CONTRACT)?,
-                schema: ResultSchema::new(schema::of(self.role, &self.actions)?)?,
+                schema: self.schema.clone(),
             }),
             limits: None,
             egress_policy: Some(envelope.egress.clone()),
-            message_egress: None,
+            message_egress: self.message_egress.clone(),
         };
         Ok(Offer::Plain(Checked::new(PlainOffer {
             instruction: Some(Instruction::Text(instruction)),
-            coordinator: matches!(self.role, Role::Main).then_some(True),
+            coordinator: matches!(self.opening.role, Role::Main).then_some(True),
             terms,
         })?))
     }

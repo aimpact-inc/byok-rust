@@ -59,6 +59,8 @@ fn main_thread() -> ThreadId {
 /// What the owner has set.
 #[derive(Clone, Debug)]
 struct Settings {
+    needs_message: bool,
+    outcome: Option<content::OutcomeOffer>,
     nowhere: bool,
     nowhere_reason: &'static str,
     /// The product cannot read its settings.
@@ -86,6 +88,37 @@ struct Fixed(Arc<Mutex<Settings>>, Meanwhile);
 
 #[async_trait]
 impl Product for Fixed {
+    async fn message_egress(
+        &self,
+        _: &TenantId,
+        _: &Thread,
+        _: &Turn,
+    ) -> Result<Option<byok_wire::v9::offer::MessageEgress>, StoreError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .needs_message
+            .then(|| byok_wire::v9::offer::MessageEgress {
+                mode: byok_wire::v9::offer::MessageEgressMode::Required,
+                contract: byok_wire::v9::common::MessageContract::new("reply/v1").unwrap(),
+                content_type: byok_wire::v9::common::MessageContentType::Markdown,
+                max_bytes: byok_wire::v9::Int::new(1024).unwrap(),
+            }))
+    }
+
+    async fn outcome_offer(
+        &self,
+        _: &TenantId,
+        thread: &Thread,
+        _: &Turn,
+    ) -> Result<Option<content::OutcomeOffer>, StoreError> {
+        if thread.bot().as_str() == "bot" {
+            return Ok(self.0.lock().unwrap().outcome.clone());
+        }
+        Ok(None)
+    }
+
     async fn place(&self, _: &TenantId, _: &Thread) -> Result<Placed, StoreError> {
         let meanwhile = self.1.lock().unwrap().take();
         if let Some(meanwhile) = meanwhile {
@@ -152,6 +185,7 @@ const SEND: &str = "mail/send";
 /// The mails that went out.
 #[derive(Clone, Default)]
 struct Mails {
+    schema: Option<String>,
     sent: Arc<Mutex<Vec<String>>>,
     /// Sends and never says so.
     is_mute: Arc<Mutex<bool>>,
@@ -164,7 +198,10 @@ impl Action for Mails {
             about: Definition {
                 name: SEND.into(),
                 description: "Sends a mail".into(),
-                input_schema: r#"{"type":"object"}"#.into(),
+                input_schema: self
+                    .schema
+                    .clone()
+                    .unwrap_or_else(|| r#"{"type":"object"}"#.into()),
             },
             connector: Some("mail".into()),
             repeatable: true,
@@ -305,6 +342,8 @@ struct Stage {
 impl Stage {
     async fn new() -> Self {
         let settings = Settings {
+            needs_message: false,
+            outcome: None,
             nowhere: false,
             nowhere_reason: "no model",
             is_down: false,
@@ -360,7 +399,7 @@ impl Stage {
         registry.add_action(Box::new(self.mails.clone())).unwrap();
         let store = self.store();
         self.clock.now.fetch_max(self.now, SeqCst);
-        Turns::new(Parts {
+        let parts = Parts {
             store: store.clone(),
             actions: store,
             blobs: Arc::new(NoBlobs),
@@ -368,7 +407,15 @@ impl Stage {
             environment: Arc::new(self.clock.clone()),
             product: Arc::new(Fixed(self.settings.clone(), self.meanwhile.clone())),
             keep: Keep::DEFAULT,
-        })
+        };
+        if self.settings.lock().unwrap().needs_message {
+            Turns::new_with_agent_messages(
+                parts,
+                Arc::new(byok_host::runs::LateServerConsumers::default()),
+            )
+        } else {
+            Turns::new(parts)
+        }
     }
 
     async fn say(&mut self, text: &str) -> TurnId {
@@ -534,6 +581,44 @@ impl Stage {
 
 fn is_success(ending: Option<Ending>) -> bool {
     matches!(ending, Some(Ending::Succeeded { .. }))
+}
+
+#[tokio::test]
+async fn enabling_message_delivery_changes_the_frozen_opening() {
+    let mut stage = Stage::new().await;
+    stage.say("one").await;
+    let first = stage.offer().await;
+    assert!(first.offer.terms().message_egress.is_none());
+    stage
+        .complete(&first, "first answer", "session", None)
+        .await;
+    stage.settings.lock().unwrap().needs_message = true;
+    stage
+        .host()
+        .runs()
+        .greet(
+            &tenant(),
+            &device(),
+            &[
+                "agent-home-projection".into(),
+                "agent-message-egress".into(),
+            ],
+        )
+        .await
+        .unwrap();
+    stage.say("two").await;
+    let next = stage.offer().await;
+    assert_eq!(next.session(), None);
+    assert_eq!(
+        next.offer
+            .terms()
+            .message_egress
+            .as_ref()
+            .unwrap()
+            .contract
+            .as_str(),
+        "reply/v1"
+    );
 }
 
 #[tokio::test]
@@ -1123,17 +1208,167 @@ async fn a_turn_ends_whoever_ends_its_run() {
 }
 
 #[tokio::test]
+async fn a_stop_follows_only_a_live_continuation_and_replays_the_original_conclusion() {
+    let (tenant, owner) = (tenant(), owner());
+    for running in [false, true] {
+        let mut stage = Stage::new().await;
+        let thread = ThreadId::new("work").unwrap();
+        stage
+            .command(
+                &owner,
+                Intent::OpenThread {
+                    bot: BotId::new("bot").unwrap(),
+                    id: thread.clone(),
+                    routine: false,
+                    title: Title::new("Work").unwrap(),
+                    provider: None,
+                    availability: ProviderAvailability::Available,
+                },
+            )
+            .await
+            .unwrap();
+        let first = said(thread.clone(), "t1", "do it");
+        let id = first.new.clone();
+        stage
+            .host()
+            .say(&tenant, &owner, first, stage.now)
+            .await
+            .unwrap();
+        let offer = stage.offer().await;
+        let next = json!({"continue_thread":{"request":"finish"}, "status_note":"half"});
+        stage.complete(&offer, "started", "s1", Some(next)).await;
+        let current = stage
+            .host()
+            .bots()
+            .thread(&tenant, &thread)
+            .await
+            .unwrap()
+            .unwrap();
+        let continuation = current.queue()[0].turn.clone();
+        let active = if running {
+            let offer = stage.offer().await;
+            stage.claim(&offer).await;
+            Some(offer)
+        } else {
+            None
+        };
+        let cancel = async |stage: &Stage| {
+            stage
+                .host()
+                .cancel_turn(&tenant, &owner, &id, stage.now)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            json!(cancel(&stage).await),
+            json!({"turnId":"t1", "result":"cancelled"})
+        );
+        let path = stage.dir.path().join("byok.sqlite");
+        if let Some(offer) = active {
+            let before = testing::dump(&path);
+            assert_eq!(
+                json!(cancel(&stage).await),
+                json!({"turnId":"t1", "result":"cancel_pending"})
+            );
+            assert_eq!(testing::dump(&path), before);
+            stage.advance().await;
+            stage
+                .settle(
+                    &offer,
+                    Report::Cancelled,
+                    MessageType::TaskCancelled,
+                    json!({"executor":{"id":"codex"}}),
+                )
+                .await;
+        }
+        assert_eq!(stage.ending(&continuation).await, Some(Ending::Cancelled));
+        assert!(is_success(stage.ending(&id).await));
+        let replay = async |stage: &Stage| {
+            let before = testing::dump(&path);
+            assert_eq!(
+                json!(cancel(stage).await),
+                json!({"turnId":"t1","result":"already_settled","conclusion":"succeeded"})
+            );
+            assert_eq!(testing::dump(&path), before);
+        };
+        replay(&stage).await;
+        let third = said(thread.clone(), "t3", "unrelated");
+        stage
+            .host()
+            .say(&tenant, &owner, third, stage.now)
+            .await
+            .unwrap();
+        let offer = stage.offer().await;
+        stage.complete(&offer, "third", "s3", None).await;
+        replay(&stage).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_uses_the_shared_turn_and_its_own_history() {
+    let mut stage = Stage::new().await;
+    let first = stage.say("one").await;
+    let offered = stage.offer().await;
+    let batch = stage.say("two").await;
+    assert_eq!(stage.say("three").await, batch);
+    let cancel = |id: TurnId, stage: &Stage| {
+        let (host, now) = (stage.host(), stage.now);
+        async move { host.cancel_turn(&tenant(), &owner(), &id, now).await }
+    };
+    assert_eq!(
+        cancel(batch.clone(), &stage).await.unwrap().result,
+        CancelOutcome::Cancelled
+    );
+    stage.complete(&offered, "answer", "s", None).await;
+    let path = stage.dir.path().join("byok.sqlite");
+    let before = testing::dump(&path);
+    for (id, conclusion) in [(batch, "cancelled"), (first, "succeeded")] {
+        let result = cancel(id.clone(), &stage).await.unwrap();
+        assert_eq!(
+            json!(result),
+            json!({"turnId": id, "result":"already_settled", "conclusion": conclusion})
+        );
+    }
+    assert!(matches!(
+        cancel(TurnId::new("missing").unwrap(), &stage).await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(testing::dump(&path), before);
+}
+
+#[tokio::test]
 async fn a_turn_that_was_cancelled_pays_for_every_request_it_made() {
     let mut stage = Stage::new().await;
     let turn = stage.say("one").await;
     let offer = stage.offer().await;
     stage.claim(&offer).await;
-    let thread = main_thread();
-    let cancel = Intent::CancelTurn {
-        thread,
-        turn: turn.clone(),
+    let cancel = |stage: &Stage| {
+        let (host, now, turn) = (stage.host(), stage.now, turn.clone());
+        async move {
+            host.cancel_turn(&tenant(), &owner(), &turn, now)
+                .await
+                .unwrap()
+        }
     };
-    stage.command(&owner(), cancel).await.unwrap();
+    let outsider = PersonId::new("other").unwrap();
+    assert!(matches!(
+        stage
+            .host()
+            .cancel_turn(&tenant(), &outsider, &turn, stage.now)
+            .await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        json!(cancel(&stage).await),
+        json!({"turnId": turn, "result": "cancelled"})
+    );
+    let path = stage.dir.path().join("byok.sqlite");
+    let before = testing::dump(&path);
+    assert_eq!(
+        json!(cancel(&stage).await),
+        json!({"turnId": turn, "result": "cancel_pending"})
+    );
+    assert_eq!(testing::dump(&path), before);
     assert_eq!(stage.advance().await, []);
     assert_eq!(stage.ending(&turn).await, None);
     let request = json!({"scope": "root", "inputTokens": 10, "outputTokens": 1});
@@ -1144,6 +1379,12 @@ async fn a_turn_that_was_cancelled_pays_for_every_request_it_made() {
     let kind = MessageType::TaskCancelled;
     stage.settle(&offer, Report::Cancelled, kind, said).await;
     assert_eq!(stage.ending(&turn).await, Some(Ending::Cancelled));
+    let before = testing::dump(&path);
+    assert_eq!(
+        json!(cancel(&stage).await),
+        json!({"turnId": turn, "result": "already_settled", "conclusion": "cancelled"})
+    );
+    assert_eq!(testing::dump(&path), before);
     let root = stage.host().bots().root(&tenant(), &turn).await;
     assert_eq!(root.unwrap().unwrap().spent(stage.now).tokens, 22);
 }
@@ -1367,6 +1608,12 @@ fn proposes(account: &str, draft: &str) -> Value {
 impl Stage {
     /// A thread beside the main one works, and its result is this.
     async fn worker(&mut self, document: Value) -> Offered {
+        let work = self.open_worker().await;
+        self.complete(&work, "please", "s2", Some(document)).await;
+        work
+    }
+
+    async fn open_worker(&mut self) -> Offered {
         self.say("do it").await;
         let main = self.offer().await;
         let open = json!({"open_thread": [{
@@ -1374,9 +1621,7 @@ impl Stage {
             "reason": "x",
         }]});
         self.complete(&main, "ok", "s1", Some(open)).await;
-        let work = self.offer().await;
-        self.complete(&work, "please", "s2", Some(document)).await;
-        work
+        self.offer().await
     }
 
     /// The one card that waits for the owner.
@@ -1413,6 +1658,41 @@ impl Stage {
             CardEnding::Rejected | CardEnding::Expired => panic!(),
         })
     }
+}
+
+#[tokio::test]
+async fn the_stored_offer_decides_after_the_product_catalog_changes() {
+    let mut stage = Stage::new().await;
+    stage.mails.schema = Some(
+        json!({
+            "type":"object", "additionalProperties":false, "required":["text"],
+            "properties":{"text":{"type":"string","enum":["placeholder"]}}
+        })
+        .to_string(),
+    );
+    let policy = |text: &str| content::OutcomeOffer {
+        draft_choices: [(SEND.into(), [("text".into(), vec![text.to_owned()])].into())].into(),
+        ..Default::default()
+    };
+    stage.settings.lock().unwrap().outcome = Some(policy("Hello"));
+    let work = stage.open_worker().await;
+    stage.settings.lock().unwrap().outcome = Some(policy("Later"));
+    let document = proposes("a", r#"{"text":"Hello"}"#);
+    stage.complete(&work, "please", "s2", Some(document)).await;
+    let card = stage.card().await;
+    let Proposal::Action(action) = &card.proposal else {
+        panic!()
+    };
+    assert_eq!(action.draft, r#"{"text":"Hello"}"#);
+    stage.decide(&owner(), &card).await.unwrap();
+    let approved = stage.advance().await;
+    stage.host().act(&approved[0]).await.unwrap();
+    let next = stage.offer().await;
+    assert_eq!(next.session(), None);
+    assert_ne!(
+        next.offer.terms().terminal_projection,
+        work.offer.terms().terminal_projection
+    );
 }
 
 #[tokio::test]

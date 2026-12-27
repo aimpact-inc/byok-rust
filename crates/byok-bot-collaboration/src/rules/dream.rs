@@ -205,6 +205,126 @@ enum State {
     },
 }
 
+/// The result of a closed occurrence. A scheduled or running dream has no outcome yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DreamOutcome {
+    Skipped,
+    Succeeded,
+    Failed,
+    Declined,
+    Cancelled,
+    Expired,
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DreamReason {
+    BotArchived,
+    BotSuspended,
+    QueueFull,
+    Superseded,
+    Refused,
+}
+
+/// What the most recently closed night actually ran. `at` is the occurrence window's
+/// end, in Unix milliseconds. Template and history facts are present only after dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamRecord {
+    pub occurrence_key: String,
+    pub at: u64,
+    pub outcome: DreamOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DreamReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// Only the product that selected the template knows if it fell back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<bool>,
+    /// Whole completed turns left for the next dream because they did not fit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred_turns: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Occurrence {
+    pub bot: BotId,
+    pub turn: TurnId,
+    pub planned: u64,
+    pub key: String,
+    pub at: u64,
+    pub skipped: Option<DreamReason>,
+    pub offered: Option<Offered>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Offered {
+    pub template: String,
+    pub fallback: Option<bool>,
+    pub deferred: usize,
+    pub after: Option<TurnId>,
+    pub through: Option<TurnId>,
+}
+
+impl Occurrence {
+    pub fn skipped(mut self, refusal: Refusal) -> Self {
+        self.skipped = Some(if refusal == Refusal::BotArchived {
+            DreamReason::BotArchived
+        } else if refusal == Refusal::BotSuspended {
+            DreamReason::BotSuspended
+        } else if refusal == Refusal::QueueFull {
+            DreamReason::QueueFull
+        } else {
+            DreamReason::Refused
+        });
+        self
+    }
+
+    pub fn closed(&self, end: Option<&super::TurnEnd>) -> Option<DreamRecord> {
+        use super::{Ending, Failure};
+        let (outcome, reason) = match self.skipped {
+            Some(reason) => (DreamOutcome::Skipped, Some(reason)),
+            None => match &end?.ending {
+                Ending::Succeeded { .. } => (DreamOutcome::Succeeded, None),
+                Ending::Superseded => (DreamOutcome::Superseded, Some(DreamReason::Superseded)),
+                Ending::Cancelled => (DreamOutcome::Cancelled, None),
+                Ending::Failed { failure } => match failure {
+                    Failure::Declined => (DreamOutcome::Declined, None),
+                    Failure::Expired => (DreamOutcome::Expired, None),
+                    Failure::Quota(_) | Failure::NoResult | Failure::Run { .. } => {
+                        (DreamOutcome::Failed, None)
+                    }
+                },
+            },
+        };
+        let offered = self.offered.as_ref();
+        Some(DreamRecord {
+            occurrence_key: self.key.clone(),
+            at: self.at,
+            outcome,
+            reason,
+            template: offered.map(|offer| offer.template.clone()),
+            fallback: offered.and_then(|offer| offer.fallback),
+            deferred_turns: offered.map(|offer| offer.deferred).filter(|n| *n > 0),
+        })
+    }
+
+    /// Nothing but a successful consolidation may move the history cursor.
+    pub fn cursor(&self, end: Option<&super::TurnEnd>) -> Option<TurnId> {
+        let offered = self.offered.as_ref()?;
+        if matches!(
+            end.map(|end| &end.ending),
+            Some(super::Ending::Succeeded { .. })
+        ) {
+            offered.through.clone()
+        } else {
+            offered.after.clone()
+        }
+    }
+}
+
 /// The latest night that dreaming processed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Passed {
@@ -806,6 +926,62 @@ mod tests {
 
     fn turn(id: &str) -> TurnId {
         TurnId::new(id).unwrap()
+    }
+
+    #[test]
+    fn every_turn_end_sets_the_actual_outcome_and_only_success_moves_the_cursor() {
+        use crate::rules::{Ending, Failure, Quota, TurnEnd};
+        let night = Occurrence {
+            bot: BotId::new("bot").unwrap(),
+            turn: turn("dream"),
+            planned: FIRST,
+            key: "night".into(),
+            at: FIRST,
+            skipped: None,
+            offered: Some(Offered {
+                template: "default".into(),
+                fallback: Some(true),
+                deferred: 2,
+                after: Some(turn("previous")),
+                through: Some(turn("covered")),
+            }),
+        };
+        assert_eq!(night.closed(None), None);
+        let failed = |failure| Ending::Failed { failure };
+        for (ending, expected) in [
+            (Ending::Succeeded { note: None }, DreamOutcome::Succeeded),
+            (Ending::Cancelled, DreamOutcome::Cancelled),
+            (Ending::Superseded, DreamOutcome::Superseded),
+            (failed(Failure::Declined), DreamOutcome::Declined),
+            (failed(Failure::Expired), DreamOutcome::Expired),
+            (
+                failed(Failure::Quota(Quota::default())),
+                DreamOutcome::Failed,
+            ),
+            (failed(Failure::NoResult), DreamOutcome::Failed),
+            (
+                failed(Failure::Run {
+                    class: "unknown".into(),
+                    reason: None,
+                }),
+                DreamOutcome::Failed,
+            ),
+        ] {
+            let end = TurnEnd {
+                turn: night.turn.clone(),
+                at: FIRST + 1,
+                ending,
+                claimed: false,
+                refused: vec![],
+            };
+            assert_eq!(night.closed(Some(&end)).unwrap().outcome, expected);
+            let mark = if expected == DreamOutcome::Succeeded {
+                "covered"
+            } else {
+                "previous"
+            };
+            assert_eq!(night.cursor(Some(&end)), Some(turn(mark)));
+        }
     }
 
     fn utc(hour: i8, minute: i8) -> Nightly {

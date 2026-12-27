@@ -30,6 +30,7 @@ mod bash;
 mod edit;
 mod files;
 mod image;
+mod overflow;
 mod read;
 pub(crate) mod text;
 mod todo;
@@ -48,10 +49,11 @@ use std::ffi::OsString;
 use std::future::{Future, pending};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fmt, io};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -184,15 +186,18 @@ impl Prepared {
     }
 }
 
-fn prepare(name: &str, arguments: Value) -> Result<Prepared, String> {
-    let not_found = || format!("Tool {name} not found");
-    let tool = definitions().iter().find(|tool| tool.name == name);
-    let schema = &tool.ok_or_else(not_found)?.input_schema;
-    if name == "todo" {
-        return todo::parse(arguments).map(Prepared::Blocking);
+impl Definition {
+    pub(crate) fn checked_arguments(&self, arguments: Value) -> Result<Value, String> {
+        if self.name == "todo" {
+            return Ok(arguments);
+        }
+        arguments::checked(&self.name, &self.input_schema, arguments)
     }
-    let arguments = arguments::checked(name, schema, arguments)?;
+}
+
+fn prepare(name: &str, arguments: Value) -> Result<Prepared, String> {
     match name {
+        "todo" => todo::parse(arguments).map(Prepared::Blocking),
         "read" => parse::<read::Read>(arguments).map(Prepared::Blocking),
         "bash" => parse::<bash::Bash>(arguments).map(Prepared::Blocking),
         "edit" => parse::<edit::Edit>(arguments).map(Prepared::Blocking),
@@ -203,7 +208,7 @@ fn prepare(name: &str, arguments: Value) -> Result<Prepared, String> {
             fetch.check()?;
             Ok(Prepared::WebFetch(fetch))
         }
-        _ => Err(not_found()),
+        _ => Err(format!("Tool {name} not found")),
     }
 }
 
@@ -225,6 +230,7 @@ struct Session {
     todos: Mutex<todo::TodoStore>,
     calls: watch::Sender<Calls>,
     leftovers: Mutex<Vec<bash::Leftover>>,
+    bash_handoff: Option<AtomicU64>,
 }
 
 /// The environment can hold secrets of the user, so it is left out.
@@ -303,8 +309,15 @@ impl Tools {
             })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
+        let mut files = Files::new(cwd.clone(), &launch.env, limit)?;
+        let redact = crate::redact::Redactor::with_search(
+            launch.provider_key.as_ref(),
+            &launch.search_keys,
+            &launch.mcp_servers,
+        );
+        files.overflow = Some(Arc::new(overflow::Overflow::new(scratch.clone(), redact)?));
         Ok(Self(Arc::new(Session {
-            files: Arc::new(Files::new(cwd.clone(), &launch.env, limit)?),
+            files: Arc::new(files),
             cwd,
             runs_commands: may_do_all,
             scratch,
@@ -314,6 +327,7 @@ impl Tools {
             todos: Mutex::default(),
             calls: watch::Sender::default(),
             leftovers: Mutex::default(),
+            bash_handoff: None,
         })))
     }
 
@@ -342,6 +356,7 @@ impl Tools {
             todos: Mutex::default(),
             calls: watch::Sender::default(),
             leftovers: Mutex::default(),
+            bash_handoff: None,
         })))
     }
 
@@ -360,7 +375,31 @@ impl Tools {
             todos: Mutex::default(),
             calls: watch::Sender::default(),
             leftovers: Mutex::default(),
+            bash_handoff: None,
         }))
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn enable_bash_handoff(&mut self) {
+        Arc::get_mut(&mut self.0)
+            .unwrap_or_else(|| unreachable!())
+            .bash_handoff = Some(AtomicU64::new(0));
+    }
+
+    pub(crate) fn bash_handoff_epoch(&self, name: &str) -> Option<u64> {
+        if name != "bash" {
+            return None;
+        }
+        self.0
+            .bash_handoff
+            .as_ref()
+            .map(|epoch| epoch.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn hand_off_bash(&self) {
+        if let Some(epoch) = &self.0.bash_handoff {
+            epoch.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn clone_handle(&self) -> Self {
@@ -402,6 +441,29 @@ impl Tools {
         &self.0.scratch
     }
 
+    pub(crate) async fn bound_mcp_result(
+        &self,
+        result: Value,
+        can_read: bool,
+    ) -> Result<Value, String> {
+        let Some(overflow) = self
+            .0
+            .files
+            .overflow
+            .clone()
+            .filter(|_| overflow::Overflow::needs_mcp_spill(&result))
+        else {
+            return Ok(result);
+        };
+        let running = self.begin().ok_or("the call was cancelled")?;
+        spawn_blocking(move || {
+            let _running = running;
+            overflow.mcp(result, can_read)
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
     /// Runs a tool to its end. As soon as `cancelled` is ready, or when the returned future is
     /// dropped, the call stops, with everything that a command has started.
     pub async fn call(
@@ -409,6 +471,23 @@ impl Tools {
         name: &str,
         arguments: Value,
         cancelled: impl Future<Output = ()>,
+    ) -> Answer {
+        let Some(tool) = definitions().iter().find(|tool| tool.name == name) else {
+            return Err(format!("Tool {name} not found")).into();
+        };
+        match tool.checked_arguments(arguments) {
+            Ok(arguments) => self.call_checked(name, arguments, cancelled, None).await,
+            Err(error) => Err(error).into(),
+        }
+    }
+
+    /// The Pi gate has already seen these arguments. Never repair them again after approval.
+    pub(crate) async fn call_checked(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancelled: impl Future<Output = ()>,
+        handed: Option<BashHandoff>,
     ) -> Answer {
         let prepared = match prepare(name, arguments) {
             Ok(prepared) => prepared,
@@ -437,16 +516,29 @@ impl Tools {
         };
         match prepared {
             Prepared::WebFetch(fetch) => {
-                let _running = running;
-                tokio::select! {
-                    result = fetch.run() => result.into(),
-                    () = &mut cancelled => Err(web_fetch::stopped(Why::Cancelled)).into(),
-                    () = closing => Err(web_fetch::stopped(Why::Cancelled)).into(),
-                    () = out_of_time => Err(web_fetch::stopped(Why::OutOfTime)).into(),
-                }
+                let page = tokio::select! {
+                    result = fetch.run() => match result {
+                        Ok(page) => page,
+                        Err(error) => return Err(error).into(),
+                    },
+                    () = &mut cancelled => return Err(web_fetch::stopped(Why::Cancelled)).into(),
+                    () = closing => return Err(web_fetch::stopped(Why::Cancelled)).into(),
+                    () = out_of_time => return Err(web_fetch::stopped(Why::OutOfTime)).into(),
+                };
+                let overflow = self.0.files.overflow.clone();
+                finished(
+                    spawn_blocking(move || {
+                        let _running = running;
+                        Ok(page.answer(overflow.as_deref()))
+                    })
+                    .await,
+                )
             }
             Prepared::Blocking(call) => {
-                let stop = StopOnDrop(Arc::default());
+                let stop = StopOnDrop(Arc::new(Stop {
+                    why: Mutex::default(),
+                    handed: Mutex::new(handed),
+                }));
                 let (seen, session) = (stop.0.clone(), self.0.clone());
                 let mut work = spawn_blocking(move || {
                     let _running = running;
@@ -555,17 +647,26 @@ impl fmt::Display for Why {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct BashHandoff {
+    pub(crate) request_epoch: u64,
+    pub(crate) response: oneshot::Sender<Answer>,
+}
+
 /// Tells the thread of a call to stop.
 #[derive(Debug, Default)]
-struct Stop(Mutex<Option<Why>>);
+struct Stop {
+    why: Mutex<Option<Why>>,
+    handed: Mutex<Option<BashHandoff>>,
+}
 
 impl Stop {
     fn now(&self, why: Why) {
-        lock(&self.0).get_or_insert(why);
+        lock(&self.why).get_or_insert(why);
     }
 
     fn why(&self) -> Option<Why> {
-        *lock(&self.0)
+        *lock(&self.why)
     }
 
     /// For a call that has changed nothing yet.

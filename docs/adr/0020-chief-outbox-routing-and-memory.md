@@ -8,7 +8,7 @@
 
 以 `byok-bot-collaboration`、`byok-device` 和多 Runtime 底座构建的多 Bot 架构，已经具备独立身份与工作空间、多 Runtime 替换和可靠 `Delivery` 投递能力。但在面向普通用户和多订阅用户的个人助理体验上，对照单主对话方案（MiniMax Bunny）与社区参考实现（Alma、Magpie），仍存在四项结构性缺口：
 
-1. **对人输出分散，缺少统一注意力收口**：`crates/byok-bot-collaboration/src/rules/channel.rs:195-204` 中，只要 `thread.is_main()` 且回合成功、文本非空就产出 `Content::Answer`，多 Bot 协同时会连续打断用户；`views.rs:94-96` 将失败或无法启动的线程计入 `Listed::NeedsYou`，但 `rules/channel.rs:182-186` 的 `Waits` 仅覆盖 `Question | Card`，且 `turns/ear.rs:511` 只在回合结束调用 `channel::queue`，遗漏回合外阻塞与 `byok-host` `ToolGate` 审批；桌面端（AiphaBee `desktop/nsh-app/src/desktop.ts:537-598`）依赖渲染进程内存态判断推送，重启或首读易静默或重复打扰。
+1. **对人输出分散，缺少统一注意力收口**：`crates/byok-bot-collaboration/src/rules/messaging.rs:195-204` 中，只要 `thread.is_main()` 且回合成功、文本非空就产出 `Content::Answer`，多 Bot 协同时会连续打断用户；`views.rs:94-96` 将失败或无法启动的线程计入 `Listed::NeedsYou`，但 `rules/messaging.rs:182-186` 的 `Waits` 仅覆盖 `Question | Card`，且 `turns/ear.rs:511` 只在回合结束调用 `messaging::queue`，遗漏回合外阻塞与 `byok-host` `ToolGate` 审批；桌面端（AiphaBee `desktop/nsh-app/src/desktop.ts:537-598`）依赖渲染进程内存态判断推送，重启或首读易静默或重复打扰。
 2. **缺少零轮询全局入口与跨换段工作账本**：多 Bot 协作缺乏可指派的总管角色和有界 BBS 态势投影，查询全局进度容易退化为逐个唤醒 Bot 问询；同时缺少独立于原生 Session 的线程级 `WorkingState`，换号、故障恢复或压缩换段后易丢失目标与用户纠正。
 3. **多订阅/多套餐算力缺少安全调度**：用户常持有多个周/月重置的订阅账号或包月 API 套餐，但 `crates/byok-device/src/runtimes.rs:329` 目前仍拒绝 `target.account`；同时现有 `Lane::Background` 同时承载了主对话派发的必要子任务（`rules/deed.rs:254`），无法区分必要任务与弹性后台任务。
 4. **搜索与长期记忆的跨 Runtime 边界尚未收齐**：`ADR-0012` 早期将网页搜索划归产品，而 PR #302 已将 `WebSearch` 能力与 `crates/byok-device/src/search.rs`（HTTP Search API 池 + API-Key 小模型代搜）落入 SDK，需明确取代范围并守住 OAuth 合规边界；长期记忆已具备设备侧文件权威（`crates/byok-device/src/memory.rs`）与默认关闭的夜间整理（`crates/byok-bot-collaboration/src/dream.rs`），需要明确单一数据权威与防串味/防误删红线。
