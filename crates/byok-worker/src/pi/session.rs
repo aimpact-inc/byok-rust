@@ -4,7 +4,7 @@ use super::read;
 use super::subagent::SubagentRunner;
 use super::tools::PiTools;
 use crate::redact::Redactor;
-use crate::tools::{Image, attached};
+use crate::tools::{BashHandoff, Image, attached};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, PreparedHistoryMessage, Protocol,
     ProviderKey, RateLimits, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
@@ -751,7 +751,7 @@ impl Link {
                         && !turn.settled
                         && turn.steers.iter().any(|(frame, _)| *frame == id) =>
                 {
-                    self.tools.built_in.hand_off_running_bash();
+                    self.tools.built_in.hand_off_bash();
                 }
                 Err(_) => turn.steers.retain(|(frame, _)| *frame != id),
                 Ok(_) => {}
@@ -768,9 +768,12 @@ impl Link {
                 handed_off: false,
             },
         );
+        // Count a steer accepted after the request but before approval. It must not bypass the
+        // gate, and cannot be applied while Pi waits for the result of the approved command.
+        let epoch = self.tools.built_in.bash_handoff_epoch(&name);
         let (link, arguments) = (self.clone(), arguments.clone());
         tokio::spawn(async move {
-            link.run(&request, name, arguments, stopped).await;
+            link.run(&request, name, arguments, stopped, epoch).await;
             link.state().calls.remove(&request);
             link.changed.notify_waiters();
         });
@@ -783,6 +786,7 @@ impl Link {
         name: String,
         arguments: Value,
         stopped: watch::Receiver<bool>,
+        request_epoch: Option<u64>,
     ) {
         let cancelled = || {
             let mut stopped = stopped.clone();
@@ -790,9 +794,15 @@ impl Link {
                 let _ = stopped.wait_for(|stopped| *stopped).await;
             }
         };
-        let (handed, handoff) = if self.tools.built_in.hands_off(&name) {
-            let (sent, received) = oneshot::channel();
-            (Some(sent), Some(received))
+        let (handed, handoff) = if let Some(request_epoch) = request_epoch {
+            let (response, received) = oneshot::channel();
+            (
+                Some(BashHandoff {
+                    request_epoch,
+                    response,
+                }),
+                Some(received),
+            )
         } else {
             (None, None)
         };

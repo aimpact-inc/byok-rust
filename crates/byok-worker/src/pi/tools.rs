@@ -201,7 +201,7 @@ impl PiTools {
         name: &str,
         arguments: Value,
         cancelled: impl Future<Output = ()> + Send,
-        handed: Option<tokio::sync::oneshot::Sender<Answer>>,
+        handed: Option<crate::tools::BashHandoff>,
     ) -> Result<Value, String> {
         // Defense-in-depth: even if a subagent hallucinates a parent-exclusive tool name, reject
         // it before touching built-in or Host dispatch.

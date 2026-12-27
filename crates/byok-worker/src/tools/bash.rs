@@ -329,12 +329,11 @@ impl Call for Bash {
             .map_err(|error| error.to_string())?;
         let mut output = Output::new(session.scratch.clone());
         let mut running = Leftover { tree, pipes };
-        let epoch = session
-            .bash_handoff
+        let epoch = session.bash_handoff.as_ref();
+        let requested_at = lock(&stop.handed)
             .as_ref()
-            .filter(|_| lock(&stop.handed).is_some());
-        let started_at = epoch.map(|epoch| epoch.load(Ordering::Relaxed));
-        if started_at.is_some() {
+            .map(|handoff| handoff.request_epoch);
+        if requested_at.is_some() {
             output.capture = Some(Ok(String::new()));
         }
 
@@ -352,19 +351,22 @@ impl Call for Bash {
             }
             if let Some((_, at)) = exit
                 && (running.pipes.has_ended()
-                    || started_at.is_none() && quiet && at.max(output.written).elapsed() >= PAUSE)
+                    || requested_at.is_none() && quiet && at.max(output.written).elapsed() >= PAUSE)
             {
                 break None;
             }
             if let Some(why) = stop.why() {
                 break Some(self.stopped(why) + &self.after_exit(why, exit, start));
             }
-            if let (Some(epoch), Some(started_at)) = (epoch, started_at)
-                && epoch.load(Ordering::Relaxed) != started_at
+            if let (Some(epoch), Some(requested_at)) = (epoch, requested_at)
+                && epoch.load(Ordering::Relaxed) != requested_at
                 && let Some(handed) = lock(&stop.handed).take()
             {
-                let status = "Bash continues in the background during this turn. The worker saves a                     bounded text transcript if it can drain the output.";
-                let _ = handed.send(status.to_owned().into());
+                let status = concat!(
+                    "Bash continues in the background during this turn. ",
+                    "The worker saves a bounded text transcript if it can drain the output."
+                );
+                let _ = handed.response.send(status.to_owned().into());
             }
             match running
                 .pipes

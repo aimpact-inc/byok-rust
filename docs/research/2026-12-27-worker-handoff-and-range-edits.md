@@ -16,7 +16,7 @@ Run from the repository root with Bash available. Windows uses Git for Windows B
 cargo test --locked -p byok-worker --test pi experimental_steer -- --nocapture
 ```
 
-The tests verify a single spawn and a 120,000-byte exact comparison of ASCII output written before and after applying steer. Other cases verify cleanup after the unchanged Bash deadline, cancel and close, a denied scoped call, and worker death and resume without replay. The lock witnesses prove the test actors have exited. The platform guarantees and limitations for unrelated descendants remain those of I8.
+The tests verify a single spawn and a 120,000-byte exact comparison of ASCII output written before and after applying steer. Other cases verify cleanup after the unchanged Bash deadline, cancel and close, an accepted steer while approval is pending, a denied scoped call, and worker death and resume without replay. The lock witnesses prove the test actors have exited. The platform guarantees and limitations for unrelated descendants remain those of I8.
 
 ## Whole-range edits
 

@@ -386,11 +386,17 @@ impl Tools {
             .bash_handoff = Some(AtomicU64::new(0));
     }
 
-    pub(crate) fn hands_off(&self, name: &str) -> bool {
-        name == "bash" && self.0.bash_handoff.is_some()
+    pub(crate) fn bash_handoff_epoch(&self, name: &str) -> Option<u64> {
+        if name != "bash" {
+            return None;
+        }
+        self.0
+            .bash_handoff
+            .as_ref()
+            .map(|epoch| epoch.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn hand_off_running_bash(&self) {
+    pub(crate) fn hand_off_bash(&self) {
         if let Some(epoch) = &self.0.bash_handoff {
             epoch.fetch_add(1, Ordering::Relaxed);
         }
@@ -481,7 +487,7 @@ impl Tools {
         name: &str,
         arguments: Value,
         cancelled: impl Future<Output = ()>,
-        handed: Option<oneshot::Sender<Answer>>,
+        handed: Option<BashHandoff>,
     ) -> Answer {
         let prepared = match prepare(name, arguments) {
             Ok(prepared) => prepared,
@@ -641,11 +647,16 @@ impl fmt::Display for Why {
     }
 }
 
+pub(crate) struct BashHandoff {
+    pub(crate) request_epoch: u64,
+    pub(crate) response: oneshot::Sender<Answer>,
+}
+
 /// Tells the thread of a call to stop.
 #[derive(Debug, Default)]
 struct Stop {
     why: Mutex<Option<Why>>,
-    handed: Mutex<Option<oneshot::Sender<Answer>>>,
+    handed: Mutex<Option<BashHandoff>>,
 }
 
 impl Stop {

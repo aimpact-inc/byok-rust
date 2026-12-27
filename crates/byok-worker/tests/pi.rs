@@ -1431,6 +1431,56 @@ mod with_a_fake {
         session.control.close().await.unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn experimental_steer_queued_during_approval_hands_off_after_spawn() {
+        let rig = Rig::new();
+        let (gate, questions) = gate();
+        let mut configured = handoff_launch(&rig);
+        configured.without_asking = false;
+        configured.tool_gate = Some(gate);
+        let mut session = rig.open(configured).await.unwrap();
+        let command = concat!(
+            "touch started; while [ ! -f proceed ]; do sleep 0.02; done; printf 'completed'"
+        );
+        session
+            .control
+            .prompt(handoff_prompt(command, 20.0))
+            .await
+            .unwrap();
+        let (call, answer) = question(&questions).await;
+        assert_eq!(call.name, "bash");
+        let control = session.control.clone();
+        let steer = tokio::spawn(async move {
+            control
+                .steer("steer while waiting for approval".into())
+                .await
+        });
+        // The fixture emits this text after its queue receipt, so the driver must already have
+        // recorded the accepted steer when the gate opens.
+        until_text(&mut session.events).await;
+        assert!(!rig.stage.path("workspace/started").exists());
+        answer.send(Verdict::Allow).unwrap();
+        timeout(Duration::from_secs(10), steer)
+            .await
+            .expect("steer did not hand off approved Bash")
+            .unwrap()
+            .unwrap();
+        rig.stage
+            .until("Bash started under its original approval", || {
+                rig.stage.path("workspace/started").is_file()
+            });
+        assert!(
+            captured_text(&rig).is_none(),
+            "Bash should still be waiting for release"
+        );
+        fs::write(rig.stage.path("workspace/proceed"), "").unwrap();
+        rig.stage.until("the handed off Bash command finished", || {
+            captured_text(&rig).is_some()
+        });
+        assert_eq!(captured_text(&rig).unwrap(), "completed");
+        session.control.close().await.unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn experimental_steer_recovers_after_worker_death_without_replaying_bash() {

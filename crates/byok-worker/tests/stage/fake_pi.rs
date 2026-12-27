@@ -259,6 +259,7 @@ impl Pi {
         say(&json!({"type": "response", "id": frame["id"], "success": true, "data": data}));
         match kind {
             "prompt" => self.begin(),
+            "queue_message" if self.queued_steer.is_some() => self.write("steer queued"),
             "external_tool_response" => {
                 let request_id = frame["requestId"].as_str().unwrap().to_owned();
                 let (is_error, wire_result, text) = if let Some(error) = frame["error"].as_str() {
