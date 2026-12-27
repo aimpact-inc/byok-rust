@@ -762,7 +762,8 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
     }
     session.control.close().await.unwrap();
 
-    // The model has these tools, in the order of pi, and no other.
+    // The model has these tools and no other. Those of the Host differ between sessions, so they are
+    // behind the ones that all sessions share.
     for (_, body) in rig.model.asked() {
         let tools = body["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
@@ -771,13 +772,13 @@ async fn calls_a_tool_of_the_host_only_when_the_gate_allows_it() {
             [
                 "bash",
                 "edit",
-                ASK,
-                LOOK,
                 "read",
                 "subagent",
                 "todo",
                 "web_fetch",
-                "write"
+                "write",
+                ASK,
+                LOOK
             ]
         );
     }
@@ -1083,6 +1084,17 @@ async fn asks_each_service_in_its_own_way_to_keep_the_conversation() {
         assert_eq!(received.len(), 4);
         println!("{protocol:?} {vendor:?} {model}\n{}\n", received.join("\n"));
         go_on(&rig.bodies());
+        // A session with other tools of the Host shares everything before them.
+        for body in rig.bodies() {
+            let tools = body["tools"].as_array().unwrap().iter();
+            let names = tools.map(|tool| {
+                let tool = tool.get("function").unwrap_or(tool);
+                tool["name"].as_str().unwrap()
+            });
+            let names: Vec<_> = names.collect();
+            let shared = names.iter().take_while(|name| !name.starts_with("mcp__"));
+            assert_eq!(names[shared.count()..], [ASK, LOOK], "{names:?}");
+        }
         // The way to ask, and the name of the conversation, stay the same.
         let ways = [
             MARK,
@@ -2363,6 +2375,9 @@ mod with_a_fake {
         // The server turned them round in between.
         assert_eq!(words.first(), words.last());
         let tools: Vec<Value> = serde_json::from_str(&words[0]).unwrap();
+        let varying = tools.iter().filter(|tool| tool["variesBySession"] == true);
+        let varying: Vec<_> = varying.map(|tool| &tool["name"]).collect();
+        assert_eq!(varying, [ASK, LOOK]);
         let tools = tools.iter().map(|tool| (&tool["name"], &tool["parallel"]));
         let (names, parallel): (Vec<_>, Vec<_>) = tools.unzip();
         assert_eq!(

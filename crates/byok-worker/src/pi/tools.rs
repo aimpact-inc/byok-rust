@@ -179,6 +179,12 @@ impl PiTools {
         }
     }
 
+    /// Whether the tool comes from an MCP server. Those depend on the role and the grants of a
+    /// task, while the built-in ones are the same in every session.
+    pub(super) fn is_of_host(&self, name: &str) -> bool {
+        self.host.0.contains_key(name)
+    }
+
     /// Whether `pi-runtime` may execute multiple calls to this tool concurrently in one batch.
     pub(super) fn can_run_in_parallel(&self, name: &str) -> bool {
         (name == SUBAGENT_TOOL && self.exposes_subagent()) || self.only_reads(name)
