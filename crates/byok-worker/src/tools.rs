@@ -647,6 +647,7 @@ impl fmt::Display for Why {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct BashHandoff {
     pub(crate) request_epoch: u64,
     pub(crate) response: oneshot::Sender<Answer>,
