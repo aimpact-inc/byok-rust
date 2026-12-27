@@ -1680,7 +1680,7 @@ mod with_a_fake {
                 }]);
             }
             let mut session = rig.open(launch).await.unwrap();
-            let overflow = rig.stage.path("scratch/overflow");
+            let overflow = rig.stage.path("scratch").join("overflow");
             allow(&mut session, &questions, ASK, json!({})).await;
             let result = last_mcp_result(&rig);
             let shown = result["content"].to_string();
@@ -1809,7 +1809,7 @@ mod with_a_fake {
         assert!(shown.starts_with("prefix [redacted] "));
         let (preview, note) = shown.split_once("\n\n[Output truncated.]").unwrap();
         assert!(preview.len() + "caption A\ncaption B\n".len() <= 50 * 1024);
-        let path = fs::read_dir(rig.stage.path("scratch/overflow"))
+        let path = fs::read_dir(rig.stage.path("scratch").join("overflow"))
             .unwrap()
             .next()
             .unwrap()
