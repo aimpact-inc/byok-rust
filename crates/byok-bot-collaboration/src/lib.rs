@@ -13,6 +13,8 @@
 pub mod channel;
 pub mod content;
 pub mod dream;
+#[path = "rules/dispersion.rs"]
+pub mod evidence;
 mod ids;
 pub mod outbox;
 pub mod routine;
