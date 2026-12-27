@@ -3,7 +3,7 @@
 //! The first turn of a request is its root. Every turn that work of the root causes is charged
 //! to it, so a Bot cannot escape a limit by starting more turns.
 
-use super::channel::Audience;
+use super::messaging::Audience;
 use super::work::WorkClass;
 use super::{Refusal, Reports};
 use crate::{ThreadId, TurnId};

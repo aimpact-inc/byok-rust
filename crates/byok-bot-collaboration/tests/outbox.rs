@@ -10,14 +10,14 @@ mod stage;
 mod support;
 
 use async_trait::async_trait;
-use byok_bot_collaboration::channel::{
-    Channel, Delivery, Found, Incoming, Outgoing, Reply as ReplyWay, Sender, Sent, Shown, Token,
-};
 use byok_bot_collaboration::content::{
     self, CONTRACT, Earlier, Envelope, Opening, Role, read_answer,
 };
+use byok_bot_collaboration::messaging::{
+    Delivery, Found, Incoming, Outgoing, Platform, Reply as ReplyWay, Sender, Sent, Shown, Token,
+};
 use byok_bot_collaboration::outbox::Outbox;
-use byok_bot_collaboration::rules::channel::{
+use byok_bot_collaboration::rules::messaging::{
     Attention, Audience, BlockKind, Content, DeliveryPolicy, Failed, OutputKind, Route, Waits,
     attention, decide_output,
 };
@@ -102,7 +102,7 @@ fn instruction(offer: &Offer) -> &str {
 
 fn incoming(message: &str, reply_ms: Option<u64>) -> Incoming {
     Incoming {
-        channel: "fake".into(),
+        platform: "fake".into(),
         message: message.into(),
         thread: main_thread(),
         group: None,
@@ -126,9 +126,9 @@ struct FakeState {
 }
 
 #[derive(Clone, Default)]
-struct FakeChannel(Arc<Mutex<FakeState>>);
+struct FakePlatform(Arc<Mutex<FakeState>>);
 
-impl FakeChannel {
+impl FakePlatform {
     fn new(supports_retract: bool, responses: impl IntoIterator<Item = Sent>) -> Self {
         let state = FakeState {
             supports_retract,
@@ -156,7 +156,7 @@ impl FakeChannel {
 }
 
 #[async_trait]
-impl Channel for FakeChannel {
+impl Platform for FakePlatform {
     async fn send(&self, message: Outgoing<'_>) -> Sent {
         let response = {
             let mut state = self.0.lock().unwrap();
@@ -175,7 +175,7 @@ impl Channel for FakeChannel {
         Found::Unknown
     }
 
-    fn supports_retract(&self, _channel: &str) -> bool {
+    fn supports_retract(&self, _platform: &str) -> bool {
         self.0.lock().unwrap().supports_retract
     }
 
@@ -199,22 +199,22 @@ fn message(id: &str, text: &str) -> Message {
     }
 }
 
-async fn run_channels(stage: &Stage) {
+async fn run_messaging(stage: &Stage) {
     for _ in 0..9 {
         let failed = stage.host().actions().advance().await.unwrap();
         assert!(failed.is_empty(), "{failed:?}");
-        let channels = stage.channels();
-        let failed = channels.advance().await.unwrap();
+        let messaging = stage.messaging();
+        let failed = messaging.advance().await.unwrap();
         assert!(failed.is_empty(), "{failed:?}");
-        for due in channels.due().await.unwrap() {
-            channels.send(&due).await.unwrap();
+        for due in messaging.due().await.unwrap() {
+            messaging.send(&due).await.unwrap();
         }
-        let next = channels.next_wake().await.unwrap();
+        let next = messaging.next_wake().await.unwrap();
         if next.is_none_or(|at| at > stage.now()) {
             return;
         }
     }
-    panic!("the channel never came to rest");
+    panic!("the platform never came to rest");
 }
 
 async fn next_work(stage: &mut Stage) -> Work {
@@ -543,7 +543,7 @@ fn working_state_utf8_byte_cap_validation_and_i12_digest() {
 
 #[tokio::test]
 async fn l0_coordinated_and_dream_never_touch_outbox_head_or_queue_delivery() {
-    let fake = FakeChannel::new(false, []);
+    let fake = FakePlatform::new(false, []);
     let mut stage = Stage::with(Arc::new(fake.clone()), NOW).await;
     let store = stage.store();
     let outbox = Outbox::new(store.clone());
@@ -562,7 +562,7 @@ async fn l0_coordinated_and_dream_never_touch_outbox_head_or_queue_delivery() {
     bots.execute(&tenant(), &call, NOW).await.unwrap();
     let work = next_work(&mut stage).await;
     stage.complete(&work, "internal specialist note").await;
-    run_channels(&stage).await;
+    run_messaging(&stage).await;
     assert!(
         store
             .load_row(&tenant(), HEAD_AREA, owner().as_str())
@@ -579,7 +579,7 @@ async fn l0_coordinated_and_dream_never_touch_outbox_head_or_queue_delivery() {
     );
     assert!(
         stage
-            .channels()
+            .messaging()
             .deliveries(&tenant(), &bot(), 10)
             .await
             .unwrap()
@@ -594,7 +594,7 @@ async fn l0_coordinated_and_dream_never_touch_outbox_head_or_queue_delivery() {
     bots.execute(&tenant(), &dream, NOW).await.unwrap();
     let work = next_work(&mut stage).await;
     stage.complete(&work, "dream summary").await;
-    run_channels(&stage).await;
+    run_messaging(&stage).await;
     assert!(
         store
             .load_row(&tenant(), HEAD_AREA, owner().as_str())
@@ -605,13 +605,13 @@ async fn l0_coordinated_and_dream_never_touch_outbox_head_or_queue_delivery() {
     assert!(fake.sent().is_empty());
 
     stage
-        .channels()
+        .messaging()
         .receive(&host, &tenant(), incoming("in1", Some(HOUR)), coalesce())
         .await
         .unwrap();
     let work = next_work(&mut stage).await;
     stage.complete(&work, "direct answer").await;
-    run_channels(&stage).await;
+    run_messaging(&stage).await;
     assert_eq!(fake.sent().len(), 1);
     let page = outbox.sync(&tenant(), &owner(), 0, 10).await.unwrap();
     assert_eq!(page.items.len(), 1);
@@ -660,7 +660,7 @@ async fn card_approval_retracts_an_accepted_delivery_once() {
 }
 
 async fn approve_card_with_delivery(send_before_approval: bool) {
-    let fake = FakeChannel::new(true, []);
+    let fake = FakePlatform::new(true, []);
     let mut stage = Stage::with(Arc::new(fake.clone()), NOW).await;
     let store = stage.store();
     let host = stage.host();
@@ -806,12 +806,12 @@ async fn approve_card_with_delivery(send_before_approval: bool) {
         })
         .unwrap();
     assert!(updated_thread.asks()[0].is_pending());
-    let channels = stage.channels();
-    channels
+    let messaging = stage.messaging();
+    messaging
         .allow(&tenant(), &owner(), &bot(), "fake".into(), "direct".into())
         .await
         .unwrap();
-    let push = channels.allowed(&tenant(), &bot()).await.unwrap().unwrap();
+    let push = messaging.allowed(&tenant(), &bot()).await.unwrap().unwrap();
     let delivery = Delivery::new_for_turn(
         "d-card".into(),
         turn_id("t-worker"),
@@ -820,7 +820,7 @@ async fn approve_card_with_delivery(send_before_approval: bool) {
             card: card_id.clone(),
             summary: "Send email".into(),
         },
-        (Route::Push(push.id), push.channel),
+        (Route::Push(push.id), push.platform),
         NOW,
     )
     .with_subject(subject.clone());
@@ -907,7 +907,7 @@ async fn approve_card_with_delivery(send_before_approval: bool) {
     .unwrap();
 
     if send_before_approval {
-        run_channels(&stage).await;
+        run_messaging(&stage).await;
         assert_eq!(fake.sent(), ["d-card"]);
         assert!(fake.retracted().is_empty());
     }
@@ -948,24 +948,24 @@ async fn approve_card_with_delivery(send_before_approval: bool) {
         assert_eq!(stored_delivery.shown(NOW + 50), Shown::Arrived);
         assert!(fake.retracted().is_empty());
         stage.pass(50);
-        let [due] = channels.due().await.unwrap().try_into().unwrap();
-        let other_channels = stage.channels();
-        let (one, another) = tokio::join!(channels.send(&due), other_channels.send(&due));
+        let [due] = messaging.due().await.unwrap().try_into().unwrap();
+        let other_messaging = stage.messaging();
+        let (one, another) = tokio::join!(messaging.send(&due), other_messaging.send(&due));
         one.unwrap();
         another.unwrap();
         assert_eq!(fake.sent(), ["d-card"]);
         assert_eq!(fake.retracted(), ["m"]);
-        assert!(channels.due().await.unwrap().is_empty());
+        assert!(messaging.due().await.unwrap().is_empty());
     } else {
         assert_eq!(stored_delivery.shown(NOW + 50), Shown::Superseded);
-        assert!(channels.due().await.unwrap().is_empty());
+        assert!(messaging.due().await.unwrap().is_empty());
         assert!(fake.sent().is_empty());
     }
 }
 
 #[tokio::test]
 async fn blocked_idempotency_set_limits_cancel_and_review_later_wake() {
-    let fake = FakeChannel::new(false, []);
+    let fake = FakePlatform::new(false, []);
     let mut stage = Stage::with(Arc::new(fake.clone()), NOW).await;
     let store = stage.store();
     let host = stage.host();
@@ -973,7 +973,7 @@ async fn blocked_idempotency_set_limits_cancel_and_review_later_wake() {
     let outbox = Outbox::new(store.clone());
 
     stage
-        .channels()
+        .messaging()
         .allow(&tenant(), &owner(), &bot(), "fake".into(), "direct".into())
         .await
         .unwrap();
@@ -1091,7 +1091,7 @@ async fn blocked_idempotency_set_limits_cancel_and_review_later_wake() {
         .unwrap();
     assert_eq!(no_offer.state, OutboxState::Superseded);
     let deliveries = stage
-        .channels()
+        .messaging()
         .deliveries(&tenant(), &bot(), 10)
         .await
         .unwrap();
@@ -1275,14 +1275,14 @@ async fn blocked_idempotency_set_limits_cancel_and_review_later_wake() {
 
 #[tokio::test]
 async fn tool_approval_decide_and_close_drive_ear_follower_atomically() {
-    let fake = FakeChannel::new(false, []);
+    let fake = FakePlatform::new(false, []);
     let mut stage = Stage::with(Arc::new(fake), NOW).await;
     let store = stage.store();
     let host = stage.host();
     let outbox = Outbox::new(store.clone());
 
     stage
-        .channels()
+        .messaging()
         .allow(&tenant(), &owner(), &bot(), "fake".into(), "direct".into())
         .await
         .unwrap();
@@ -1425,7 +1425,7 @@ async fn tool_approval_decide_and_close_drive_ear_follower_atomically() {
     assert_eq!(page.items[0].subject, subject1);
     assert_eq!(page.items[0].state, OutboxState::Resolved);
     let deliveries = stage
-        .channels()
+        .messaging()
         .deliveries(&tenant(), &bot(), 10)
         .await
         .unwrap();
@@ -1534,7 +1534,7 @@ async fn tool_approval_decide_and_close_drive_ear_follower_atomically() {
 
 #[tokio::test]
 async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supported() {
-    let fake = FakeChannel::new(
+    let fake = FakePlatform::new(
         true,
         [Sent::Refused {
             code: "503".into(),
@@ -1547,17 +1547,17 @@ async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supporte
     let store = stage.store();
     let host = stage.host();
     stage
-        .channels()
+        .messaging()
         .receive(&host, &tenant(), incoming("in1", Some(HOUR)), coalesce())
         .await
         .unwrap();
     let work = next_work(&mut stage).await;
     stage.complete(&work, "answer").await;
-    let due = stage.channels().due().await.unwrap();
+    let due = stage.messaging().due().await.unwrap();
     assert_eq!(due.len(), 1);
-    let channels = stage.channels();
+    let messaging = stage.messaging();
     let sending_task = tokio::spawn(async move {
-        channels.send(&due[0]).await.unwrap();
+        messaging.send(&due[0]).await.unwrap();
     });
     while fake.sent().is_empty() {
         yield_now().await;
@@ -1594,10 +1594,10 @@ async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supporte
         .unwrap();
     let after: Delivery = serde_json::from_str(&after.value).unwrap();
     assert_eq!(after.shown(NOW + 10), Shown::Superseded);
-    assert!(stage.channels().due().await.unwrap().is_empty());
+    assert!(stage.messaging().due().await.unwrap().is_empty());
     assert!(fake.retracted().is_empty());
 
-    let fake_ok = FakeChannel::new(
+    let fake_ok = FakePlatform::new(
         true,
         [Sent::Taken {
             message: "p99".into(),
@@ -1608,16 +1608,16 @@ async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supporte
     let store = stage.store();
     let host = stage.host();
     stage
-        .channels()
+        .messaging()
         .receive(&host, &tenant(), incoming("in2", Some(HOUR)), coalesce())
         .await
         .unwrap();
     let work = next_work(&mut stage).await;
     stage.complete(&work, "answer").await;
-    let due = stage.channels().due().await.unwrap();
-    let channels = stage.channels();
+    let due = stage.messaging().due().await.unwrap();
+    let messaging = stage.messaging();
     let sending_task = tokio::spawn(async move {
-        channels.send(&due[0]).await.unwrap();
+        messaging.send(&due[0]).await.unwrap();
     });
     while fake_ok.sent().is_empty() {
         yield_now().await;
@@ -1648,7 +1648,7 @@ async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supporte
     fake_ok.release();
     sending_task.await.unwrap();
     stage.pass(5);
-    run_channels(&stage).await;
+    run_messaging(&stage).await;
     let after = store
         .load_row(&tenant(), DELIVERY_AREA, &delivery_id)
         .await
@@ -1658,7 +1658,7 @@ async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supporte
     assert_eq!(after.shown(NOW + 10), Shown::Arrived);
     assert_eq!(fake_ok.retracted(), vec!["p99"]);
 
-    let fake_no = FakeChannel::new(
+    let fake_no = FakePlatform::new(
         false,
         [Sent::Taken {
             message: "p100".into(),
@@ -1669,16 +1669,16 @@ async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supporte
     let store = stage.store();
     let host = stage.host();
     stage
-        .channels()
+        .messaging()
         .receive(&host, &tenant(), incoming("in3", Some(HOUR)), coalesce())
         .await
         .unwrap();
     let work = next_work(&mut stage).await;
     stage.complete(&work, "answer").await;
-    let due = stage.channels().due().await.unwrap();
-    let channels = stage.channels();
+    let due = stage.messaging().due().await.unwrap();
+    let messaging = stage.messaging();
     let sending_task = tokio::spawn(async move {
-        channels.send(&due[0]).await.unwrap();
+        messaging.send(&due[0]).await.unwrap();
     });
     while fake_no.sent().is_empty() {
         yield_now().await;
@@ -1709,7 +1709,7 @@ async fn in_flight_superseded_delivery_converges_and_retracts_only_when_supporte
     fake_no.release();
     sending_task.await.unwrap();
     stage.pass(5);
-    run_channels(&stage).await;
+    run_messaging(&stage).await;
     assert!(fake_no.retracted().is_empty());
 }
 
@@ -2036,10 +2036,10 @@ async fn a_reassigned_lead_keeps_its_answer_but_loses_publication_on_commit_retr
     use byok_store::runs::RowChange;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let fake = FakeChannel::new(true, []);
+    let fake = FakePlatform::new(true, []);
     let mut stage = Stage::with(Arc::new(fake.clone()), NOW).await;
     stage
-        .channels()
+        .messaging()
         .allow(&tenant(), &owner(), &bot(), "fake".into(), "direct".into())
         .await
         .unwrap();
@@ -2075,7 +2075,7 @@ async fn a_reassigned_lead_keeps_its_answer_but_loses_publication_on_commit_retr
         host.command(&tenant(), &owner(), &call, NOW).await.unwrap();
         let work = next_work(&mut stage).await;
         stage.complete(&work, id).await;
-        run_channels(&stage).await;
+        run_messaging(&stage).await;
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(

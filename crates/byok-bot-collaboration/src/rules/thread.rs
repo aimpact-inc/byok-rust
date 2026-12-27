@@ -1431,7 +1431,7 @@ pub(super) struct New {
     pub root: TurnId,
     pub lane: Lane,
     pub authority: Authority,
-    pub audience: super::channel::Audience,
+    pub audience: super::messaging::Audience,
     pub work_class: super::work::WorkClass,
     pub source: Source,
     pub joins_until: Option<u64>,

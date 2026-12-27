@@ -5,9 +5,9 @@
 use crate::register;
 use crate::support::{self, NoBlobs, offer};
 use async_trait::async_trait;
-use byok_bot_collaboration::channel::{Channel, Channels, Found, Outgoing, Sent, send_action};
 use byok_bot_collaboration::content::Model;
 use byok_bot_collaboration::dream::{DreamPlacement, Dreaming};
+use byok_bot_collaboration::messaging::{Found, Messaging, Outgoing, Platform, Sent, send_action};
 use byok_bot_collaboration::routine::Routines;
 use byok_bot_collaboration::rules::{
     Account, Coalesce, Ending, Limits, Message, Reply, Thread, Title, Turn,
@@ -113,7 +113,7 @@ impl Product for Fixed {
 struct Silent;
 
 #[async_trait]
-impl Channel for Silent {
+impl Platform for Silent {
     async fn send(&self, _: Outgoing<'_>) -> Sent {
         unreachable!()
     }
@@ -153,7 +153,7 @@ pub struct Stage {
     /// Until the end of the test, in the process that made it.
     _made: Option<TempDir>,
     pub clock: Clock,
-    channel: Arc<dyn Channel>,
+    platform: Arc<dyn Platform>,
     /// The last delivery that the device read.
     seen: u64,
 }
@@ -168,14 +168,14 @@ pub struct Work {
 }
 
 impl Stage {
-    /// Without a channel.
+    /// Without a platform.
     pub async fn new(now: u64) -> Self {
         Self::with(Arc::new(Silent), now).await
     }
 
-    pub async fn with(channel: Arc<dyn Channel>, now: u64) -> Self {
+    pub async fn with(platform: Arc<dyn Platform>, now: u64) -> Self {
         let made = TempDir::new().unwrap();
-        let mut stage = Self::at(made.path(), channel, now);
+        let mut stage = Self::at(made.path(), platform, now);
         stage._made = Some(made);
         register::register(&*stage.store(), &tenant(), &device()).await;
         let profile = Profile {
@@ -192,14 +192,14 @@ impl Stage {
     }
 
     /// What another process made here.
-    pub fn at(dir: &Path, channel: Arc<dyn Channel>, now: u64) -> Self {
+    pub fn at(dir: &Path, platform: Arc<dyn Platform>, now: u64) -> Self {
         Self {
             dream_policy: Arc::new(|_, _| {}),
             lead_policy: Arc::new(|_| LeadAnswer::Publish(Vec::new())),
             dir: dir.into(),
             _made: None,
             clock: Clock(Arc::new(AtomicU64::new(now))),
-            channel,
+            platform,
             seen: 0,
         }
     }
@@ -239,7 +239,7 @@ impl Stage {
     pub fn host(&self) -> Turns {
         let store = self.store();
         let mut registry = Registry::default();
-        let send = send_action(store.clone(), self.channel.clone());
+        let send = send_action(store.clone(), self.platform.clone());
         registry.add_action(send).unwrap();
         Turns::new(Parts {
             store: store.clone(),
@@ -252,8 +252,8 @@ impl Stage {
         })
     }
 
-    pub fn channels(&self) -> Channels {
-        Channels::new(self.store(), self.host().actions().clone())
+    pub fn messaging(&self) -> Messaging {
+        Messaging::new(self.store(), self.host().actions().clone())
     }
 
     pub fn routines(&self) -> Routines {
@@ -290,7 +290,7 @@ impl Stage {
         turn
     }
 
-    /// Lets the Host do everything that waits, except for the channel and the routines.
+    /// Lets the Host do everything that waits, except for the platform and the routines.
     pub async fn advance(&self) {
         let done = self.host().advance(self.now()).await.unwrap();
         assert!(done.failed.is_empty(), "{:?}", done.failed);

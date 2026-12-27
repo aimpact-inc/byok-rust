@@ -2,12 +2,12 @@
 
 use super::route::{Kept, Push};
 use super::{
-    Allowed, Channel, Delivery, Found, Outgoing, Received, Reply, SEND, SEND_MS, Sent, To, Token,
+    Allowed, Delivery, Found, Outgoing, Platform, Received, Reply, SEND, SEND_MS, Sent, To, Token,
 };
 use crate::BotId;
 use crate::TurnId;
 use crate::content::name;
-use crate::rules::channel::{
+use crate::rules::messaging::{
     Attention, Audience, Content, DeliveryPolicy, Failed, NoRoute, OutputKind, Route, State,
     contents, decide_output, way_out,
 };
@@ -80,8 +80,8 @@ pub async fn queue(
     if !contents.is_empty() {
         let kept = received.as_ref().map(|(kept, _)| kept);
         let answer = kept.filter(|kept| kept.had_reply()).map(|kept| {
-            let Received { key, channel, .. } = &kept.received;
-            let way = (Route::Reply(key.clone()), channel.clone());
+            let Received { key, platform, .. } = &kept.received;
+            let way = (Route::Reply(key.clone()), platform.clone());
             (way, kept.reply(now).is_some())
         });
         let has_open_reply = answer.as_ref().is_some_and(|(_, open)| *open);
@@ -97,7 +97,7 @@ pub async fn queue(
                         OutputKind::NeedsAttention
                     }
                 };
-                // `Channels::allow` is the owner's opt-in for proactive push on this Bot.
+                // `Messaging::allow` is the owner's opt-in for proactive push on this Bot.
                 let decision =
                     decide_output(turn.audience, kind, has_open_reply, has_push, has_push);
                 if decision.attention == Attention::L0 {
@@ -194,8 +194,8 @@ pub(crate) async fn queue_subject_delivery(
     };
     let kept = received.as_ref().map(|(kept, _)| kept);
     let answer = kept.filter(|kept| kept.had_reply()).map(|kept| {
-        let Received { key, channel, .. } = &kept.received;
-        let way = (Route::Reply(key.clone()), channel.clone());
+        let Received { key, platform, .. } = &kept.received;
+        let way = (Route::Reply(key.clone()), platform.clone());
         (way, kept.reply(now).is_some())
     });
     let has_open_reply = answer.as_ref().is_some_and(|(_, open)| *open);
@@ -232,7 +232,7 @@ pub(crate) async fn queue_subject_delivery(
 }
 
 pub(super) fn pushed(allowed: Allowed) -> (Route, String) {
-    (Route::Push(allowed.id), allowed.channel)
+    (Route::Push(allowed.id), allowed.platform)
 }
 
 pub(super) async fn allowed(
@@ -247,7 +247,7 @@ pub(super) async fn allowed(
     }))
 }
 
-/// Lets [`Channels::advance`](super::Channels::advance) see whether the token is still needed.
+/// Lets [`Messaging::advance`](super::Messaging::advance) see whether the token is still needed.
 fn looked_at(mut kept: Kept, revision: u64, now: u64) -> Result<Option<RowChange>, StoreError> {
     if !kept.has_token() || kept.check_at <= now {
         return Ok(None);
@@ -382,7 +382,7 @@ pub(super) async fn after(
 /// The action that sends one attempt.
 struct Attempts {
     store: Arc<dyn RunStore>,
-    channel: Arc<dyn Channel>,
+    platform: Arc<dyn Platform>,
 }
 
 impl Attempts {
@@ -407,10 +407,10 @@ impl Attempts {
             Ok(way) => way,
             Err(why) => return Ok(not_sent(&Failed::NoRoute(why))),
         };
-        let sent = self.channel.send(Outgoing {
+        let sent = self.platform.send(Outgoing {
             tenant: call.tenant,
             delivery: &delivery.id,
-            channel: &delivery.channel,
+            platform: &delivery.platform,
             to: way.to(),
             content: &delivery.content,
         });
@@ -434,18 +434,18 @@ impl Attempts {
     }
 
     async fn retract(&self, tenant: &TenantId, delivery: &Delivery) -> Outcome {
-        let channel = &delivery.channel;
+        let platform = &delivery.platform;
         if delivery.is_superseded()
             && let Some(message) = delivery.message()
-            && self.channel.supports_retract(channel)
-            && self.channel.retract(tenant, channel, message).await
+            && self.platform.supports_retract(platform)
+            && self.platform.retract(tenant, platform, message).await
         {
             Outcome::Done {
                 receipt: String::new(),
             }
         } else {
             Outcome::NotDone {
-                why: "the channel did not retract the message".into(),
+                why: "the platform did not retract the message".into(),
             }
         }
     }
@@ -454,7 +454,7 @@ impl Attempts {
         let (attempt, delivery) = self.delivery(call).await?;
         if attempt.retract {
             return Ok(Outcome::Unknown {
-                why: "the channel does not report past retractions".into(),
+                why: "the platform does not report past retractions".into(),
             });
         }
         if matches!(delivery.state, State::Arrived { .. }) {
@@ -466,8 +466,8 @@ impl Attempts {
             return Ok(Outcome::Unknown { why });
         }
         let found = self
-            .channel
-            .find(call.tenant, &delivery.channel, &delivery.id);
+            .platform
+            .find(call.tenant, &delivery.platform, &delivery.id);
         Ok(match found.await {
             Found::There => Outcome::Done {
                 receipt: String::new(),
@@ -522,8 +522,8 @@ impl Action for Attempts {
 }
 
 /// The action [`SEND`], for the registry of the product.
-pub fn send_action(store: Arc<dyn RunStore>, channel: Arc<dyn Channel>) -> Box<dyn Action> {
-    Box::new(Attempts { store, channel })
+pub fn send_action(store: Arc<dyn RunStore>, platform: Arc<dyn Platform>) -> Box<dyn Action> {
+    Box::new(Attempts { store, platform })
 }
 
 /// The index of what the owner can send again, by the time from which he can, the newest first.
