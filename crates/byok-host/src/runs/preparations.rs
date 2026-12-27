@@ -5,7 +5,7 @@
 //! delivered over `GET /byok/events` via `Mail::Row` while pending, and finalized first-write-wins
 //! on `PUT /byok/input-preparations/{requestId}/completion`.
 
-use super::Runs;
+use super::{Runs, backend};
 use crate::http::secret::uuid_of;
 use byok_kernel::{InstallationId, TenantId};
 use byok_store::runs::{Place, RowChange, RunStore, tell, write_rows};
@@ -106,10 +106,6 @@ pub(crate) fn record_key(
     ])
 }
 
-fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
-    StoreError::Backend(error.into())
-}
-
 fn decode_request(text: &str) -> Result<InputPreparation, StoreError> {
     let payload = Payload::decode(MessageType::AgentInputPreparation, text).map_err(backend)?;
     if let Payload::AgentInputPreparation(request) = payload {
@@ -161,13 +157,7 @@ async fn load(
     tenant: &TenantId,
     key: &str,
 ) -> Result<Option<Versioned<Record>>, StoreError> {
-    let Some(row) = store.load_row(tenant, AREA, key).await? else {
-        return Ok(None);
-    };
-    Ok(Some(Versioned {
-        revision: row.revision,
-        value: serde_json::from_str(&row.value).map_err(backend)?,
-    }))
+    super::read_json(store, tenant, AREA, key).await
 }
 
 impl Runs {

@@ -136,7 +136,7 @@ async fn resume_deliveries(control: &Client, error: &StoreError) {
 }
 
 macro_rules! contract {
-    ($($name:ident: $($check:ident)::+;)+) => {$(
+    ($( [$sqlite:meta] )? $($name:ident: $($check:ident)::+;)+) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         #[ignore = "needs BYOK_POSTGRES_URL"]
         async fn $name() {
@@ -146,32 +146,15 @@ macro_rules! contract {
     )+};
 }
 
+contract::shared_checks!(contract);
+
 contract! {
-    an_offer_and_its_message_commit_together_and_a_replay_writes_nothing: offer_and_replay;
-    concurrent_claims_have_one_winner: concurrent_claims;
-    a_cancellation_survives_a_reopen_and_a_late_completion: cancellation_survives_reopen;
-    a_tenant_cannot_reach_the_attempt_of_another: tenant_isolation;
-    a_repeated_request_is_one_run: runs::one_run_per_request;
-    the_end_of_an_attempt_starts_one_successor: runs::one_successor;
-    readers_of_a_home_wait_only_for_their_own_lane: runs::lanes;
-    a_tenant_cannot_reach_the_run_of_another: runs::isolation;
-    an_attempt_changes_only_together_with_its_run: runs::no_way_around_the_run;
-    rows_of_another_aggregate_join_the_commit_of_a_run: runs::joined_rows;
-    a_decision_reads_one_moment: runs::one_moment;
-    a_run_needs_an_installation_until_its_commit: runs::registered_until_the_commit;
     a_reader_misses_no_message_of_concurrent_writers: runs::one_stream;
     a_row_is_told_in_its_commit: runs::a_row_with_its_message;
     a_row_is_told_with_checks_and_extra_rows: runs::a_row_with_checks_and_extra_rows;
     a_row_that_was_only_read_is_checked: runs::checked_rows;
     who_listens_to_a_tenant_hears_of_each_change: actions::told_changes;
     a_row_is_found_where_its_last_write_put_it: runs::indexed_rows;
-    an_action_and_the_rows_of_its_asker_commit_together: actions::one_commit_with_rows;
-    a_text_with_a_nul_byte_is_refused: actions::no_nul;
-    due_actions_come_in_order_and_page_by_page: actions::due_in_order;
-    due_runs_come_in_order_and_page_by_page: runs::due_in_order;
-    a_forgotten_run_still_knows_a_repetition_and_a_late_report: runs::forgotten_runs;
-    a_code_and_a_nonce_are_used_once_among_concurrent_writers: devices::single_use;
-    a_revocation_ends_all_access_and_waits_until_it_is_finished: devices::revocation_survives_reopen;
 }
 
 #[tokio::test]

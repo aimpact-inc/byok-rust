@@ -5,7 +5,7 @@
 //! `AwaitApproval` request while waiting, and bounded decided verdicts so `GET /byok/events` can
 //! render each `Mail::Row` deterministically even if a later approval replaces the head slot.
 
-use super::{Added, ApprovalEvent, RowOverlay, Runs};
+use super::{Added, ApprovalEvent, RowOverlay, Runs, backend};
 use byok_kernel::approval::{self, Command, Decision, HeadApproval};
 use byok_kernel::run::Change;
 use byok_kernel::{ApprovalId, AttemptId, IdError, RunId, TenantId};
@@ -64,10 +64,6 @@ struct Record {
     verdicts: Vec<StoredVerdict>,
 }
 
-fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
-    StoreError::Backend(error.into())
-}
-
 fn row(key: String, expected: Option<u64>, record: &Record) -> Result<RowChange, StoreError> {
     Ok(RowChange {
         area: AREA.into(),
@@ -90,13 +86,7 @@ async fn load(
     tenant: &TenantId,
     key: &str,
 ) -> Result<Option<Versioned<Record>>, StoreError> {
-    let Some(row) = store.load_row(tenant, AREA, key).await? else {
-        return Ok(None);
-    };
-    Ok(Some(Versioned {
-        revision: row.revision,
-        value: serde_json::from_str(&row.value).map_err(backend)?,
-    }))
+    super::read_json(store, tenant, AREA, key).await
 }
 
 pub(crate) async fn load_verdict(

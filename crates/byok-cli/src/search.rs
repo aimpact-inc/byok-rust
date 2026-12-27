@@ -1,13 +1,14 @@
 //! `byok search`: device-local BYOK web search policy and credential custody.
 
 use crate::failure::{Exit, Failure};
+use crate::provider::Speaks;
 use crate::{has_root, say, secret};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::search::{
-    ConfiguredSearch, KeyStateView, MagpieSearch, Place, Protocol, ProviderKey, Search,
-    SearchFallback, SearchPoolStrategy, SearchRoute, SearchToolBackend, SearchToolProvider,
-    SearchToolTarget, SearcherModel, SlotChange, WebSearch,
+    ConfiguredSearch, KeyStateView, MagpieSearch, Place, ProviderKey, Search, SearchFallback,
+    SearchPoolStrategy, SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget,
+    SearcherModel, SlotChange, WebSearch,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,25 +75,6 @@ impl From<PoolStrategyArg> for SearchPoolStrategy {
         match value {
             PoolStrategyArg::Order => Self::Order,
             PoolStrategyArg::Random => Self::Random,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Speaks {
-    OpenaiChat,
-    OpenaiResponses,
-    AnthropicMessages,
-    GoogleGenerativeAi,
-}
-
-impl From<Speaks> for Protocol {
-    fn from(value: Speaks) -> Self {
-        match value {
-            Speaks::OpenaiChat => Self::OpenAiChat,
-            Speaks::OpenaiResponses => Self::OpenAiResponses,
-            Speaks::AnthropicMessages => Self::AnthropicMessages,
-            Speaks::GoogleGenerativeAi => Self::GoogleGenerativeAi,
         }
     }
 }
