@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 use support::{Product, SlowStore, pair, soon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -49,7 +49,11 @@ struct Relay {
 
 impl Relay {
     async fn start(self, host_key_id: String) -> u16 {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket = TcpSocket::new_v4().unwrap();
+        // So that a relay that reads nothing is soon noticed.
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let listener = socket.listen(16).unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -408,11 +412,15 @@ async fn a_relay_that_reads_nothing_holds_up_neither_revocation_nor_disable() {
             })
         })
         .collect();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Until the buffers of the sockets are full, and the host waits in the middle of a frame.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     soon(on.service.revoke_phone(&phone.keys.id().to_string()))
         .await
         .unwrap();
-    soon(on.service.disable_relay()).await;
+    // Two seconds for a goodbye, then it cuts the connection.
+    tokio::time::timeout(Duration::from_secs(5), on.service.disable_relay())
+        .await
+        .unwrap();
     assert_eq!(on.service.relay_state(), RelayConnectionState::Disabled);
     drop(stalled);
     connection.close();
@@ -432,7 +440,47 @@ async fn disable_ends_a_connection_that_the_relay_never_answers() {
     service.enable_relay(config).await.unwrap();
     let (mut silent, _) = soon(listener.accept()).await.unwrap();
 
-    soon(service.disable()).await;
+    // Not by the two seconds after which it gives up on a relay that is stuck.
+    tokio::time::timeout(Duration::from_secs(1), service.disable())
+        .await
+        .unwrap();
     let mut request = Vec::new();
     let _ = soon(silent.read_to_end(&mut request)).await;
+}
+
+/// A stranger needs only the address of the room to send this.
+#[tokio::test]
+async fn a_message_that_is_too_large_ends_only_its_own_phone() {
+    let mut on = setup(Relay::default()).await;
+    until(&mut on.state, connected).await;
+    let phone = pair(&on.service, &on.endpoint).await;
+    let (tx, mut stranger) = mpsc::unbounded_channel();
+    on.relay.phones.lock().insert("c2".to_owned(), tx);
+    let conn_id = "c2".to_owned();
+    on.relay.to_host(&RelayToHostMessage::PhoneOpen {
+        conn_id: conn_id.clone(),
+    });
+    // Each byte takes six in JSON.
+    on.relay.to_host(&RelayToHostMessage::Frame {
+        conn_id,
+        kind: FrameKind::Text,
+        data: "\u{1}".repeat(4 * 1024 * 1024),
+    });
+    let closed = async {
+        loop {
+            if let Message::Close(Some(frame)) = stranger.recv().await.unwrap() {
+                break u16::from(frame.code);
+            }
+        }
+    };
+    let closed = tokio::time::timeout(Duration::from_secs(20), closed).await;
+    assert_eq!(closed.unwrap(), 1009);
+
+    let (connection, _inbound) =
+        connect_managed(&on.endpoint, &phone.paired, Arc::clone(&phone.keys), true)
+            .await
+            .unwrap();
+    let status = soon(connection.call("status", json!({}))).await.unwrap();
+    assert_eq!(status["ok"], true);
+    assert_eq!(*on.relay.hellos.lock(), 1);
 }

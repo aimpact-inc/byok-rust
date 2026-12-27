@@ -521,9 +521,15 @@ async fn a_chunk_size_has_only_hex_digits() {
     let svc = host(dir.path()).service;
     let port = svc.enable().await.unwrap().port();
     svc.start_pairing("https://tunnel.example").unwrap();
-    for (size, status) in [("2", 403), ("+2", 400), (" 2", 400), ("", 400)] {
+    for (size, status) in [
+        ("2\r\n", 403),
+        ("+2\r\n", 400),
+        (" 2\r\n", 400),
+        ("\r\n", 400),
+        ("2\n", 400),
+    ] {
         let request = format!(
-            "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\n{{}}\r\n0\r\n\r\n"
+            "POST {MOBILE_REMOTE_PAIR_PATH} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{size}{{}}\r\n0\r\n\r\n"
         );
         let answer = raw_http_send(port, &request).await;
         assert!(
@@ -1828,4 +1834,31 @@ async fn a_pairing_does_not_bring_back_a_phone_that_is_being_revoked() {
         .unwrap();
     let _ = soon(again).await.unwrap();
     assert!(store.list().is_empty());
+}
+
+#[tokio::test]
+async fn one_message_costs_one_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ListenerConfig {
+        limiters: MobileAdmissionLimiterOptions {
+            authenticated_frames: Some(TokenBucketConfig {
+                messages_per_second: 0.001,
+                burst: 2.0,
+                max_tracked_keys: 8,
+            }),
+            ..MobileAdmissionLimiterOptions::default()
+        },
+        ..ListenerConfig::default()
+    };
+    let service = host_with(dir.path(), host_keys(), config).service;
+    let port = service.enable().await.unwrap().port();
+    let endpoint = RemoteEndpoint::LoopbackWs { port };
+    let phone = pair(&service, &endpoint).await;
+    let mut client = PhoneClient::connect(&endpoint, &phone.paired, phone.keys, true)
+        .await
+        .unwrap();
+    for allowed in [true, true, false] {
+        let answer = soon(client.call("status", json!({}))).await;
+        assert_eq!(answer.is_ok(), allowed, "{answer:?}");
+    }
 }

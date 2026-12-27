@@ -392,9 +392,11 @@ impl MobileRemoteService {
         let _lifecycle = self.lifecycle.lock().await;
         self.close_relay().await;
         let state = self.relay_state_tx.clone();
-        let handle = spawn_relay_supervisor(Arc::clone(&self.shared), config, state)?;
-        *self.relay.lock() = Some(handle);
+        let started = spawn_relay_supervisor(Arc::clone(&self.shared), config, state)
+            .map(|handle| *self.relay.lock() = Some(handle));
+        self.end_pairing_without_a_way_in();
         self.shared.changed();
+        started?;
         Ok(self.relay_state_tx.subscribe())
     }
 

@@ -112,8 +112,8 @@ impl TokenBucketRateLimiter {
             }
         };
 
-        if bucket.tokens < 1.0 {
-            let deficit = 1.0 - bucket.tokens;
+        if bucket.tokens < cost {
+            let deficit = cost - bucket.tokens;
             let raw_ms = ((deficit / self.config.messages_per_second) * 1000.0).ceil();
             let retry_after_ms = if raw_ms.is_finite() && raw_ms >= 1.0 {
                 raw_ms as u64

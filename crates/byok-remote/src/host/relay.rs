@@ -54,8 +54,9 @@ const RELAY_OUTBOUND_QUEUE: usize = 256;
 const RELAY_PHONE_INBOUND_BYTES: usize = 4 * 1024 * 1024;
 /// Counted for each frame on top of its data, so that empty ones are not free.
 const RELAY_FRAME_OVERHEAD_BYTES: usize = 64;
-/// Holds the largest pairing body and the largest frame, each in JSON.
-const RELAY_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Far above what a phone may send, see `Room::inbound`. A message above this one ends the connection of
+/// all phones, so a relay must not be able to forward one: 4 MiB of a phone grow to 24 MiB in JSON.
+const RELAY_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Observable lifecycle state of the outbound Host Relay connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
