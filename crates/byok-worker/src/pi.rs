@@ -950,10 +950,13 @@ impl Runtime for Pi {
                 let search = {
                     let mut search = search;
                     if matches!(pin, Pin::Unpinned) {
-                        // Without an address of its own a test reaches nobody.
-                        let url = start.env.get(std::ffi::OsStr::new("BYOK_TEST_SEARCH_URL"));
-                        let url = url.and_then(|url| url.to_str());
+                        // A test that names neither reaches nobody and starts no real Codex.
+                        let named = |name| start.env.get(std::ffi::OsStr::new(name));
+                        let url = named("BYOK_TEST_SEARCH_URL").and_then(|url| url.to_str());
                         search.fast_path_url = url.unwrap_or("http://127.0.0.1:9/").to_owned();
+                        let codex = named("BYOK_TEST_SEARCH_CODEX").map(PathBuf::from);
+                        search.codex_executable =
+                            Some(codex.unwrap_or_else(|| start.scratch.join("no-codex")));
                     }
                     search
                 };

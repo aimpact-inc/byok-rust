@@ -5964,7 +5964,7 @@ fn actor() {
 }
 
 /// `SearchFallback::Host` from the call of the model to the search service, which is on the loopback
-/// interface here. The token is worth nothing, and the only Codex on the `PATH` is a script.
+/// interface here. The token is worth nothing, and Codex is a script.
 mod host_search {
     use super::*;
     use byok_runtime::SearchFallback;
@@ -6065,8 +6065,7 @@ mod host_search {
         let auth = json!({"tokens": {"access_token": TOKEN}});
         fs::write(home.join("auth.json"), auth.to_string()).unwrap();
         choose_model(rig);
-        let programs = rig.stage.path("bin");
-        fs::create_dir(&programs).unwrap();
+        let codex = rig.stage.path("codex.sh");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -6077,16 +6076,15 @@ mod host_search {
                  *) echo \"$CODEX_HOME $*\" >>'{}'; exit 1 ;;\nesac\n",
                 rig.stage.path("codex.runs").display()
             );
-            let codex = programs.join("codex");
             fs::write(&codex, script).unwrap();
-            fs::set_permissions(codex, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let env = [
-            // The driver without a pin. Only that one can be sent to another service.
+            // The driver without a pin. Only that one can be sent to another service and program.
             (stage::FAKE_PI, "1".into()),
             ("BYOK_TEST_SEARCH_URL", service.url.clone().into()),
+            ("BYOK_TEST_SEARCH_CODEX", codex.into()),
             ("CODEX_HOME", home.into()),
-            ("PATH", programs.into()),
         ];
         launch
             .env
