@@ -578,6 +578,9 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
 async fn an_empty_array_is_no_attempt_to_submit_a_result() {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
     let nothing = r#"{"type":"object"}"#;
+    // Its lists may not be empty, as in the contract of a Bot.
+    let lists = r#"{"type":"object","properties":{"a":{"type":"array","minItems":1},"b":{"type":"array","minItems":1}}}"#;
+    let hollow = r#"{"a":[],"b":[ ]}"#;
     let mut descriptions = HashMap::new();
     for (schema, calls, last_says_stop, outcome) in [
         (nothing, vec!["[]"], true, Some("{}")),
@@ -597,6 +600,34 @@ async fn an_empty_array_is_no_attempt_to_submit_a_result() {
             Some(r#"{"z":"one"}"#),
         ),
         (SUBMITTED, vec![r#"{"a":1}"#, "[]"], false, None),
+        // An object of empty arrays is the same, unless the contract admits it.
+        (nothing, vec![r#"{"a":[]}"#], false, Some(r#"{"a":[]}"#)),
+        (lists, vec![hollow], true, Some("{}")),
+        (lists, vec!["[]", hollow, hollow], true, Some("{}")),
+        (lists, vec![r#"{"a":1}"#, hollow], false, None),
+        (lists, vec![hollow, r#"{"a":1}"#], false, None),
+        (lists, vec!["[1]", hollow], false, None),
+        (
+            lists,
+            vec![r#"{"a":[1]}"#, hollow],
+            false,
+            Some(r#"{"a":[1]}"#),
+        ),
+        (lists, vec![r#"{"a":[],"b":1}"#], false, None),
+        (lists, vec![r#"{"a":{"b":[]}}"#], false, None),
+        (lists, vec![r#"{"a":null}"#], false, None),
+        (lists, vec![r#"{"a":""}"#], false, None),
+        (lists, vec![r#"{"a":{}}"#], false, None),
+        // The second value must not hide that the first one is lost.
+        (lists, vec![r#"{"a":[1],"a":[]}"#], false, None),
+        (SUBMITTED, vec![hollow], false, None),
+        (
+            SUBMITTED,
+            vec![hollow, r#"{"z":"one"}"#],
+            false,
+            Some(r#"{"z":"one"}"#),
+        ),
+        (SUBMITTED, vec![r#"{"a":1}"#, hollow], false, None),
     ] {
         let shown = format!("{schema} {calls:?}");
         let submit = Arc::new(submitted(schema));
@@ -623,12 +654,19 @@ async fn an_empty_array_is_no_attempt_to_submit_a_result() {
             last_says_stop,
             "{shown}: {said}"
         );
-        let fails_without_another = schema == nothing && outcome.is_none();
+        // An agent whose object had content only reads what is wrong with it. To tell it about `{}`
+        // would lead it to drop that content.
+        let last = *calls.last().unwrap();
+        let had_content = last.starts_with('{') && last != hollow;
+        let fails_without_another = schema != SUBMITTED && outcome.is_none() && !had_content;
         assert_eq!(
             said.contains("once more: with {}"),
             fails_without_another,
             "{shown}: {said}"
         );
+        if last == hollow {
+            assert!(said.contains("\\\"/a\\\""), "it names the problem: {said}");
+        }
         serving.close().await;
         let result = submit.result().map(|result| result.json().to_text());
         assert_eq!(result.as_deref(), outcome, "{shown}");

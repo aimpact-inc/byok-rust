@@ -6,7 +6,9 @@ use byok_runtime::ToolCall;
 use byok_wire::v9::ResultContract;
 use byok_wire::v9::json::Json;
 use byok_wire::v9::terminal::ResultDocument;
+use serde::de::{Deserialize, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::task::spawn_blocking;
 
@@ -25,17 +27,17 @@ const REQUIRED: &str = "Submit the structured outcome of this execution, at most
 const ACCEPTED: &str = "the outcome is accepted";
 const IS_FINAL: &str = "an outcome was accepted already, and it cannot change";
 
-/// For an empty array, when no other call was an attempt: an agent that stops now has submitted `{}`.
-const EMPTY_ARRAY: &str = "the arguments must be a JSON object, so nothing was submitted. When you have \
-    nothing to submit, do not call this tool again, just answer. Otherwise call it once more with an \
-    object that follows its schema";
-/// An attempt was made, so an agent that stops now fails its turn, also when it has nothing to
-/// submit. Both texts ask for another call.
-const NO_OBJECT_OPTIONAL: &str = "the arguments must be a JSON object, so nothing was submitted. Call \
-    this tool once more: with {} when you have nothing to submit, otherwise with an object that \
-    follows its schema";
-const NO_OBJECT_REQUIRED: &str = "the arguments must be a JSON object, so nothing was submitted. Call \
-    this tool once more with an object that follows its schema";
+const NO_OBJECT: &str = "the arguments must be a JSON object, so nothing was submitted. ";
+
+/// What a refused agent has to do next. Without another attempt an agent that stops now has submitted
+/// `{}`, if the contract admits it.
+const STOP: &str = "When you have nothing to submit, do not call this tool again, just answer. \
+    Otherwise call it once more with an object that follows its schema";
+/// An attempt was made, so an agent that stops now fails its turn, also when it has nothing to submit.
+const AGAIN_OPTIONAL: &str = "Call this tool once more: with {} when you have nothing to submit, \
+    otherwise with an object that follows its schema";
+const AGAIN_REQUIRED: &str = "Call this tool once more with an object that follows its schema";
+const NOT_AGAIN: &str = "The outcome that was accepted before stays, and it cannot change";
 
 /// Takes one result that follows the contract and the schema of the offer. It lives as long as the
 /// task and is lost with it: only the terminal of the task is a durable result.
@@ -49,8 +51,8 @@ pub struct SubmitResult {
 #[derive(Debug, Default)]
 struct State {
     /// Calls that may have carried an outcome. Without an accepted one, that outcome is lost. A call
-    /// counts when it arrives, and an empty array takes back its own count, because it had nothing to
-    /// lose.
+    /// counts when it arrives, and a refused one that [`Hollow`] can read takes back its own count,
+    /// because it had nothing to lose.
     attempts: usize,
     accepted: Option<ResultDocument>,
 }
@@ -85,6 +87,19 @@ impl SubmitResult {
     fn empty(&self) -> Option<ResultDocument> {
         let empty = Json::Object([].into_iter().collect());
         self.contract.admit(empty).ok()
+    }
+
+    /// Takes back the count of a refused call that had nothing to lose, and tells what to do next.
+    fn next(&self, state: &mut State, is_hollow: bool) -> &'static str {
+        if is_hollow {
+            state.attempts = state.attempts.saturating_sub(1);
+        }
+        match (&state.accepted, self.empty()) {
+            (Some(_), _) => NOT_AGAIN,
+            (None, None) => AGAIN_REQUIRED,
+            (None, Some(_)) if state.attempts == 0 => STOP,
+            (None, Some(_)) => AGAIN_OPTIONAL,
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -124,20 +139,10 @@ impl Tools for SubmitResult {
     }
 
     async fn call(&self, _: &str, arguments: &str) -> Result<String, String> {
+        let is_hollow = serde_json::from_str::<Hollow>(arguments).is_ok();
         if !arguments.trim_start().starts_with('{') {
-            let mut state = self.state();
-            let has_ink = |c: &char| !c.is_ascii_whitespace();
-            let is_empty_array = arguments.chars().filter(has_ink).eq("[]".chars());
-            if is_empty_array {
-                state.attempts = state.attempts.saturating_sub(1);
-            }
-            let next = match (&state.accepted, self.empty()) {
-                (Some(_), _) => IS_FINAL,
-                (None, None) => NO_OBJECT_REQUIRED,
-                (None, Some(_)) if is_empty_array && state.attempts == 0 => EMPTY_ARRAY,
-                (None, Some(_)) => NO_OBJECT_OPTIONAL,
-            };
-            return Err(next.into());
+            let next = self.next(&mut self.state(), is_hollow);
+            return Err(format!("{NO_OBJECT}{next}"));
         }
         let (contract, arguments) = (self.contract.clone(), arguments.to_owned());
         // It can take long.
@@ -153,13 +158,57 @@ impl Tools for SubmitResult {
                 Ok(ACCEPTED.into())
             }
             (_, Err(problems)) => {
-                // Also when the gateway has not counted it. No empty array takes this back.
-                state.attempts += 1;
-                Err(format!(
+                let refusal = format!(
                     "the outcome is not accepted, because it breaks its schema or a rule: {problems}"
-                ))
+                );
+                if is_hollow {
+                    let next = self.next(&mut state, is_hollow);
+                    return Err(format!("{refusal}\n{next}"));
+                }
+                // Also when the gateway has not counted it. No other call takes this back.
+                state.attempts += 1;
+                Err(refusal)
             }
         }
+    }
+}
+
+/// Arguments without any content: `[]`, or an object with fields that are all `[]`. It reads the text
+/// and not a parsed [`Json`], which would hide the first value of a repeated name.
+struct Hollow;
+
+impl<'de> Deserialize<'de> for Hollow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for Hollow {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an empty array, or an object of empty arrays")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
+        match items.next_element::<IgnoredAny>()? {
+            None => Ok(self),
+            Some(_) => Err(A::Error::invalid_length(1, &self)),
+        }
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self, A::Error> {
+        let mut has_fields = false;
+        while fields
+            .next_entry::<IgnoredAny, [IgnoredAny; 0]>()?
+            .is_some()
+        {
+            has_fields = true;
+        }
+        // `{}` is an outcome, which the contract has to judge.
+        has_fields
+            .then_some(self)
+            .ok_or_else(|| A::Error::invalid_length(0, &Self))
     }
 }
 
