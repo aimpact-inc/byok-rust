@@ -330,6 +330,25 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
             match rest {
                 "" => {}
                 "nothing" => call.arguments.clear(),
+                "fixture_question" => {
+                    call.arguments = json!({
+                        "ask_user": {
+                            "answerKind": "text",
+                            "question": "Which greeting?"
+                        }
+                    })
+                    .to_string();
+                }
+                "fixture_card" => {
+                    call.arguments = json!({
+                        "confirmable_action": [{
+                            "action": "local/record",
+                            "summary": "Record greeting",
+                            "draft": { "text": "Hello" }
+                        }]
+                    })
+                    .to_string();
+                }
                 arguments => call.arguments = arguments.into(),
             }
             reply.call(&call)?;
