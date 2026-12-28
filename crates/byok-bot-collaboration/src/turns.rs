@@ -1135,7 +1135,7 @@ impl Turns {
         };
         let tools_version = place.tools_version;
         let opening = context.opening(
-            turn.authority,
+            &turn,
             &place.target,
             &place.toolsets,
             &place.skills,

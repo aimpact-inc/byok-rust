@@ -542,10 +542,12 @@ sequenceDiagram
 
 ### 做梦
 
-`byok_bot_collaboration::dream::Dreaming` 负责每晚整理一次共享记忆，规则全部在 `rules/dream.rs`：
+`byok_bot_collaboration::dream::Dreaming` 每晚读一次共享记忆，留下一份整理报告。它不改记忆，报告也没有人自动应用（[ADR-0025](adr/0025-layered-memory-and-consolidation.md) §3.6）。规则全部在 `rules/dream.rs`：
 
 - **默认关闭。** 主人显式打开前没有行、没有唤醒时间，永远不会触发回合，也不会调用模型。
-- **每晚最多一次。** 打开后按 `Nightly` 当地时间表，在 Bot 的主线程上触发一个独立的做梦回合（`Source::Dream`、`Authority::Bot`，因而拿到 `Home::Writer` 与 `AgentMemory::ReadWrite`，并保持只读协调者约束；规则层面拒绝任何 deed/ask、不向渠道推送回复、不改写主会话与未读状态，且在设备离线多晚时以新代旧只保留最新一晚）。开始回合、写入按夜去重的请求回执（`dream/"<bot>"/<tz>/<YYYY-MM-DD>`）和推进做梦行在同一次提交里完成，Host 重启或并发推进都不会在同一晚重复触发。
+- **每晚最多一次。** 打开后按 `Nightly` 当地时间表，在 Bot 的主线程上触发一个独立的做梦回合（`Source::Dream`、`Authority::Bot`，用 `Home::Writer`，保持只读协调者约束；规则层面拒绝任何 deed/ask、不向渠道推送回复、不改写主会话与未读状态，且在设备离线多晚时以新代旧只保留最新一晚）。开始回合、写入按夜去重的请求回执（`dream/"<bot>"/<tz>/<YYYY-MM-DD>`）和推进做梦行在同一次提交里完成，Host 重启或并发推进都不会在同一晚重复触发。
+- **只读记忆。** 做梦回合的 offer 固定是 `AgentMemory::Read`，由 `turns/ear.rs` 的 `Context::opening` 决定，和回合的权限无关。设备不给它 `memory_save`，硬调也拒绝。用户自己的回合照旧可读可写。
+- **报告。** 回合成功时，回复的原文和回合结束写在同一次提交里，存进这一晚的行，`Dreaming::last_record` 的 `report` 读出来。没成功的一晚没有报告，历史游标也不动。报告会引用记忆的原文，所以这些引文存在 Host 上。它不另设长度上限，和别的回合的答案一样只受设备一次上报的大小限制。手动排队、没有对应夜次的做梦回合不存报告。
 - **关掉立刻停止。** 关闭会把唤醒时间清成 `None`，并保留最近一次处理的日期；同一晚关掉再打开或改时间，也不会在同一晚触发第二次。
 - **离线补跑与停用。** Host 离线多晚后只补跑最近一晚（12 小时内），不连补多晚。Bot 暂停时跳过并推进到下一晚；Bot 归档后永久关闭。不做 Pi 原生会话做梦（见 [ADR-0012](adr/0012-placement-of-remaining-features.md)）。
 

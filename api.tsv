@@ -199,6 +199,7 @@ byok-bot-collaboration	byok_bot_collaboration::dream::DreamRecord::fallback	fiel
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamRecord::occurrence_key	field	occurrence_key	pub byok_bot_collaboration::dream::DreamRecord::occurrence_key: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamRecord::outcome	field	outcome	pub byok_bot_collaboration::dream::DreamRecord::outcome: byok_bot_collaboration::rules::dream::DreamOutcome	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamRecord::reason	field	reason	pub byok_bot_collaboration::dream::DreamRecord::reason: core::option::Option<byok_bot_collaboration::rules::dream::DreamReason>	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::DreamRecord::report	field	report	pub byok_bot_collaboration::dream::DreamRecord::report: core::option::Option<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamRecord::template	field	template	pub byok_bot_collaboration::dream::DreamRecord::template: core::option::Option<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Dreaming	struct	Dreaming	pub struct byok_bot_collaboration::dream::Dreaming	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::Dreaming::advance	method	advance	pub async fn byok_bot_collaboration::dream::Dreaming::advance(&self, u64) -> core::result::Result<alloc::vec::Vec<(byok_store::runs::WakingRow, byok_bot_collaboration::dream::Error)>, byok_store::StoreError>	all	-
@@ -1806,6 +1807,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamRecord::fallba
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamRecord::occurrence_key	field	occurrence_key	pub byok_bot_collaboration::rules::dream::DreamRecord::occurrence_key: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamRecord::outcome	field	outcome	pub byok_bot_collaboration::rules::dream::DreamRecord::outcome: byok_bot_collaboration::rules::dream::DreamOutcome	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamRecord::reason	field	reason	pub byok_bot_collaboration::rules::dream::DreamRecord::reason: core::option::Option<byok_bot_collaboration::rules::dream::DreamReason>	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamRecord::report	field	report	pub byok_bot_collaboration::rules::dream::DreamRecord::report: core::option::Option<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamRecord::template	field	template	pub byok_bot_collaboration::rules::dream::DreamRecord::template: core::option::Option<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Night	struct	Night	pub struct byok_bot_collaboration::rules::dream::Night(_)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::Night::as_str	method	as_str	pub fn byok_bot_collaboration::rules::dream::Night::as_str(&self) -> &str	all	-

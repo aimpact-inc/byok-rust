@@ -67,7 +67,7 @@ impl Role {
 pub struct Opening {
     pub bot: BotId,
     pub role: Role,
-    /// See [`Role::memory`].
+    /// See [`Role::memory`]. A nightly turn only reads, whatever its role may do.
     pub memory: AgentMemory,
     pub target: ExecutionTarget,
     pub toolsets: Option<UniqueList<ToolsetId, 1, 17>>,

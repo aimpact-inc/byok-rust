@@ -6,11 +6,12 @@ use crate::content::{
     self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
     ProposedChange, Reported, Role, RoutineState, State, ThreadState, cut, message, read_answer,
 };
+use crate::dream;
 use crate::messaging;
 use crate::rules::{
-    Action, Authority, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines,
-    Outcome, Plan, Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage,
-    WorkingState, WorkingStateRow,
+    Action, Bot, Card, Ending, Failure, Limits, Live, Need, NewAsk, OpenRoutines, Outcome, Plan,
+    Quota, Routine, Row, Source, Status, Target, Thread, Turn, TurnEnd, Usage, WorkingState,
+    WorkingStateRow,
 };
 use crate::store::news::{self, Item, News};
 use crate::store::rows::{Record, change, load};
@@ -24,7 +25,7 @@ use byok_store::StoreError;
 use byok_store::runs::{Place as Index, RowChange, RowCheck, RunStore};
 use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, SkillId, ToolsetId};
 use byok_wire::v9::lifecycle::{Decline, DeclineCode, DeclineDetails};
-use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget, Offer};
+use byok_wire::v9::offer::{AgentMemory, EgressPolicy, ExecutionTarget, Offer};
 use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, RuntimeFailure,
     TaskFailure,
@@ -265,7 +266,7 @@ impl Context {
 
     pub fn opening(
         &self,
-        authority: Authority,
+        turn: &Turn,
         target: &ExecutionTarget,
         toolsets: &Option<UniqueList<ToolsetId, 1, 17>>,
         skills: &Option<UniqueList<SkillId, 1, 16>>,
@@ -275,7 +276,12 @@ impl Context {
         Opening {
             bot: self.profile.bot.clone(),
             role: self.role,
-            memory: self.role.memory(authority),
+            // A night only reports what it would change. The device enforces that with this.
+            memory: if turn.is_dream() {
+                AgentMemory::Read
+            } else {
+                self.role.memory(turn.authority)
+            },
             target: target.clone(),
             toolsets: toolsets.clone(),
             skills: skills.clone(),
@@ -527,6 +533,14 @@ impl Listener for Ear {
                 is_refused |= !end.refused.is_empty();
                 if matches!(end.ending, Ending::Succeeded { .. }) {
                     read = has_read(&ended).await?;
+                    // A result that does not fit its schema has a text too, but fails the turn.
+                    if ended.turn.is_dream()
+                        && let Some(Heard::Ended { text, .. }) = heard
+                        && let Some(text) = text
+                    {
+                        let report = dream::reported(store, tenant, &ended.turn.id, text).await?;
+                        rows.extend(report);
+                    }
                 }
             }
         }
