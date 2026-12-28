@@ -25,11 +25,10 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -42,6 +41,8 @@ const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_COOLDOWN: Duration = Duration::from_secs(3600);
 const DEFAULT_MAX_CALLS: usize = 3;
 const COOLDOWN_FILE: &str = ".byok-search-cooldown.json";
+const LOCK_FILE: &str = ".byok-search.lock";
+const LOCK_POLL: Duration = Duration::from_millis(50);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_CITATIONS: usize = 20;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -169,18 +170,21 @@ pub(crate) trait MeteredFallback: Send + Sync {
     async fn search(&self, query: &SearchQuery) -> Result<SearchResponse, SearchDelegateError>;
 }
 
-/// Per-`CODEX_HOME` single-flight async lock serializing concurrent Channel 2 operations.
-fn home_lock(codex_home: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let key = codex_home
-        .canonicalize()
-        .unwrap_or_else(|_| codex_home.to_path_buf());
-    let map = LOCKS.get_or_init(Mutex::default);
-    let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
-    guard
-        .entry(key)
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+/// One search at a time for each `CODEX_HOME`. It is a lock on a file, because every session has a
+/// process of its own. It ends with the returned file, also when the process is killed.
+async fn lock_home(codex_home: &Path) -> Result<File, SearchDelegateError> {
+    let failed = |_| SearchDelegateError::Unavailable("codex_home_lock_failed");
+    let mut options = File::options();
+    options.create(true).truncate(false).write(true);
+    let file = options.open(codex_home.join(LOCK_FILE)).map_err(failed)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            // Nothing could stop a thread that waits in `File::lock` when the call is cancelled.
+            Err(TryLockError::WouldBlock) => sleep(LOCK_POLL).await,
+            Err(TryLockError::Error(error)) => return Err(failed(error)),
+        }
+    }
 }
 
 /// The model that the search is asked for. The endpoint requires one, and only Codex knows which
@@ -350,10 +354,9 @@ pub(crate) async fn execute_delegated_search(
         return Err(SearchDelegateError::Disabled);
     }
 
-    let lock = home_lock(&cfg.codex_home);
     let mut calls_used = 0usize;
     let fast_result = {
-        let _guard = lock.lock().await;
+        let _lock = lock_home(&cfg.codex_home).await?;
         fast_path_search(cfg, query, &mut calls_used).await
     };
     let degraded_reason = match fast_result {
@@ -372,7 +375,7 @@ pub(crate) async fn execute_delegated_search(
     }
     calls_used += 1;
     let cli_result = {
-        let _guard = lock.lock().await;
+        let _lock = lock_home(&cfg.codex_home).await?;
         cli.search(
             &cfg.codex_home,
             &cfg.cwd,
@@ -789,6 +792,7 @@ impl CliFallback for OarCodexFallback {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1275,32 +1279,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn concurrent_delegations_serialize_on_same_codex_home_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_a = home_lock(dir.path());
-        let lock_b = home_lock(&dir.path().canonicalize().unwrap());
-        assert!(Arc::ptr_eq(&lock_a, &lock_b));
-        let active = Arc::new(AtomicUsize::new(0));
-        let max_seen = Arc::new(AtomicUsize::new(0));
-        let mut tasks = Vec::new();
-        for _ in 0..4 {
-            let lock = home_lock(dir.path());
-            let active = active.clone();
-            let max_seen = max_seen.clone();
-            tasks.push(tokio::spawn(async move {
-                let _guard = lock.lock().await;
-                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                max_seen.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                active.fetch_sub(1, Ordering::SeqCst);
-            }));
-        }
-        for task in tasks {
-            task.await.unwrap();
-        }
-        assert_eq!(max_seen.load(Ordering::SeqCst), 1);
-    }
     #[test]
     fn the_body_is_that_of_codex_and_keeps_every_filter() {
         let query = SearchQuery {

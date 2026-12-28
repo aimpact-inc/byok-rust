@@ -6208,17 +6208,29 @@ mod host_search {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_searches_of_a_session_go_out_one_after_the_other() {
-        let rig = Rig::new();
+    async fn the_searches_of_an_account_go_out_one_after_the_other() {
+        // Each session has a process of its own, and both use the login of the first.
+        let (rig, other) = (Rig::new(), Rig::new());
         let service = Service::start(Duration::from_millis(200));
         let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        let mut launch = launch(&other, &service, FAKE.into());
+        let home = rig.stage.path("codex");
+        launch.env.insert("CODEX_HOME".into(), home.into());
+        let mut second = other.open(launch).await.unwrap();
         let call = json!({"tool": "web_search", "args": {"query": "rust"}});
-        let calls = Value::Array(vec![call; 4]);
-        let (_, end) = ask(&mut session, format!("use_many {calls}")).await;
-        assert_eq!(end, TurnEnd::Completed);
-        assert_eq!(service.asked().len(), 4);
+        let calls = format!("use_many {}", Value::Array(vec![call; 4]));
+        let ends = tokio::join!(
+            ask(&mut session, calls.clone()),
+            ask(&mut second, calls.clone())
+        );
+        assert_eq!(
+            (ends.0.1, ends.1.1),
+            (TurnEnd::Completed, TurnEnd::Completed)
+        );
+        assert_eq!(service.asked().len(), 8);
         assert_eq!(service.most.load(Ordering::SeqCst), 1);
         session.control.close().await.unwrap();
+        second.control.close().await.unwrap();
     }
 
     #[cfg(unix)]
