@@ -413,13 +413,10 @@ async fn writes_in_git_and_agents_only_when_the_user_or_the_host_lets_it() {
         // exFAT on macOS takes these for the dot and for nothing.
         "\u{f029}git/config",
         ".git\u{f000}/config",
+        // Windows and FAT drop the dot at the end.
+        ".git./config",
+        ".agents./skills/x/SKILL.md",
     ];
-    // FAT drops the dot. Windows refuses such a name before this check.
-    let dotted: &[&str] = if cfg!(windows) {
-        &[]
-    } else {
-        &[".git./config", ".agents./skills/x/SKILL.md"]
-    };
     let allowed = [".gitignore", ".github/x.yml", "agents/x.md"];
     for without_asking in [false, true] {
         let scene = scene_of(None, without_asking);
@@ -428,7 +425,7 @@ async fn writes_in_git_and_agents_only_when_the_user_or_the_host_lets_it() {
             fs::write(scene.path(path), "secret").unwrap();
         }
         let absolute = scene.path(".git/config").to_str().unwrap().to_owned();
-        for path in refused.iter().chain(dotted).copied().chain([&*absolute]) {
+        for path in refused.into_iter().chain([&*absolute]) {
             if without_asking {
                 scene.ok("write", with_path("write", path)).await;
                 continue;
