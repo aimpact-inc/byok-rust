@@ -485,14 +485,15 @@ async fn refuses_whoever_is_not_the_agent_and_shows_no_address() {
 
 const SUBMITTED: &str = r#"{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"integer"}},"required":["z"]}"#;
 
+fn submitted(schema: &str) -> SubmitResult {
+    let contract = TerminalContract::new("report.v1").unwrap();
+    let schema = ResultSchema::new(Json::parse(schema).unwrap()).unwrap();
+    SubmitResult::new(ResultContract::new(&contract, schema).unwrap())
+}
+
 #[tokio::test]
 async fn an_agent_submits_one_result_that_follows_the_schema() {
     let gateway = Gateway::open(Limits::default()).await.unwrap();
-    let submitted = |text| {
-        let contract = TerminalContract::new("report.v1").unwrap();
-        let schema = ResultSchema::new(Json::parse(text).unwrap()).unwrap();
-        SubmitResult::new(ResultContract::new(&contract, schema).unwrap())
-    };
     let submit = Arc::new(submitted(SUBMITTED));
     let serving = gateway.serve(submit.clone(), submit.clone(), true);
     let serving = serving.unwrap();
@@ -569,4 +570,69 @@ async fn an_agent_submits_one_result_that_follows_the_schema() {
         serving.close().await;
         assert_eq!(submit.result().is_some(), is_nothing, "{refusal:?}");
     }
+}
+
+/// What the agent reads must lead it to a turn that does not fail, so it depends on the contract and
+/// on what the agent has sent before.
+#[tokio::test]
+async fn an_empty_array_is_no_attempt_to_submit_a_result() {
+    let gateway = Gateway::open(Limits::default()).await.unwrap();
+    let nothing = r#"{"type":"object"}"#;
+    let mut descriptions = HashMap::new();
+    for (schema, calls, last_says_stop, outcome) in [
+        (nothing, vec!["[]"], true, Some("{}")),
+        (nothing, vec!["[ \n]", "[]"], true, Some("{}")),
+        (nothing, vec!["[]", "{}"], false, Some("{}")),
+        (nothing, vec!["[1]"], false, None),
+        (nothing, vec!["\"[]\""], false, None),
+        (nothing, vec!["[[]]", "{}"], false, Some("{}")),
+        (nothing, vec!["null", "[]"], false, None),
+        (nothing, vec!["[]", "null"], false, None),
+        (nothing, vec![r#"{"a":1}"#, "[]"], false, Some(r#"{"a":1}"#)),
+        (SUBMITTED, vec!["[]"], false, None),
+        (
+            SUBMITTED,
+            vec!["[]", r#"{"z":"one"}"#],
+            false,
+            Some(r#"{"z":"one"}"#),
+        ),
+        (SUBMITTED, vec![r#"{"a":1}"#, "[]"], false, None),
+    ] {
+        let shown = format!("{schema} {calls:?}");
+        let submit = Arc::new(submitted(schema));
+        let serving = gateway.serve(submit.clone(), submit.clone(), true);
+        let serving = serving.unwrap();
+        let agent = Agent::connect(&serving).await;
+        let (_, list) = agent.ask(1, "tools/list", json!({})).await;
+        let list: Value = serde_json::from_str(&list).unwrap();
+        let description = list["result"]["tools"][0]["description"].to_string();
+        descriptions.insert(schema, description);
+        let mut said = String::new();
+        for (id, call) in (2..).zip(&calls) {
+            // As text, because a parsed value has no whitespace.
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"submit_result","arguments":{call}}}}}"#
+            );
+            let response = agent.post(&json!({})).body(body).send().await.unwrap();
+            said = response.text().await.unwrap();
+            let is_refused = !call.starts_with('{');
+            assert_eq!(said.contains("-32602"), is_refused, "{shown}: {said}");
+        }
+        assert_eq!(
+            said.contains("do not call"),
+            last_says_stop,
+            "{shown}: {said}"
+        );
+        let fails_without_another = schema == nothing && outcome.is_none();
+        assert_eq!(
+            said.contains("once more: with {}"),
+            fails_without_another,
+            "{shown}: {said}"
+        );
+        serving.close().await;
+        let result = submit.result().map(|result| result.json().to_text());
+        assert_eq!(result.as_deref(), outcome, "{shown}");
+    }
+    assert!(descriptions[nothing].contains("do not call"));
+    assert!(!descriptions[SUBMITTED].contains("do not call"));
 }

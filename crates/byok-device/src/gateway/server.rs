@@ -245,10 +245,12 @@ impl Server {
             return refusal(id, INVALID_PARAMS, "there is no such tool");
         }
         let arguments = call.arguments.as_ref().map(|arguments| arguments.get());
-        let arguments = arguments.or((!self.tools.needs_arguments()).then_some("{}"));
-        let Some(arguments) = arguments.filter(|arguments| arguments.starts_with('{')) else {
-            return refusal(id, INVALID_PARAMS, "the call has no object of arguments");
-        };
+        let refuses_itself = self.tools.needs_arguments();
+        let arguments = arguments.unwrap_or(if refuses_itself { "null" } else { "{}" });
+        let is_object = arguments.starts_with('{');
+        if !is_object && !refuses_itself {
+            return refusal(id, INVALID_PARAMS, "the arguments must be a JSON object");
+        }
         // Declared first, so given back last.
         let Ok(_place) = self.places.try_acquire() else {
             let calls = self.limits.calls;
@@ -272,6 +274,9 @@ impl Server {
                     return self.fitting(id, None, &Ok(matches.into()));
                 }
                 let answer = self.run(&call.name, arguments, &mut has_begun).await;
+                if let (false, Err(reason)) = (is_object, &answer) {
+                    return refusal(id, INVALID_PARAMS, reason);
+                }
                 self.fitting(id, Some((&call.name, arguments)), &answer)
             } => return response,
         };
