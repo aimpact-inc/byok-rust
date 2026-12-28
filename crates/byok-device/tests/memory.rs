@@ -576,7 +576,14 @@ async fn a_search_shows_a_few_matches_with_the_place_of_each() {
     device.write("notes/long.md", &format!("important\n{long}"));
     let words = format!("{} port {}", "x ".repeat(500), "y ".repeat(500));
     device.write("notes/words.md", &format!("important\n{words}"));
+    // The same letters, written in several code points.
+    let parts = ["Overview", "ｶﾞ", "\u{1112}\u{1161}\u{11ab}"];
+    device.write("notes/parts.md", &parts.join("\n"));
     let memory = device.task("w", "writer").await;
+    for (query, shows) in [("ガ", parts[1]), ("한", parts[2])] {
+        let answer = recall(&memory, json!({ "query": query })).await.unwrap();
+        assert_eq!(answer["matches"][0]["snippet"], shows);
+    }
     for (query, path, shows) in [
         ("自动发布", "notes/long.md", "不允许自动发布"),
         ("port", "notes/words.md", " port "),

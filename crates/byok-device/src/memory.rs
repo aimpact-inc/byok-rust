@@ -25,6 +25,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::canonical_combining_class;
 
 /// The limits of the TypeScript SDK (`messages-task-terminal.ts:244`). Directories count too.
 const MOST_ENTRIES: usize = 256;
@@ -1006,15 +1007,36 @@ pub(crate) fn term_counts(path: &str, text: &str) -> (BTreeMap<String, u32>, usi
     (counts, total)
 }
 
+/// Cuts a line only where normalization joins nothing, such as `ｶ` and `ﾞ`. So the parts give the same
+/// letters as the whole line, and each letter keeps its place.
+fn sequences(line: &str) -> Vec<(usize, &str)> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (at, ch) in line.char_indices().skip(1) {
+        let part = &line[start..at];
+        let next = || iter::once(ch).nfkc();
+        let is_apart = ch.is_ascii()
+            || next()
+                .next()
+                .is_some_and(|ch| canonical_combining_class(ch) == 0)
+                && (part.chars().chain([ch]).nfkc()).eq(part.nfkc().chain(next()));
+        if is_apart {
+            parts.push((start, part));
+            start = at;
+        }
+    }
+    parts.push((start, &line[start..]));
+    parts
+}
+
 /// The line with the most of the words, around the first of them. The first line when only the path
 /// has them. `…` stands where the line goes on, because what is cut off can be a "not".
 fn extract_snippet(text: &str, query_terms: &[String]) -> String {
     let mut best = (0, text.lines().next().unwrap_or(""), 0);
     for line in text.lines() {
-        // Letter by letter, or the places in the line would be lost.
-        let letters = line
-            .char_indices()
-            .flat_map(|(at, ch)| iter::once(ch).nfkc().map(move |ch| (at, ch)));
+        let letters = sequences(line)
+            .into_iter()
+            .flat_map(|(at, part)| part.nfkc().map(move |ch| (at, ch)));
         let mut found = tokenize(letters, true);
         found.retain(|(_, token)| query_terms.binary_search(token).is_ok());
         let first = found.iter().map(|(at, _)| *at).min().unwrap_or(0);
