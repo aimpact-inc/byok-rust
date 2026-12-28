@@ -462,22 +462,25 @@ impl Target {
 }
 
 /// What is in these folders takes effect later, when the user runs `git` there or Codex looks for
-/// skills. Nobody is asked then. Any spelling that a file system may take for the name counts, also
-/// the short name of Windows.
+/// skills. Nobody is asked then. The volume decides which spellings lead to the same folder, not the
+/// system: a FAT volume on Linux has short names and drops a dot at the end, as Windows does.
 fn runs_later(name: &OsStr) -> bool {
     let ignored_by_hfs = |c: &char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    let name = name.to_string_lossy();
+    // macOS writes a character that exFAT does not allow as one of these, and some are read as a dot
+    // or as nothing.
+    if name.contains(|c| matches!(c, '\u{f000}'..='\u{f0ff}')) {
+        return true;
+    }
     // Upper case, because APFS takes the long s for an s, and only the upper case of both is the same.
-    let name: String = name
-        .to_string_lossy()
-        .chars()
-        .filter(|c| !ignored_by_hfs(c))
-        .collect();
+    let name: String = name.chars().filter(|c| !ignored_by_hfs(c)).collect();
     let name = name.to_uppercase();
+    let name = name.trim_end_matches(['.', ' ']);
     let short = |stem| {
         let number = name.strip_prefix(stem);
         number.is_some_and(|number| number.parse::<u32>().is_ok())
     };
-    name == ".GIT" || name == ".AGENTS" || (cfg!(windows) && (short("GIT~") || short("AGENTS~")))
+    name == ".GIT" || name == ".AGENTS" || short("GIT~") || short("AGENTS~")
 }
 
 /// macOS writes the time in the name of a screenshot with a narrow space before AM or PM.

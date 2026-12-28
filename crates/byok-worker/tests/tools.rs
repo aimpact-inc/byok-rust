@@ -407,11 +407,18 @@ async fn writes_in_git_and_agents_only_when_the_user_or_the_host_lets_it() {
         // APFS takes the long s for an s, and HFS+ ignores the character of no width.
         ".agent\u{17f}/skills/x/SKILL.md",
         ".g\u{200c}it/config",
+        // The short names of Windows, which a FAT volume has on Linux too.
+        "GIT~1/config",
+        "AGENTS~1/skills/x/SKILL.md",
+        // exFAT on macOS takes these for the dot and for nothing.
+        "\u{f029}git/config",
+        ".git\u{f000}/config",
     ];
-    let short: &[&str] = if cfg!(windows) {
-        &["GIT~1/config"]
-    } else {
+    // FAT drops the dot. Windows refuses such a name before this check.
+    let dotted: &[&str] = if cfg!(windows) {
         &[]
+    } else {
+        &[".git./config", ".agents./skills/x/SKILL.md"]
     };
     let allowed = [".gitignore", ".github/x.yml", "agents/x.md"];
     for without_asking in [false, true] {
@@ -421,7 +428,7 @@ async fn writes_in_git_and_agents_only_when_the_user_or_the_host_lets_it() {
             fs::write(scene.path(path), "secret").unwrap();
         }
         let absolute = scene.path(".git/config").to_str().unwrap().to_owned();
-        for path in refused.iter().chain(short).copied().chain([&*absolute]) {
+        for path in refused.iter().chain(dotted).copied().chain([&*absolute]) {
             if without_asking {
                 scene.ok("write", with_path("write", path)).await;
                 continue;
