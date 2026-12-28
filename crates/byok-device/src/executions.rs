@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
@@ -375,8 +375,38 @@ impl Executions {
     /// Reads this installation's toolset results for a live attempt. The index starts
     /// when the worker is requested and is removed on revocation. Nothing is journaled.
     pub fn mcp_observations(&self, attempt: &AttemptId) -> Option<McpObservations> {
-        let index = lock(&self.0.parts).observations.get(attempt).cloned()?;
+        let index = lock(&self.0.parts)
+            .active
+            .get(attempt)?
+            .observations
+            .clone();
         Some(index.snapshot())
+    }
+
+    /// Ask the Host about one authenticated product MCP call without taking over native tools.
+    /// The caller must verify the attempt and supply a redacted description. Dropping the wait
+    /// withdraws this request, including when it has not reached the head of the queue.
+    pub async fn request_mcp_approval(&self, attempt: &AttemptId, summary: &str) -> Verdict {
+        const NAME: &str = "MCP";
+        if summary.trim().is_empty()
+            || summary.len() > crate::tasks::MOST_SUMMARY_BYTES - NAME.len() - 1
+        {
+            return Verdict::Deny {
+                reason: "invalid MCP approval summary".into(),
+            };
+        }
+        let tools = lock(&self.0.parts)
+            .active
+            .get(attempt)
+            .and_then(|active| active.tools.upgrade());
+        let Some(tools) = tools else {
+            return execution_ended();
+        };
+        let call = ToolCall {
+            name: NAME.into(),
+            arguments: summary.into(),
+        };
+        tools.request(&call, Caller::ProductMcp).await
     }
 
     /// Recovers every execution of the journal, before anything else can reach it. Nothing is
@@ -618,11 +648,17 @@ async fn until(is_true: &mut watch::Receiver<bool>) {
 /// What of the executions runs, or can still start something.
 #[derive(Default)]
 struct Parts {
-    observations: BTreeMap<AttemptId, Index>,
+    active: BTreeMap<AttemptId, Active>,
     /// At most one for an execution. It removes itself under the lock, when nothing waits.
     tasks: BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>,
     /// How many admissions go on. The task of an execution does not wait for its own.
     admissions: usize,
+}
+
+struct Active {
+    observations: Index,
+    // Tools owns an At, which holds this installation.
+    tools: Weak<Tools>,
 }
 
 impl Parts {
@@ -1060,15 +1096,19 @@ impl Task {
                         unreachable!("a claim from before a restart is never started")
                     };
                     let servers = Servers::new(at, &work);
-                    lock(&shared.parts)
-                        .observations
-                        .insert(at.attempt.clone(), servers.index.clone());
                     let right = work.tools.take().map(|tools| tools.right);
                     let tools = Arc::new(Tools {
                         at: at.clone(),
                         own: servers.own_tools(),
                         calls: Mutex::default(),
                     });
+                    lock(&shared.parts).active.insert(
+                        at.attempt.clone(),
+                        Active {
+                            observations: servers.index.clone(),
+                            tools: Arc::downgrade(&tools),
+                        },
+                    );
                     let (sender, started) = watch::channel(None);
                     let (steers, queue) = mpsc::unbounded_channel();
                     let (ended, end) = watch::channel(false);
@@ -1096,7 +1136,7 @@ impl Task {
                     });
                 }
                 Effect::RevokeTools => {
-                    lock(&shared.parts).observations.remove(&at.attempt);
+                    lock(&shared.parts).active.remove(&at.attempt);
                     shared.workspaces.expect_release(&at.attempt, true);
                     if let Some(worker) = &mut self.worker {
                         worker.right = None;
@@ -1880,31 +1920,71 @@ impl Tools {
     }
 }
 
-#[async_trait]
-impl ToolGate for Tools {
-    async fn authorize(&self, call: &ToolCall) -> Verdict {
+enum Caller {
+    Runtime,
+    ProductMcp,
+}
+
+fn execution_ended() -> Verdict {
+    Verdict::Deny {
+        reason: "the execution has ended".into(),
+    }
+}
+
+struct Withdraw<'a> {
+    at: &'a At,
+    approval: Option<ApprovalId>,
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        if let Some(approval) = self.approval.take() {
+            let verdict = device::Verdict::Deny {
+                reason: "MCP approval withdrawn".into(),
+            };
+            self.at
+                .give(Input::DeviceDecided { approval, verdict }.into());
+        }
+    }
+}
+
+impl Tools {
+    async fn request(&self, call: &ToolCall, caller: Caller) -> Verdict {
         let (answer, answered) = oneshot::channel();
-        {
+        let id = {
             let mut calls = lock(&self.calls);
-            // The offer asks for each, and says what it may do.
-            if !calls.revoked && self.own.contains(&&*call.name) {
+            if calls.revoked {
+                return execution_ended();
+            }
+            // Only the runtime can call tools already granted by the offer.
+            if matches!(caller, Caller::Runtime) && self.own.contains(&&*call.name) {
                 return Verdict::Allow;
             }
             calls.last += 1;
             let Ok(approval) = ApprovalId::new(calls.last.to_string()) else {
                 unreachable!("a number is not empty")
             };
-            if calls.revoked {
-                drop(answer);
-            } else {
-                let waiting = (call.clone(), answer);
-                calls.waiting.insert(approval.clone(), waiting);
-                self.at.give(Input::ApprovalRequested(approval).into());
-            }
-        }
-        answered.await.unwrap_or_else(|_| Verdict::Deny {
-            reason: "the execution has ended".into(),
-        })
+            calls
+                .waiting
+                .insert(approval.clone(), (call.clone(), answer));
+            self.at
+                .give(Input::ApprovalRequested(approval.clone()).into());
+            approval
+        };
+        let mut withdraw = Withdraw {
+            at: &self.at,
+            approval: matches!(caller, Caller::ProductMcp).then_some(id),
+        };
+        let verdict = answered.await.unwrap_or_else(|_| execution_ended());
+        withdraw.approval = None;
+        verdict
+    }
+}
+
+#[async_trait]
+impl ToolGate for Tools {
+    async fn authorize(&self, call: &ToolCall) -> Verdict {
+        self.request(call, Caller::Runtime).await
     }
 }
 

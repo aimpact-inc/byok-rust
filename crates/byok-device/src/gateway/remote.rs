@@ -24,6 +24,7 @@ mod store;
 use super::mcp::{HANDSHAKE_CAP, MAX_PAGES, MAX_TOOLS, format_call_result};
 use super::{Grant, GrantHolder, Limits, Listed, Permission, Tools};
 use async_trait::async_trait;
+use byok_kernel::AttemptId;
 use byok_runtime::ToolCall;
 use oauth::OAuthRuntime;
 pub use oauth::{OAuthAuthorizationRequest, OAuthLoginOptions, OAuthOpener};
@@ -63,6 +64,8 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 /// What the user is asked to approve before calling a non-allowlisted remote MCP tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteToolRequest {
+    /// The task that owns the toolset. Standalone gateway sessions have no attempt.
+    pub attempt: Option<AttemptId>,
     /// Logical MCP server name (`<server>` in `mcp__<server>__<tool>`).
     pub server: String,
     /// Canonical URL of the remote `streamable-http` MCP server.
@@ -99,6 +102,7 @@ pub trait RemoteApprover: Send + Sync {
 /// connected [`RemoteServer`].
 #[derive(Clone)]
 pub struct RemotePermission {
+    attempt: Option<AttemptId>,
     store: RemoteMcpStore,
     server: Arc<RemoteServer>,
     approver: Option<Arc<dyn RemoteApprover>>,
@@ -122,15 +126,7 @@ impl RemotePermission {
         approver: Option<Arc<dyn RemoteApprover>>,
     ) -> (GrantHolder, Self) {
         let (holder, grant) = Grant::new();
-        (
-            holder,
-            Self {
-                store,
-                server,
-                approver,
-                grant,
-            },
-        )
+        (holder, Self::with_grant(store, server, approver, grant))
     }
 
     /// Creates a `RemotePermission` whose grants end when the caller's existing [`Grant`] ends.
@@ -141,11 +137,17 @@ impl RemotePermission {
         grant: Grant,
     ) -> Self {
         Self {
+            attempt: None,
             store,
             server,
             approver,
             grant,
         }
+    }
+
+    pub(crate) fn for_attempt(mut self, attempt: &AttemptId) -> Self {
+        self.attempt = Some(attempt.clone());
+        self
     }
 }
 
@@ -183,6 +185,7 @@ impl Permission for RemotePermission {
             ));
         };
         let request = RemoteToolRequest {
+            attempt: self.attempt.clone(),
             server: self.server.name().to_owned(),
             server_url: self.server.url().to_owned(),
             tool: tool.to_owned(),

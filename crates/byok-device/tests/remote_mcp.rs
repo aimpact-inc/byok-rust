@@ -1200,6 +1200,7 @@ async fn adr0013_allowlist_approval_url_change_and_server_removal() {
         assert!(text.contains("not authorized yet"), "{text}");
         assert_eq!(srv_v1.tool_call_count(), 0);
         assert_eq!(approver.requests().len(), 1);
+        assert_eq!(approver.requests()[0].attempt, None);
         assert_eq!(approver.requests()[0].server, "docs");
         assert_eq!(approver.requests()[0].server_url, srv_v1.url());
         assert_eq!(approver.requests()[0].tool, "read_info");
@@ -2054,6 +2055,10 @@ async fn execution_remote_toolset_i12_immutability_resume_drift_and_coordinator_
         r#"read_info:{"q":"exec"}"#
     );
     assert_eq!(approver.requests().len(), 1);
+    assert_eq!(
+        approver.requests()[0].attempt.as_ref(),
+        Some(&offer1.attempt)
+    );
     executions.report_answered(&offer1.attempt);
 
     // Wait briefly for Serving::close() to send DELETE on task 1.

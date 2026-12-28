@@ -642,6 +642,7 @@ impl Receipts for Host {
 /// Lives until the device has ended.
 struct Device {
     host: Arc<Host>,
+    executions: Executions,
     seen: Arc<Mutex<Seen>>,
     /// Of the agent of every offer.
     home: PathBuf,
@@ -722,11 +723,13 @@ impl Device {
         let workspaces = AgentWorkspaces::new(&homes, Arc::new(Admit(agent)));
         let executions =
             Executions::open(homes, Arc::new(disk), Arc::new(workspaces), outbox.clone());
-        let tasks = Arc::new(Tasks::new(executions.await.unwrap(), outbox));
+        let executions = executions.await.unwrap();
+        let tasks = Arc::new(Tasks::new(executions.clone(), outbox));
         let transport = host.clone();
         let exchange = tokio::spawn(async move { connection.run(&*transport, tasks).await });
         Self {
             host,
+            executions,
             seen,
             home: path.join("root/agents/agent"),
             trouble,
@@ -1839,6 +1842,73 @@ async fn a_question_reaches_the_host_and_one_that_it_does_not_take_is_answered_n
     let complete = device.host.until("task.complete", 1).await.remove(0);
     let denied = complete["summary"].as_str().unwrap();
     assert!(denied.starts_with("Deny"), "{denied}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_mcp_call_withdraws_only_its_own_approval() {
+    let device = Device::with_offer(vec![], WAIT).await;
+    let host = &device.host;
+    host.until("task.started", 1).await;
+    assert_eq!(
+        host.received("task.claim")[0]["capabilities"]["approvalInteractive"],
+        false
+    );
+    let attempt = AttemptId::new("task-1").unwrap();
+    let ask = || {
+        let executions = device.executions.clone();
+        let attempt = attempt.clone();
+        tokio::spawn(async move {
+            executions
+                .request_mcp_approval(&attempt, "Allow docs/read once?")
+                .await
+        })
+    };
+    let first = ask();
+    let original = host.until("task.await_approval", 1).await.remove(0);
+    assert_eq!(original["summary"], "MCP Allow docs/read once?");
+
+    // Poll once behind the first request and disconnect before this one reaches the Host.
+    tokio::select! {
+        biased;
+        _ = device.executions.request_mcp_approval(&attempt, "queued") => panic!("answered too soon"),
+        () = std::future::ready(()) => {}
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let withdrawn = host.until("task.approval_resolved", 1).await.remove(0);
+    assert_eq!(withdrawn["approvalId"], original["approvalId"]);
+    assert_eq!(withdrawn["decision"], "reject");
+    assert_eq!(withdrawn["resolvedBy"], "local");
+
+    let second = ask();
+    let next = host.until("task.await_approval", 2).await.remove(1);
+    assert_eq!(next["summary"], original["summary"]);
+    assert_ne!(next["approvalId"], original["approvalId"]);
+    host.send(
+        "task.approve",
+        &json!({ "approvalId": original["approvalId"] }),
+    );
+    host.send(
+        "task.reject",
+        &json!({ "approvalId": next["approvalId"], "reason": "denied" }),
+    );
+    assert!(matches!(second.await.unwrap(), Verdict::Deny { .. }));
+
+    let third = ask();
+    let current = host.until("task.await_approval", 3).await.remove(2);
+    host.send(
+        "task.approve",
+        &json!({ "approvalId": current["approvalId"] }),
+    );
+    assert_eq!(third.await.unwrap(), Verdict::Allow);
+
+    let cancelled = ask();
+    host.until("task.await_approval", 4).await;
+    host.send("task.cancel", &json!({ "reason": "stop" }));
+    assert!(matches!(cancelled.await.unwrap(), Verdict::Deny { .. }));
+    host.until("task.cancelled", 1).await;
+    assert!(matches!(ask().await.unwrap(), Verdict::Deny { .. }));
+    assert_eq!(host.received("task.approval_resolved").len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

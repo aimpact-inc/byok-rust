@@ -760,7 +760,8 @@ impl Toolsets {
                         server.clone(),
                         toolset.approver.clone(),
                         grant.clone(),
-                    );
+                    )
+                    .for_attempt(task);
                     remote_tools.push(Arc::new(RemoteTaskTools {
                         id: toolset.id.clone(),
                         server,
