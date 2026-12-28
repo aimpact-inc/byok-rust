@@ -22,8 +22,8 @@ use byok_kernel::preparation::{
 };
 use byok_kernel::{AgentId, AttemptId, Digest};
 use byok_runtime::{
-    CacheRetention as RuntimeCacheRetention, PrepareInput, PreparedHistoryMessage, PreparedLaunch,
-    PreparedOutput, PreparedReasoning, PreparedRole, Protocol, Provider,
+    CacheRetention as RuntimeCacheRetention, OpenError, PrepareInput, PreparedHistoryMessage,
+    PreparedLaunch, PreparedOutput, PreparedReasoning, PreparedRole, Protocol, Provider,
 };
 use byok_store::{Journal, PreparationEntry, StoreError};
 use byok_wire::v9::common::{AgentRef, OpaqueId, Timestamp, Uuid};
@@ -34,6 +34,7 @@ use byok_wire::v9::input_preparation::{
     PreparationState, PreparedMemory, ProgramRuntimeIdentity, ProjectionKind, ReadinessReason,
     RuntimeIdentity,
 };
+use byok_wire::v9::json::Number;
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, PreparationBinding};
 use byok_wire::v9::{Checked, Count, Int, List, date_time};
@@ -391,15 +392,17 @@ impl Preparations {
 
         let output = match prepared {
             Ok(output) => output,
-            Err(_) => {
+            Err(error) => {
+                // Only the runtime knows which temperatures its model takes.
+                let reason = if provider.temperature.is_some()
+                    && matches!(error, OpenError::Unsupported(_))
+                {
+                    PreparationRejectionReason::UnsupportedInput
+                } else {
+                    PreparationRejectionReason::RuntimeIdentityUnavailable
+                };
                 return self
-                    .record_and_upload_rejection(
-                        &push,
-                        incoming_digest,
-                        deadline_at,
-                        now,
-                        PreparationRejectionReason::RuntimeIdentityUnavailable,
-                    )
+                    .record_and_upload_rejection(&push, incoming_digest, deadline_at, now, reason)
                     .await;
             }
         };
@@ -637,7 +640,11 @@ impl Preparations {
                     false,
                 ));
             }
-            Some(provider) => provider.clone(),
+            // The first request was computed with the temperature of the preparation.
+            Some(provider) => Provider {
+                temperature: stored_context.provider.temperature,
+                ..provider.clone()
+            },
             None => {
                 if let Some(model_id) = requested_model_id
                     && model_id != stored_context.provider.model
@@ -958,7 +965,7 @@ fn validate_and_parse(
         return Err(PreparationRejectionReason::UnsupportedInput);
     }
     let reasoning = prepared_reasoning(push)?;
-    if selection.options.temperature.is_some() || selection.options.tool_choice.is_some() {
+    if selection.options.tool_choice.is_some() {
         return Err(PreparationRejectionReason::UnsupportedInput);
     }
     if selection
@@ -1027,6 +1034,7 @@ fn provider_from_selection(
         context_tokens: model.context_window.get().unsigned_abs(),
         output_tokens: options.max_tokens.get().unsigned_abs(),
         cache_retention,
+        temperature: options.temperature.map(Number::get),
         allow_lan_http,
         ca_cert_path: None,
         headers: BTreeMap::new(),

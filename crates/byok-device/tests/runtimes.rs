@@ -168,6 +168,7 @@ fn provider() -> Provider {
         cache_retention: None,
         allow_lan_http: false,
         ca_cert_path: None,
+        temperature: Some(0.2),
         headers: BTreeMap::new(),
     }
 }

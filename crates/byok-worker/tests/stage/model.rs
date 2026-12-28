@@ -41,6 +41,7 @@ pub fn provider(base_url: String) -> Provider {
         cache_retention: None,
         allow_lan_http: false,
         ca_cert_path: None,
+        temperature: None,
         headers: std::collections::BTreeMap::new(),
     }
 }

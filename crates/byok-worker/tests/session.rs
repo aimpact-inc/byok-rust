@@ -151,6 +151,7 @@ async fn an_agent_that_cannot_run_is_not_available() {
             cache_retention: None,
             allow_lan_http: false,
             ca_cert_path: None,
+            temperature: None,
             headers: std::collections::BTreeMap::new(),
         });
         // Only a probe searches.

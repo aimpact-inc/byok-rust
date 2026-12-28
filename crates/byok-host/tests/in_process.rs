@@ -1121,6 +1121,7 @@ fn actor_entry() {
                             cache_retention: None,
                             allow_lan_http: false,
                             ca_cert_path: None,
+                            temperature: None,
                             headers: BTreeMap::new(),
                         },
                         &Capabilities::new(Vec::new()).unwrap(),
