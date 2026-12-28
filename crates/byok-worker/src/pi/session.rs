@@ -155,9 +155,7 @@ impl From<Launch> for LinkConfig {
     }
 }
 
-/// Applies what pi needs to know about each tool and the model never reads, identically for
-/// `--mode prepare` and `--mode rpc`. It is not part of what a session began with, so a session
-/// resumes when one of these changes.
+/// Applies `timeoutMs` and `parallel` identically for `--mode prepare` and `--mode rpc`.
 pub(super) fn finalize_definitions(
     tools: &PiTools,
     mut definitions: Value,
@@ -167,13 +165,7 @@ pub(super) fn finalize_definitions(
         // A person may have to answer the gate, so pi waits as long as it can.
         tool["timeoutMs"] = max_timeout_ms.into();
         let name = tool["name"].as_str().unwrap_or_default();
-        let (parallel, varies) = (tools.can_run_in_parallel(name), tools.is_of_host(name));
-        tool["parallel"] = parallel.into();
-        // pi sends these last, so that sessions with other tools of the Host share the built-in
-        // ones as a prefix that the model service has already read.
-        if varies {
-            tool["variesBySession"] = true.into();
-        }
+        tool["parallel"] = tools.can_run_in_parallel(name).into();
     }
     definitions
 }
