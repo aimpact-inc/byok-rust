@@ -1095,7 +1095,17 @@ fn restart_preserves_unconfirmed_and_settled_holds_until_authoritative_reconcili
         };
         drop(reserve("pace-state.json"));
         let _in_flight = reserve("pace-state-crashed.json");
-        // Exit without running the in-flight reservation's destructor.
+        // Die abruptly without running the in-flight reservation's destructor.
+        #[cfg(unix)]
+        {
+            let target = std::process::id().to_string();
+            let status = std::process::Command::new("kill")
+                .args(["-KILL", &target])
+                .status()
+                .unwrap();
+            panic!("child unexpectedly survived SIGKILL: {status:?}");
+        }
+        #[cfg(not(unix))]
         std::process::exit(0);
     }
     let dir = TempDir::new().unwrap();
@@ -1107,6 +1117,12 @@ fn restart_preserves_unconfirmed_and_settled_holds_until_authoritative_reconcili
         .env(CHILD, dir.path())
         .status()
         .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(9), "status={status:?}");
+    }
+    #[cfg(not(unix))]
     assert!(status.success());
     let state_path = dir.path().join("pace-state.json");
     let crashed_path = dir.path().join("pace-state-crashed.json");
