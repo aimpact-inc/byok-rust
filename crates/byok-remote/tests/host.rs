@@ -1884,3 +1884,85 @@ async fn one_message_costs_one_token() {
         assert_eq!(answer.is_ok(), allowed, "{answer:?}");
     }
 }
+
+#[tokio::test]
+async fn phone_reconnects_after_abrupt_drop_and_stops_on_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(dir.path());
+    let service = host.service;
+    let port = service.enable().await.unwrap().port();
+    let endpoint = RemoteEndpoint::LoopbackWs { port };
+    let phone = pair(&service, &endpoint).await;
+    let phone_id = phone.keys.id().to_string();
+
+    let mut client = PhoneClient::connect(&endpoint, &phone.paired, Arc::clone(&phone.keys), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        soon(client.call("status", json!({}))).await.unwrap()["ok"],
+        true
+    );
+    let tx = service.event_sender();
+    tx.send(json!({ "kind": "changed", "seq": 1 }));
+    assert_eq!(
+        soon(client.next_inbound()).await.unwrap(),
+        PhoneInbound::Event(json!({ "kind": "changed", "seq": 1 }))
+    );
+
+    // Drop the client transport abruptly without sending a WebSocket close frame.
+    drop(client);
+
+    // Events emitted while the phone is offline must not block the host or leak into reconnect.
+    tx.send(json!({ "kind": "changed", "seq": 2 }));
+
+    let mut reconnected = soon(PhoneClient::connect(
+        &endpoint,
+        &phone.paired,
+        Arc::clone(&phone.keys),
+        false,
+    ))
+    .await
+    .unwrap();
+    assert!(reconnected.is_active());
+    assert_eq!(
+        soon(reconnected.call("status", json!({}))).await.unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        soon(reconnected.call("thread.send", json!({ "marker": "after-reconnect" })))
+            .await
+            .unwrap()["ok"],
+        true
+    );
+
+    tx.send(json!({ "kind": "changed", "seq": 3 }));
+    assert_eq!(
+        soon(reconnected.next_inbound()).await.unwrap(),
+        PhoneInbound::Event(json!({ "kind": "changed", "seq": 3 }))
+    );
+
+    let revoked = service.revoke_phone(&phone_id).await.unwrap();
+    let noticed = soon(reconnected.next_inbound()).await.unwrap();
+    assert!(
+        matches!(noticed, PhoneInbound::Revoked { revoked_at_ms } if revoked_at_ms == revoked.revoked_at_ms),
+        "expected revocation notice after reconnect, got {noticed:?}"
+    );
+    assert!(!reconnected.is_active());
+
+    let refused = soon(PhoneClient::connect(
+        &endpoint,
+        &phone.paired,
+        Arc::clone(&phone.keys),
+        true,
+    ))
+    .await;
+    assert!(
+        matches!(refused, Err(ClientError::Revoked { revoked_at_ms }) if revoked_at_ms == revoked.revoked_at_ms),
+        "expected revoked refusal after reconnect, got {refused:?}"
+    );
+    assert_eq!(
+        host.product.written.lock().as_slice(),
+        &[json!({ "marker": "after-reconnect" })]
+    );
+    service.disable().await;
+}
