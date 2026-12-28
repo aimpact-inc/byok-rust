@@ -1266,7 +1266,10 @@ async fn a_tenant_sees_nothing_of_the_memory_of_another_one() {
     ];
     let is_kept = |files: &[(&str, &str)]| {
         for (path, content) in files {
-            let found = files_with(&root, content);
+            // Not all of the root. Windows lets nobody read the lock of a device that is about to end.
+            let homes =
+                ["agents", "other-tenants"].map(|name| files_with(&root.join(name), content));
+            let found = homes.concat();
             assert!(found.len() == 1 && found[0].ends_with(path), "{found:?}");
         }
     };
