@@ -3547,6 +3547,7 @@ byok-device	byok_device::providers::ProviderError::KeyStore	variant	KeyStore	pub
 byok-device	byok_device::providers::ProviderError::NothingToKeep	variant	NothingToKeep	pub byok_device::providers::ProviderError::NothingToKeep	all	-
 byok-device	byok_device::providers::ProviderError::Random	variant	Random	pub byok_device::providers::ProviderError::Random	all	-
 byok-device	byok_device::providers::ProviderError::Refused	variant	Refused	pub byok_device::providers::ProviderError::Refused(byok_device::providers::Refusal)	all	-
+byok-device	byok_device::providers::ProviderError::Temperature	variant	Temperature	pub byok_device::providers::ProviderError::Temperature(&'static str)	all	-
 byok-device	byok_device::providers::ProviderError::Tokens	variant	Tokens	pub byok_device::providers::ProviderError::Tokens	all	-
 byok-device	byok_device::providers::ProviderError::TooLong	variant	TooLong	pub byok_device::providers::ProviderError::TooLong	all	-
 byok-device	byok_device::providers::ProviderKey	use	ProviderKey	pub use byok_runtime::ProviderKey	all	-
@@ -5390,7 +5391,6 @@ byok-runtime	byok_runtime::Descriptor::search_capability	field	search_capability
 byok-runtime	byok_runtime::Descriptor::skills	field	skills	pub byok_runtime::Descriptor::skills: bool	all	-
 byok-runtime	byok_runtime::Descriptor::steer	field	steer	pub byok_runtime::Descriptor::steer: bool	all	-
 byok-runtime	byok_runtime::Descriptor::subscription	field	subscription	pub byok_runtime::Descriptor::subscription: bool	all	-
-byok-runtime	byok_runtime::Descriptor::temperature	field	temperature	pub byok_runtime::Descriptor::temperature: bool	all	-
 byok-runtime	byok_runtime::Descriptor::tool_gate	field	tool_gate	pub byok_runtime::Descriptor::tool_gate: bool	all	-
 byok-runtime	byok_runtime::Descriptor::usage_per_request	field	usage_per_request	pub byok_runtime::Descriptor::usage_per_request: bool	all	-
 byok-runtime	byok_runtime::DiscoveredModel	struct	DiscoveredModel	pub struct byok_runtime::DiscoveredModel	all	-
@@ -5466,7 +5466,6 @@ byok-runtime	byok_runtime::Launch::search_keys	field	search_keys	pub byok_runtim
 byok-runtime	byok_runtime::Launch::skills	field	skills	pub byok_runtime::Launch::skills: alloc::vec::Vec<byok_runtime::Skill>	all	-
 byok-runtime	byok_runtime::Launch::state	field	state	pub byok_runtime::Launch::state: std::path::PathBuf	all	-
 byok-runtime	byok_runtime::Launch::subscription	field	subscription	pub byok_runtime::Launch::subscription: bool	all	-
-byok-runtime	byok_runtime::Launch::temperature	field	temperature	pub byok_runtime::Launch::temperature: core::option::Option<f64>	all	-
 byok-runtime	byok_runtime::Launch::tool_gate	field	tool_gate	pub byok_runtime::Launch::tool_gate: core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>	all	-
 byok-runtime	byok_runtime::Launch::without_asking	field	without_asking	pub byok_runtime::Launch::without_asking: bool	all	-
 byok-runtime	byok_runtime::MAX_TOOL_TEXT	constant	MAX_TOOL_TEXT	pub const byok_runtime::MAX_TOOL_TEXT: usize	all	-
@@ -5499,7 +5498,6 @@ byok-runtime	byok_runtime::PrepareInput::reasoning	field	reasoning	pub byok_runt
 byok-runtime	byok_runtime::PrepareInput::records	field	records	pub byok_runtime::PrepareInput::records: std::path::PathBuf	all	-
 byok-runtime	byok_runtime::PrepareInput::scratch	field	scratch	pub byok_runtime::PrepareInput::scratch: std::path::PathBuf	all	-
 byok-runtime	byok_runtime::PrepareInput::session_id	field	session_id	pub byok_runtime::PrepareInput::session_id: alloc::string::String	all	-
-byok-runtime	byok_runtime::PrepareInput::temperature	field	temperature	pub byok_runtime::PrepareInput::temperature: core::option::Option<f64>	all	-
 byok-runtime	byok_runtime::PreparedHistoryMessage	struct	PreparedHistoryMessage	pub struct byok_runtime::PreparedHistoryMessage	all	-
 byok-runtime	byok_runtime::PreparedHistoryMessage::role	field	role	pub byok_runtime::PreparedHistoryMessage::role: byok_runtime::PreparedRole	all	-
 byok-runtime	byok_runtime::PreparedHistoryMessage::text	field	text	pub byok_runtime::PreparedHistoryMessage::text: alloc::string::String	all	-
@@ -5537,6 +5535,7 @@ byok-runtime	byok_runtime::Provider::cache_retention	field	cache_retention	pub b
 byok-runtime	byok_runtime::Provider::check_ca_cert	method	check_ca_cert	pub fn byok_runtime::Provider::check_ca_cert(&self) -> core::result::Result<(), &'static str>	all	-
 byok-runtime	byok_runtime::Provider::check_headers	method	check_headers	pub fn byok_runtime::Provider::check_headers(&self, core::option::Option<&byok_runtime::ProviderKey>) -> core::result::Result<(), &'static str>	all	-
 byok-runtime	byok_runtime::Provider::check_secrets	method	check_secrets	pub fn byok_runtime::Provider::check_secrets<'a>(&self, impl core::iter::traits::collect::IntoIterator<Item = &'a str>) -> core::result::Result<(), &'static str>	all	-
+byok-runtime	byok_runtime::Provider::check_temperature	method	check_temperature	pub fn byok_runtime::Provider::check_temperature(&self) -> core::result::Result<(), &'static str>	all	-
 byok-runtime	byok_runtime::Provider::context_tokens	field	context_tokens	pub byok_runtime::Provider::context_tokens: u64	all	-
 byok-runtime	byok_runtime::Provider::headers	field	headers	pub byok_runtime::Provider::headers: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>	all	-
 byok-runtime	byok_runtime::Provider::is_lan_host	method	is_lan_host	pub fn byok_runtime::Provider::is_lan_host(&str) -> bool	all	-
@@ -5544,6 +5543,7 @@ byok-runtime	byok_runtime::Provider::model	field	model	pub byok_runtime::Provide
 byok-runtime	byok_runtime::Provider::output_tokens	field	output_tokens	pub byok_runtime::Provider::output_tokens: u64	all	-
 byok-runtime	byok_runtime::Provider::plan	field	plan	pub byok_runtime::Provider::plan: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::Provider::protocol	field	protocol	pub byok_runtime::Provider::protocol: byok_runtime::Protocol	all	-
+byok-runtime	byok_runtime::Provider::temperature	field	temperature	pub byok_runtime::Provider::temperature: core::option::Option<f64>	all	-
 byok-runtime	byok_runtime::Provider::vendor	field	vendor	pub byok_runtime::Provider::vendor: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::ProviderAccess	enum	ProviderAccess	pub enum byok_runtime::ProviderAccess	all	-
 byok-runtime	byok_runtime::ProviderAccess::Api	variant	Api	pub byok_runtime::ProviderAccess::Api	all	-
@@ -5774,7 +5774,6 @@ byok-runtime	byok_runtime::pipe::Launch::search_keys	field	search_keys	pub byok_
 byok-runtime	byok_runtime::pipe::Launch::skills	field	skills	pub byok_runtime::pipe::Launch::skills: alloc::vec::Vec<byok_runtime::Skill>	all	-
 byok-runtime	byok_runtime::pipe::Launch::state	field	state	pub byok_runtime::pipe::Launch::state: std::ffi::os_str::OsString	all	-
 byok-runtime	byok_runtime::pipe::Launch::subscription	field	subscription	pub byok_runtime::pipe::Launch::subscription: bool	all	-
-byok-runtime	byok_runtime::pipe::Launch::temperature	field	temperature	pub byok_runtime::pipe::Launch::temperature: core::option::Option<f64>	all	-
 byok-runtime	byok_runtime::pipe::Launch::tool_gate	field	tool_gate	pub byok_runtime::pipe::Launch::tool_gate: bool	all	-
 byok-runtime	byok_runtime::pipe::Launch::without_asking	field	without_asking	pub byok_runtime::pipe::Launch::without_asking: bool	all	-
 byok-runtime	byok_runtime::pipe::MAX_FRAME	constant	MAX_FRAME	pub const byok_runtime::pipe::MAX_FRAME: usize	all	-

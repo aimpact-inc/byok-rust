@@ -16,7 +16,7 @@ use byok_device::preparations::{
     PreparationError, PreparationReceipts, PreparationUploadError, Preparations, SourceVerifier,
 };
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
-use byok_device::providers::Providers;
+use byok_device::providers::{Capabilities, KeyChange, Providers};
 use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{Assignment, TaskOutbox, Tasks};
 use byok_device::toolsets::Toolsets;
@@ -32,13 +32,14 @@ use byok_runtime::{
 use byok_store::{
     Entry, Journal, PreparationEntry, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError,
 };
-use byok_wire::v9::common::{AgentRef, BlobRef, ClientVersion};
+use byok_wire::v9::common::{AgentRef, BlobRef, ClientVersion, ProviderProfileRef};
 use byok_wire::v9::http::{
     ActivityIngress, Body as _, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
     InputPreparationCompletionRequest, InputPreparationReadback, MessagesSendRequest,
     MessagesSendResponse,
 };
 use byok_wire::v9::input_preparation::{InputPreparation, PreparationRejectionReason};
+use byok_wire::v9::json::Number;
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::{Envelope, Int, Payload, Positive};
 use http_body_util::{BodyExt as _, Full};
@@ -85,19 +86,22 @@ fn temp_canonical() -> (TempDir, PathBuf) {
     (dir, root)
 }
 
-#[derive(Default)]
-struct NoSecrets;
+/// Its clones are one key store, like two processes of a device.
+#[derive(Clone, Default)]
+struct Memory(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
-impl Secrets for NoSecrets {
-    fn read(&self, _name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
-        Ok(None)
+impl Secrets for Memory {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        Ok(self.0.lock().unwrap().get(name).cloned())
     }
 
-    fn write(&self, _name: &str, _secret: &[u8]) -> Result<(), KeyStoreError> {
+    fn write(&self, name: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        self.0.lock().unwrap().insert(name.into(), secret.into());
         Ok(())
     }
 
-    fn delete(&self, _name: &str) -> Result<(), KeyStoreError> {
+    fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+        self.0.lock().unwrap().remove(name);
         Ok(())
     }
 }
@@ -290,7 +294,6 @@ impl FakePreparer {
                 mcp_servers: true,
                 prepare_input: true,
                 effort: true,
-                temperature: true,
                 provider: true,
                 ..byok_runtime::testing::ScriptedRuntime::plain()
                     .descriptor()
@@ -333,7 +336,7 @@ impl Runtime for FakePreparer {
                 Some("medium")
             );
         }
-        if let Some(value) = input.temperature
+        if let Some(value) = input.provider.temperature
             && value > 1.0
         {
             let why = "pi exited: temperature is too high";
@@ -637,22 +640,35 @@ fn offer_envelope(task: &str, payload: &Value) -> (byok_kernel::device::Offer, S
     (offer, raw)
 }
 
-async fn setup_device(
-    root: &Path,
-    host: Arc<MockHost>,
-    journal: Arc<dyn Journal>,
-    runtime: Arc<dyn Runtime>,
-    toolsets: Option<Toolsets>,
-) -> (
+type Setup = (
     Arc<Preparations>,
     Arc<TaskAdmission>,
     Arc<TaskOutbox>,
     Arc<AgentWorkspaces>,
     byok_device::home::Homes,
     Connection,
-) {
+);
+
+async fn setup_device(
+    root: &Path,
+    host: Arc<MockHost>,
+    journal: Arc<dyn Journal>,
+    runtime: Arc<dyn Runtime>,
+    toolsets: Option<Toolsets>,
+) -> Setup {
+    setup_device_with(root, host, journal, runtime, toolsets, Memory::default()).await
+}
+
+async fn setup_device_with(
+    root: &Path,
+    host: Arc<MockHost>,
+    journal: Arc<dyn Journal>,
+    runtime: Arc<dyn Runtime>,
+    toolsets: Option<Toolsets>,
+    secrets: Memory,
+) -> Setup {
     let device_root = DeviceRoot::open(&root.join("root")).unwrap();
-    let providers = Arc::new(Providers::open(&device_root, Box::new(NoSecrets)).unwrap());
+    let providers = Arc::new(Providers::open(&device_root, Box::new(secrets)).unwrap());
     let homes = device_root.recover().await;
     let runtimes = Runtimes::new(
         vec![Candidate {
@@ -925,30 +941,84 @@ async fn preparation_refuses_an_unsupported_or_unmapped_effort_before_runtime_wo
 }
 
 #[tokio::test]
-async fn preparation_refuses_a_temperature_that_the_runtime_does_not_take() {
-    use byok_wire::v9::json::Number;
-    for (declared, value, asked) in [(false, 0.2, 0), (true, 1.5, 1)] {
+async fn preparation_refuses_a_temperature_that_the_runtime_refuses() {
+    let (_dir, root) = temp_canonical();
+    let host = Arc::new(MockHost::default());
+    let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
+    let fake = Arc::new(FakePreparer::new(vec![]));
+    let mut req = prep_request(
+        &uuid(31),
+        "http://127.0.0.1:9999/v1",
+        "gpt-test",
+        4096,
+        vec![],
+        true,
+    );
+    req.selection.options.temperature = Number::new(1.5);
+    let (preps, _admission, _outbox, _ws, _homes, _conn) =
+        setup_device(&root, host.clone(), journal, fake, None).await;
+    preps.take(req).await.unwrap();
+    assert_eq!(host.completions()[0]["outcome"], "rejected");
+    assert_eq!(host.completions()[0]["reason"], "unsupported_input");
+}
+
+/// The first request is fixed, so the value of the profile does not replace the one of the request.
+#[tokio::test]
+async fn a_profile_does_not_change_the_prepared_temperature() {
+    for (number, prepared, stored) in [(32, Some(0.2), None), (33, None, Some(0.7))] {
         let (_dir, root) = temp_canonical();
         let host = Arc::new(MockHost::default());
         let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
-        let mut fake = FakePreparer::new(vec![]);
-        fake.descriptor.temperature = declared;
-        let fake = Arc::new(fake);
-        let mut req = prep_request(
-            &uuid(31),
-            "http://127.0.0.1:9999/v1",
-            "gpt-test",
-            4096,
-            vec![],
-            true,
-        );
-        req.selection.options.temperature = Number::new(value);
-        let (preps, _admission, _outbox, _ws, _homes, _conn) =
-            setup_device(&root, host.clone(), journal, fake.clone(), None).await;
+        let fake = Arc::new(FakePreparer::new(vec![]));
+        let url = "http://127.0.0.1:9999/v1";
+        let secrets = Memory::default();
+        let profile = {
+            let device_root = DeviceRoot::open(&root.join("root")).unwrap();
+            let providers = Providers::open(&device_root, Box::new(secrets.clone())).unwrap();
+            let provider = byok_runtime::Provider {
+                protocol: byok_runtime::Protocol::OpenAiChat,
+                vendor: None,
+                plan: None,
+                base_url: url.into(),
+                model: "gpt-test".into(),
+                context_tokens: 4096,
+                output_tokens: 256,
+                cache_retention: Some(byok_runtime::CacheRetention::Off),
+                temperature: stored,
+                allow_lan_http: false,
+                ca_cert_path: None,
+                headers: BTreeMap::new(),
+            };
+            let name = ProviderProfileRef::new("main").unwrap();
+            let capabilities = Capabilities::new(Vec::new()).unwrap();
+            let profile = providers.put(&name, provider, &capabilities, KeyChange::NotNeeded);
+            profile.unwrap().binding
+        };
+        let (preps, admission, _outbox, _ws, _homes, _conn) =
+            setup_device_with(&root, host.clone(), journal, fake, None, secrets).await;
+        let mut req = prep_request(&uuid(number), url, "gpt-test", 4096, vec![], true);
+        req.selection.options.temperature = prepared.and_then(Number::new);
         preps.take(req).await.unwrap();
-        assert_eq!(host.completions()[0]["outcome"], "rejected");
-        assert_eq!(host.completions()[0]["reason"], "unsupported_input");
-        assert_eq!(fake.prepare_calls.load(SeqCst), asked);
+        let receipt = &host.completions()[0]["receipt"];
+        let mut offer = prepared_offer_json(
+            receipt["reference"].as_str().unwrap(),
+            receipt["binding"]["requestDigest"].as_str().unwrap(),
+            receipt["artifact"]["envelopeDigest"].as_str().unwrap(),
+            &[],
+        );
+        offer["target"]["selection"] = json!({
+            "mode": "byok-profile",
+            "providerProfile": {
+                "profileRef": profile.profile_ref.as_str(),
+                "profileRevision": profile.profile_revision.as_str(),
+                "profileHash": profile.profile_hash.as_str(),
+                "requiredCapabilities": [],
+            }
+        });
+        let (offer, content) = offer_envelope("attempt-profile", &offer);
+        let place = Place_dummy(&root.join("place"));
+        let work = admission.admit(&offer, &content, &place).await.unwrap();
+        assert_eq!(work.launch.provider.unwrap().temperature, prepared);
     }
 }
 
@@ -980,7 +1050,7 @@ async fn adr0015_five_point_crash_kill_matrix() {
     );
 
     salesko_effort(&mut req);
-    req.selection.options.temperature = byok_wire::v9::json::Number::new(0.2);
+    req.selection.options.temperature = Number::new(0.2);
 
     // Point 1: fail journal write (nothing persisted) -> retry recomputes cleanly.
     toggle.fail_commit_preparation.store(true, SeqCst);
@@ -1064,7 +1134,10 @@ async fn adr0015_five_point_crash_kill_matrix() {
     let work = admission.admit(&offer1, &content1, &place).await.unwrap();
     assert!(work.prepared_pin.is_some());
     assert_eq!(work.launch.effort.as_deref(), Some("medium"));
-    assert_eq!(work.launch.temperature, Some(0.2));
+    assert_eq!(
+        work.launch.provider.as_ref().unwrap().temperature,
+        Some(0.2)
+    );
     assert_eq!(work.launch.provider.as_ref().unwrap().vendor, None);
     assert_eq!(
         work.launch
@@ -1779,7 +1852,7 @@ async fn real_pi_runtime_salesko_round_matches_mock_server_body() {
     let host = Arc::new(MockHost::default());
     let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
     let device_root = DeviceRoot::open(&root.join("root")).unwrap();
-    let providers = Arc::new(Providers::open(&device_root, Box::new(NoSecrets)).unwrap());
+    let providers = Arc::new(Providers::open(&device_root, Box::new(Memory::default())).unwrap());
     let homes = device_root.recover().await;
     let runtimes = Runtimes::new(
         vec![Candidate {

@@ -33,9 +33,6 @@ pub struct Descriptor {
     pub provider_key: bool,
     /// The runtime takes [`Launch::effort`], and refuses a value that its model does not have.
     pub effort: bool,
-    /// The runtime takes [`Launch::temperature`], and refuses a value that its model would reject or
-    /// ignore.
-    pub temperature: bool,
     /// The runtime takes [`Launch::instructions`]. An agent with instructions of its own reads those of
     /// the user from `cwd` by itself.
     pub instructions: bool,
@@ -258,11 +255,6 @@ pub struct Launch {
     /// How much the model thinks, in the word that the agent has for it, such as `high`. Without it
     /// the agent decides.
     pub effort: Option<String>,
-    /// The sampling temperature of every request to the model. Without it no request has one, and the
-    /// model service decides. The runtime knows the range of each protocol and refuses to start with a
-    /// value that would not take effect. It is not in the prefix of a request, so a launch that resumes
-    /// a session can name another value or none.
-    pub temperature: Option<f64>,
     /// What the model is told before the first prompt. A session keeps it, so a launch that resumes one
     /// names the same text. Whatever changes, such as the date, belongs into a prompt.
     pub instructions: Option<String>,
@@ -349,9 +341,6 @@ pub struct PrepareInput {
     /// Same model effort as the launch whose first request is being prepared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Same [`Launch::temperature`] as the launch whose first request is being prepared.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
     #[serde(with = "pipe::path")]
     pub cwd: PathBuf,
     #[serde(with = "pipe::path")]
@@ -497,7 +486,7 @@ const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
 
 /// A model service for a runtime that has no configuration of its own. The key takes another way, so
 /// this may be written to a file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Provider {
     pub protocol: Protocol,
     /// Who runs the service, by the name that the runtime has for it, such as `openrouter`,
@@ -521,6 +510,12 @@ pub struct Provider {
     /// Without it the runtime asks for [`CacheRetention::Short`] where it knows how, and elsewhere for
     /// nothing. A runtime that cannot ask this service for a given value refuses the launch.
     pub cache_retention: Option<CacheRetention>,
+    /// The sampling temperature of every request to the model. Without it no request has one, and the
+    /// service decides. The runtime knows which values a protocol and a model take, and refuses to
+    /// start with one that would not take effect. It is not in the prefix of a request, so a launch
+    /// that resumes a session can name another value or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
     /// Explicit opt-in to plain HTTP or private-network LAN endpoints (RFC 1918, link-local, ULA,
     /// Tailscale `100.64.0.0/10` / `*.ts.net`, and mDNS `*.local`).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -591,6 +586,15 @@ impl Provider {
         };
         if path.is_empty() || path.chars().any(char::is_control) || !Path::new(path).is_absolute() {
             return Err("must be an absolute path without control characters");
+        }
+        Ok(())
+    }
+
+    /// Checks that an optional temperature is a finite number. JSON writes any other one as `null`, so
+    /// it would be lost without an error.
+    pub fn check_temperature(&self) -> Result<(), &'static str> {
+        if self.temperature.is_some_and(|value| !value.is_finite()) {
+            return Err("must be a finite number");
         }
         Ok(())
     }
@@ -1517,13 +1521,6 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             "provider_key",
         ),
         (launch.effort.is_some(), can.effort, "effort"),
-        (launch.temperature.is_some(), can.temperature, "temperature"),
-        // JSON writes such a number as `null`, which a runtime reads as no temperature.
-        (
-            launch.temperature.is_some_and(|value| !value.is_finite()),
-            false,
-            "a temperature that is not finite",
-        ),
         (
             launch.instructions.is_some(),
             can.instructions,
@@ -1567,6 +1564,11 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
     }
     if launch.file_scope.is_some() && launch.tool_gate.is_none() {
         return Err(OpenError::Missing("tool_gate".into()));
+    }
+    if let Some(provider) = &launch.provider {
+        provider
+            .check_temperature()
+            .map_err(|why| OpenError::Unsupported(format!("temperature: {why}")))?;
     }
     Ok(())
 }

@@ -471,12 +471,11 @@ impl Runtime for WorkerRuntime {
     }
 
     async fn prepare(&self, input: PrepareInput) -> Result<PreparedOutput, OpenError> {
-        // Only a launch passes the checks of `open`, and the pipe would drop this value.
-        if input.temperature.is_some_and(|value| !value.is_finite()) {
-            return Err(OpenError::Unsupported(
-                "a temperature that is not finite".into(),
-            ));
-        }
+        // Only a launch passes the checks of `open`.
+        input
+            .provider
+            .check_temperature()
+            .map_err(|why| OpenError::Unsupported(format!("temperature: {why}")))?;
         let mut env = input.env.clone();
         let temporary = ["TMPDIR", "TEMP", "TMP"];
         env.retain(|name, _| !temporary.iter().any(|t| name.eq_ignore_ascii_case(t)));
@@ -512,7 +511,6 @@ impl WorkerRuntime {
             executable,
             model,
             effort,
-            temperature,
             instructions,
             provider,
             subscription,
@@ -543,7 +541,6 @@ impl WorkerRuntime {
             executable: executable.map(Into::into),
             model,
             effort,
-            temperature,
             instructions,
             provider,
             subscription,

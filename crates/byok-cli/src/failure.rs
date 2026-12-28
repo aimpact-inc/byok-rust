@@ -117,6 +117,7 @@ impl From<ProviderError> for Failure {
             ProviderError::BaseUrl(_)
             | ProviderError::Headers(_)
             | ProviderError::CaCert(_)
+            | ProviderError::Temperature(_)
             | ProviderError::Tokens
             | ProviderError::Key
             | ProviderError::NothingToKeep

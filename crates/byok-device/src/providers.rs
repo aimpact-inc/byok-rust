@@ -88,6 +88,8 @@ pub enum ProviderError {
     Headers(&'static str),
     #[error("the CA certificate path of the service {0}")]
     CaCert(&'static str),
+    #[error("the temperature of the service {0}")]
+    Temperature(&'static str),
     #[error("a token limit is over 2^53 - 1")]
     Tokens,
     #[error("the key is empty or contains a line break or NUL")]
@@ -196,6 +198,9 @@ impl Providers {
     ) -> Result<Profile> {
         check_address(&provider.base_url, provider.allow_lan_http)?;
         provider.check_ca_cert().map_err(ProviderError::CaCert)?;
+        provider
+            .check_temperature()
+            .map_err(ProviderError::Temperature)?;
         let directory = self.directory();
         let (mut index, seen) = Index::read(&directory)?;
         let previous = match self.read(&index, profile_ref.as_str()) {
@@ -396,7 +401,13 @@ impl Entry {
     /// `None` for a record that no binding can name.
     fn profile(&self) -> Option<Profile> {
         let record = &self.record;
-        let canonical = canonical_json(&serde_json::to_value(record).ok()?).ok()?;
+        let mut content = serde_json::to_value(record).ok()?;
+        // Canonical JSON takes no fraction, because signatures cover it. So the hash covers the
+        // shortest text that reads back as the same number.
+        if let Some(temperature) = record.provider.temperature {
+            content["provider"]["temperature"] = temperature.to_string().into();
+        }
+        let canonical = canonical_json(&content).ok()?;
         let capabilities = record
             .capabilities
             .iter()

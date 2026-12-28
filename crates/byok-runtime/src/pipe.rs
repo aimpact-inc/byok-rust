@@ -163,7 +163,6 @@ pub struct Launch {
     pub executable: Option<OsString>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub temperature: Option<f64>,
     pub instructions: Option<String>,
     pub provider: Option<Provider>,
     pub subscription: bool,

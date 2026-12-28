@@ -15,7 +15,6 @@ fn launch() -> Launch {
         executable: None,
         model: None,
         effort: None,
-        temperature: None,
         instructions: None,
         provider: None,
         subscription: false,
@@ -66,7 +65,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         "tavily".into(),
         vec![ProviderKey::new("tvly-secret".into())],
     );
-    let cases: [(&str, Launch); 14] = [
+    let cases: [(&str, Launch); 13] = [
         (
             "resume",
             Launch {
@@ -99,13 +98,6 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
             "effort",
             Launch {
                 effort: Some("high".into()),
-                ..launch()
-            },
-        ),
-        (
-            "temperature",
-            Launch {
-                temperature: Some(0.0),
                 ..launch()
             },
         ),
@@ -187,17 +179,17 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
 #[tokio::test]
 async fn a_temperature_has_to_be_finite() {
     let runtime = ScriptedRuntime::new(Descriptor {
-        temperature: true,
+        provider: true,
         ..ScriptedRuntime::plain().descriptor().clone()
     });
-    let with = |value| Launch {
-        temperature: Some(value),
-        ..launch()
+    let with = |value| {
+        let mut launch = with_provider(None);
+        launch.provider.as_mut().unwrap().temperature = Some(value);
+        launch
     };
     assert!(open(&runtime, with(0.2)).await.is_ok());
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let why = "a temperature that is not finite";
-        let refused = OpenError::Unsupported(why.into());
+        let refused = OpenError::Unsupported("temperature: must be a finite number".into());
         assert_eq!(open(&runtime, with(value)).await.unwrap_err(), refused);
         assert_eq!(probe(&runtime, with(value)).await.unwrap_err(), refused);
     }
@@ -247,6 +239,7 @@ fn with_provider(model: Option<String>) -> Launch {
             cache_retention: None,
             allow_lan_http: false,
             ca_cert_path: None,
+            temperature: None,
             headers: std::collections::BTreeMap::new(),
         }),
         ..launch()
@@ -490,7 +483,6 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
             ..Default::default()
         }),
         effort: Some("high".into()),
-        temperature: Some(0.2),
         cwd: "/work".into(),
         scratch: "/scratch".into(),
         records: "/records".into(),
@@ -508,6 +500,7 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
             cache_retention: None,
             allow_lan_http: false,
             ca_cert_path: None,
+            temperature: Some(0.2),
             headers: BTreeMap::new(),
         },
         mcp_servers: Vec::new(),
@@ -530,7 +523,7 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
         panic!("expected a preparation frame");
     };
     assert_eq!(decoded.effort.as_deref(), Some("high"));
-    assert_eq!(decoded.temperature, Some(0.2));
+    assert_eq!(decoded.provider.temperature, Some(0.2));
     assert_eq!(
         decoded.reasoning.unwrap().mapped_effort.as_deref(),
         Some("vendor-high")

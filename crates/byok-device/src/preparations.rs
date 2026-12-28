@@ -109,8 +109,6 @@ pub(crate) struct StoredContext {
     pub reasoning: Option<PreparedReasoning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
     pub system_prompt: String,
     pub history: Vec<PreparedHistoryMessage>,
     pub prompt: String,
@@ -123,7 +121,6 @@ pub(crate) struct StoredContext {
 #[derive(Clone, Debug)]
 pub(crate) struct PinnedPreparation {
     pub effort: Option<String>,
-    pub temperature: Option<f64>,
     pub entry: PreparationEntry,
     pub launch: PreparedLaunch,
     pub system_prompt: String,
@@ -283,10 +280,8 @@ impl Preparations {
                 .await;
         };
 
-        let can = candidate.runtime.descriptor();
-        let options = &push.selection.options;
-        if (options.reasoning_effort.is_some() && !can.effort)
-            || (options.temperature.is_some() && !can.temperature)
+        if push.selection.options.reasoning_effort.is_some()
+            && !candidate.runtime.descriptor().effort
         {
             return self
                 .record_and_upload_rejection(
@@ -370,11 +365,9 @@ impl Preparations {
             .options
             .reasoning_effort
             .map(|level| level.as_str().to_owned());
-        let temperature = push.selection.options.temperature.map(Number::get);
         let input = PrepareInput {
             reasoning: context.reasoning.clone(),
             effort: effort.clone(),
-            temperature,
             cwd: scratch.clone(),
             scratch: scratch.clone(),
             records: self.records_root.clone(),
@@ -401,7 +394,8 @@ impl Preparations {
             Ok(output) => output,
             Err(error) => {
                 // Only the runtime knows which temperatures its model takes.
-                let reason = if temperature.is_some() && matches!(error, OpenError::Unsupported(_))
+                let reason = if provider.temperature.is_some()
+                    && matches!(error, OpenError::Unsupported(_))
                 {
                     PreparationRejectionReason::UnsupportedInput
                 } else {
@@ -431,7 +425,6 @@ impl Preparations {
         let stored_context = StoredContext {
             reasoning: context.reasoning,
             effort,
-            temperature,
             system_prompt: context.system_prompt,
             history: context.history,
             prompt: context.prompt,
@@ -647,7 +640,11 @@ impl Preparations {
                     false,
                 ));
             }
-            Some(provider) => provider.clone(),
+            // The first request was computed with the temperature of the preparation.
+            Some(provider) => Provider {
+                temperature: stored_context.provider.temperature,
+                ..provider.clone()
+            },
             None => {
                 if let Some(model_id) = requested_model_id
                     && model_id != stored_context.provider.model
@@ -703,7 +700,6 @@ impl Preparations {
         };
         Ok(PinnedPreparation {
             effort: stored_context.effort,
-            temperature: stored_context.temperature,
             entry: pinned_entry,
             launch,
             system_prompt: stored_context.system_prompt,
@@ -1038,6 +1034,7 @@ fn provider_from_selection(
         context_tokens: model.context_window.get().unsigned_abs(),
         output_tokens: options.max_tokens.get().unsigned_abs(),
         cache_retention,
+        temperature: options.temperature.map(Number::get),
         allow_lan_http,
         ca_cert_path: None,
         headers: BTreeMap::new(),

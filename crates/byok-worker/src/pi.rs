@@ -113,7 +113,6 @@ fn descriptor() -> Descriptor {
         tool_gate: true,
         provider_key: true,
         effort: true,
-        temperature: true,
         instructions: true,
         file_scope: true,
         usage_per_request: true,
@@ -597,13 +596,9 @@ fn model_config(
     provider: &Provider,
     key: Option<&ProviderKey>,
     effort: Option<&str>,
-    temperature: Option<f64>,
     reasoning: Option<&byok_runtime::PreparedReasoning>,
 ) -> Result<Value, OpenError> {
     let mut config = service::config(provider, key)?;
-    if let Some(value) = temperature {
-        config["temperature"] = value.into();
-    }
     if reasoning.is_some() && effort.is_none() {
         return Err(OpenError::Unsupported(
             "prepared reasoning needs an effort".into(),
@@ -641,7 +636,6 @@ fn configured(launch: &Launch) -> Result<(Provider, Value, Value), OpenError> {
         &provider,
         launch.provider_key.as_ref(),
         launch.effort.as_deref(),
-        launch.temperature,
         launch.prepared.as_ref().and_then(|p| p.reasoning.as_ref()),
     )?;
     if launch.images {
@@ -700,7 +694,6 @@ impl Runtime for Pi {
             &input.provider,
             None,
             input.effort.as_deref(),
-            input.temperature,
             input.reasoning.as_ref(),
         )?;
         if input.images {
@@ -838,7 +831,7 @@ impl Runtime for Pi {
                 let last_words = last_words.await.unwrap_or_default();
                 return Err(if last_words.is_empty() {
                     failed(reason)
-                } else if input.temperature.is_some() && !timed_out {
+                } else if input.provider.temperature.is_some() && !timed_out {
                     // pi ended by itself and said why, so the same input is refused again.
                     OpenError::Unsupported(format!("{reason}: {last_words}"))
                 } else {

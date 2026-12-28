@@ -387,6 +387,9 @@ pub(super) fn config(provider: &Provider, key: Option<&ProviderKey>) -> Result<V
         CacheRetention::Long => "long",
         CacheRetention::Off => "none",
     });
+    if let Some(temperature) = provider.temperature {
+        cfg["temperature"] = json!(temperature);
+    }
     Ok(cfg)
 }
 
@@ -853,6 +856,7 @@ mod tests {
             cache_retention: None,
             allow_lan_http: false,
             ca_cert_path: None,
+            temperature: None,
             headers: BTreeMap::new(),
         }
     }

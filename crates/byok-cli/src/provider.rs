@@ -221,6 +221,7 @@ fn set(options: Set, root: &Path, secrets: Box<dyn Secrets>) -> Result<String, F
             Cache::Long => CacheRetention::Long,
             Cache::Off => CacheRetention::Off,
         }),
+        temperature: None,
         allow_lan_http: options.allow_lan_http,
         ca_cert_path: options.ca_cert,
         headers,
@@ -436,6 +437,7 @@ fn describe(profile: &Profile) -> String {
         base_url,
         model,
         plan,
+        temperature,
         ..
     } = &profile.provider;
     let key = match profile.key {
@@ -456,8 +458,11 @@ fn describe(profile: &Profile) -> String {
     let plan_line = plan
         .as_deref()
         .map_or_else(String::new, |plan| format!("Plan:     {plan}\n"));
+    let temperature_line = temperature.map_or_else(String::new, |temperature| {
+        format!("Temperature: {temperature}\n")
+    });
     format!(
-        "Profile:  {}\nRevision: {}\nHash:     {}\nCan:      {}\n{plan_line}Service:  {base_url}\nModel:    {model}\nKey:      {key}\n",
+        "Profile:  {}\nRevision: {}\nHash:     {}\nCan:      {}\n{plan_line}Service:  {base_url}\nModel:    {model}\n{temperature_line}Key:      {key}\n",
         profile_ref.as_str(),
         profile_revision.as_str(),
         profile_hash.as_str(),
