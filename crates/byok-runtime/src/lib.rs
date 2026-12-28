@@ -33,6 +33,9 @@ pub struct Descriptor {
     pub provider_key: bool,
     /// The runtime takes [`Launch::effort`], and refuses a value that its model does not have.
     pub effort: bool,
+    /// The runtime takes [`Launch::temperature`], and refuses a value that its model would reject or
+    /// ignore.
+    pub temperature: bool,
     /// The runtime takes [`Launch::instructions`]. An agent with instructions of its own reads those of
     /// the user from `cwd` by itself.
     pub instructions: bool,
@@ -255,6 +258,11 @@ pub struct Launch {
     /// How much the model thinks, in the word that the agent has for it, such as `high`. Without it
     /// the agent decides.
     pub effort: Option<String>,
+    /// The sampling temperature of every request to the model. Without it no request has one, and the
+    /// model service decides. The runtime knows the range of each protocol and refuses to start with a
+    /// value that would not take effect. It is not in the prefix of a request, so a launch that resumes
+    /// a session can name another value or none.
+    pub temperature: Option<f64>,
     /// What the model is told before the first prompt. A session keeps it, so a launch that resumes one
     /// names the same text. Whatever changes, such as the date, belongs into a prompt.
     pub instructions: Option<String>,
@@ -341,6 +349,9 @@ pub struct PrepareInput {
     /// Same model effort as the launch whose first request is being prepared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Same [`Launch::temperature`] as the launch whose first request is being prepared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
     #[serde(with = "pipe::path")]
     pub cwd: PathBuf,
     #[serde(with = "pipe::path")]
@@ -1506,6 +1517,13 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
             "provider_key",
         ),
         (launch.effort.is_some(), can.effort, "effort"),
+        (launch.temperature.is_some(), can.temperature, "temperature"),
+        // JSON writes such a number as `null`, which a runtime reads as no temperature.
+        (
+            launch.temperature.is_some_and(|value| !value.is_finite()),
+            false,
+            "a temperature that is not finite",
+        ),
         (
             launch.instructions.is_some(),
             can.instructions,

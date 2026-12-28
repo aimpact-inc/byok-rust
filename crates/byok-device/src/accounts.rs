@@ -1289,6 +1289,7 @@ mod tests {
             executable: None,
             model: None,
             effort: None,
+            temperature: None,
             instructions: None,
             provider: None,
             subscription: false,

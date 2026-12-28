@@ -99,6 +99,7 @@ impl ScriptedRuntime {
             tool_gate: false,
             provider_key: false,
             effort: false,
+            temperature: false,
             instructions: false,
             file_scope: false,
             usage_per_request: false,

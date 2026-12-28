@@ -1156,6 +1156,37 @@ async fn effort_reaches_the_provider_in_its_own_format() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn temperature_reaches_the_provider_and_can_change_with_a_resume() {
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    let values = [None, Some(0.0), Some(0.7), None];
+    for value in values {
+        launch.temperature = value;
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let (events, end) = ask(&mut session, "[[say hi]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        session.control.close().await.unwrap();
+        launch.resume = Some(session.control.session_ref());
+    }
+    let sent: Vec<Option<f64>> = rig
+        .bodies()
+        .iter()
+        .map(|body| body.get("temperature").map(|value| value.as_f64().unwrap()))
+        .collect();
+    assert_eq!(sent, values);
+
+    // Only pi knows the range of the protocol, and its reason reaches the caller.
+    launch.temperature = Some(1.5);
+    let refused = rig.open(launch).await.unwrap_err();
+    assert!(
+        matches!(&refused, OpenError::Failed(why) if why.contains("temperature must be between 0 and 1")),
+        "{refused}"
+    );
+    assert_eq!(rig.bodies().len(), values.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn forwards_plans_local_presets_and_custom_headers() {
     // Direct API subscription plan with custom headers.
     let rig = Rig::new();
@@ -2325,11 +2356,19 @@ mod with_a_fake {
         let host = Host::start(&rig, schema, Some("seen"));
         let (mut launch, questions) = launch(&rig, &host);
         launch.instructions = Some("call me Pi".into());
+        launch.temperature = Some(0.2);
         let mut session = rig.open(launch.clone()).await.unwrap();
         let (_, end) = ask(&mut session, "die").await;
         assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
         session.control.close().await.unwrap();
+        let config = || -> Value {
+            let config = fs::read(rig.stage.path("scratch/pi.json")).unwrap();
+            serde_json::from_slice(&config).unwrap()
+        };
+        assert_eq!(config()["temperature"], 0.2);
 
+        // A session does not keep its temperature, because it is not in the prefix of a request.
+        launch.temperature = None;
         launch.resume = Some(session.control.session_ref());
         let mut session = rig.open(launch).await.unwrap();
         let (events, end) = ask(&mut session, "say hi").await;
@@ -2340,9 +2379,9 @@ mod with_a_fake {
             "a call ran again"
         );
         assert_eq!(host.runs(), 0);
-        let config = fs::read(rig.stage.path("scratch/pi.json")).unwrap();
-        let config: Value = serde_json::from_slice(&config).unwrap();
+        let config = config();
         assert_eq!(config["systemPrompt"], "call me Pi");
+        assert_eq!(config.get("temperature"), None);
 
         let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
         let frames = heard
@@ -2622,6 +2661,7 @@ mod with_a_fake {
         let host = Host::start(&rig, plain(), Some("seen"));
         let mut launch = subagent_launch(&rig);
         launch.without_asking = true;
+        launch.temperature = Some(0.2);
         launch.instructions = Some("SECRET PARENT INSTRUCTIONS".into());
         launch.mcp_servers = vec![host.server.clone()];
         let mut session = rig.open(launch).await.unwrap();
@@ -2875,6 +2915,7 @@ mod with_a_fake {
         let info: Value = serde_json::from_str(inspected[0]["text"].as_str().unwrap()).unwrap();
         assert_ne!(info["sessionId"], session.control.session_ref().0);
         assert_eq!(info["maxTurns"], 7);
+        assert_eq!(info["temperature"], 0.2);
         assert_eq!(info["search"], false);
         assert_eq!(info["hasSearch"], false);
         assert_eq!(info["hasSkills"], false);
@@ -5400,6 +5441,7 @@ mod track_2a {
         PrepareInput {
             reasoning: None,
             effort: None,
+            temperature: None,
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
             records: rig.stage.path("records"),
@@ -5467,6 +5509,25 @@ mod track_2a {
 
         // Pre-existing session directory is rejected.
         assert!(open(&*runtime, launch.clone()).await.is_err());
+
+        // What the device starts, so the refusals pass the pipe.
+        let mut device_launch = rig.launch_of(FAKE.into());
+        device_launch.env.insert(stage::FAKE_PI.into(), "1".into());
+        let device = rig.runtime(&device_launch).await;
+        let mut refused = input.clone();
+        refused.temperature = Some(f64::NAN);
+        assert_eq!(
+            device.prepare(refused.clone()).await.unwrap_err(),
+            OpenError::Unsupported("a temperature that is not finite".into())
+        );
+        refused.temperature = Some(1.5);
+        // More than a pipe holds, so that pi is gone before it has all of it.
+        refused.prompt = "long ".repeat(200_000);
+        let error = device.prepare(refused).await.unwrap_err();
+        assert!(
+            matches!(&error, OpenError::Unsupported(why) if why.contains("temperature is too high")),
+            "{error}"
+        );
 
         // Resume combined with prepared launch is rejected.
         let mut resume_launch = launch;
@@ -5758,6 +5819,7 @@ mod track_2a {
                 supports_reasoning_effort: Some(true),
             }),
             effort: Some("medium".into()),
+            temperature: Some(0.2),
             cwd: rig.stage.path("workspace"),
             scratch: rig.stage.path("scratch"),
             records: rig.stage.path("records"),
@@ -5794,6 +5856,14 @@ mod track_2a {
             hide_built_in_tools: true,
         };
         let prepared = runtime.prepare(prep_input.clone()).await.unwrap();
+        assert_eq!(runtime.prepare(prep_input.clone()).await.unwrap(), prepared);
+        let mut refused = prep_input.clone();
+        refused.temperature = Some(2.5);
+        let error = runtime.prepare(refused).await.unwrap_err();
+        assert!(
+            matches!(&error, OpenError::Unsupported(why) if why.contains("temperature must be between 0 and 2")),
+            "{error}"
+        );
         assert_eq!(prepared.runtime_name, "pi-runtime");
         let manifest: Value =
             serde_json::from_str(include_str!("../src/pi/manifest.json")).unwrap();
@@ -5822,6 +5892,7 @@ mod track_2a {
 
         let mut tamper_launch = launch.clone();
         launch.effort = prep_input.effort.clone();
+        launch.temperature = prep_input.temperature;
         launch.provider = Some(prep_input.provider.clone());
         launch.instructions = prep_input.instructions.clone();
         launch.prepared = Some(PreparedLaunch {
@@ -5835,10 +5906,9 @@ mod track_2a {
         let (events, end) = ask(&mut session, "final question").await;
         assert_eq!(end, TurnEnd::Completed);
         let posted = server.await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&posted).unwrap()["reasoning_effort"],
-            "vendor-medium"
-        );
+        let request: Value = serde_json::from_slice(&posted).unwrap();
+        assert_eq!(request["reasoning_effort"], "vendor-medium");
+        assert_eq!(request["temperature"], 0.2);
         assert_eq!(sha256_hex(&posted), prepared.body_sha256);
         assert_eq!(posted.len() as u64, prepared.body_bytes);
         let rl = events.iter().find_map(|event| match event {
@@ -5855,6 +5925,7 @@ mod track_2a {
 
         // Tampered digest produces request_digest_mismatch with zero HTTP requests.
         tamper_launch.effort = prep_input.effort;
+        tamper_launch.temperature = prep_input.temperature;
         tamper_launch.provider = Some(prep_input.provider);
         tamper_launch.instructions = prep_input.instructions;
         tamper_launch.prepared = Some(PreparedLaunch {

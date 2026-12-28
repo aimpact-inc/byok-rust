@@ -16,7 +16,7 @@ Salesko 的每一轮对话分两步。Host 先请设备算出将要发给模型�
 6. **能在认领前查的都在认领前查。** 查的是：记录在不在、过没过期、Agent 和 profile 版本、策略版本、两个摘要、模型和地址、runtime 身份，以及现在的工具清单和准备时是否一字不差。认领之后还有最后一道：pi-runtime 发出第一个请求之前核对正文的摘要，不同就不发，任务失败。
 7. **产品可以先核对请求。** 设备开始算之前，调用产品给的一个可选的检查。Salesko 用它问自己的 Host：这份请求是不是它发的，现在还要不要（`verify-source`，owner 已经裁定过）。答不上来就拒绝，不当作通过。
 8. **模型只看到 Host 点名的工具集。** pi 自己的读写文件和命令工具不给，和 TS 版一样（`client/src/daemon/prepared-tool-surface.ts:453`）。Host 要的那条消息就用 agent 最后的回答，不另加工具。
-9. **第一版只做 Salesko 用到的。** 下面这些一律用固定的代码拒绝：放在 blob 里的上下文、图片、记忆、`temperature`、`toolChoice`，以及要结构化结果的 offer。模型选项和 pi-runtime 本来的做法一样就接受，例如 `supportsStore: false`；会让请求不同、pi-runtime 又做不到的才拒绝，例如 `zaiToolStream: true`。
+9. **第一版只做 Salesko 用到的。** 下面这些一律用固定的代码拒绝：放在 blob 里的上下文、图片、记忆、`toolChoice`，以及要结构化结果的 offer。`temperature` 看 runtime 有没有声明这项能力（`Descriptor::temperature`）：声明了就写进请求，和正文一起算进摘要，准备和执行用同一个值；没有声明就拒绝。哪个协议、哪个模型收哪些值只有 pi-runtime 知道，它不收的，准备以 `unsupported_input` 拒绝。模型选项和 pi-runtime 本来的做法一样就接受，例如 `supportsStore: false`；会让请求不同、pi-runtime 又做不到的才拒绝，例如 `zaiToolStream: true`。
 10. **读不到用量就算失败。** 和 TS 版一样：有一次模型请求没有报告输入 token，任务以 `usage_unavailable` 失败；达到模型窗口，以 `context_overflow` 失败。Salesko 靠这两个词对账。
 
 ### 上下文怎么交给 pi

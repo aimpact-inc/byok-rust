@@ -335,6 +335,7 @@ impl Admission for TaskAdmission {
                 }
             };
             chosen_launch.effort = pinned.effort;
+            chosen_launch.temperature = pinned.temperature;
             chosen_launch.instructions = Some(pinned.system_prompt);
             chosen_launch.provider = Some(pinned.provider);
             chosen_launch.prepared = Some(pinned.launch);

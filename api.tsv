@@ -5390,6 +5390,7 @@ byok-runtime	byok_runtime::Descriptor::search_capability	field	search_capability
 byok-runtime	byok_runtime::Descriptor::skills	field	skills	pub byok_runtime::Descriptor::skills: bool	all	-
 byok-runtime	byok_runtime::Descriptor::steer	field	steer	pub byok_runtime::Descriptor::steer: bool	all	-
 byok-runtime	byok_runtime::Descriptor::subscription	field	subscription	pub byok_runtime::Descriptor::subscription: bool	all	-
+byok-runtime	byok_runtime::Descriptor::temperature	field	temperature	pub byok_runtime::Descriptor::temperature: bool	all	-
 byok-runtime	byok_runtime::Descriptor::tool_gate	field	tool_gate	pub byok_runtime::Descriptor::tool_gate: bool	all	-
 byok-runtime	byok_runtime::Descriptor::usage_per_request	field	usage_per_request	pub byok_runtime::Descriptor::usage_per_request: bool	all	-
 byok-runtime	byok_runtime::DiscoveredModel	struct	DiscoveredModel	pub struct byok_runtime::DiscoveredModel	all	-
@@ -5465,6 +5466,7 @@ byok-runtime	byok_runtime::Launch::search_keys	field	search_keys	pub byok_runtim
 byok-runtime	byok_runtime::Launch::skills	field	skills	pub byok_runtime::Launch::skills: alloc::vec::Vec<byok_runtime::Skill>	all	-
 byok-runtime	byok_runtime::Launch::state	field	state	pub byok_runtime::Launch::state: std::path::PathBuf	all	-
 byok-runtime	byok_runtime::Launch::subscription	field	subscription	pub byok_runtime::Launch::subscription: bool	all	-
+byok-runtime	byok_runtime::Launch::temperature	field	temperature	pub byok_runtime::Launch::temperature: core::option::Option<f64>	all	-
 byok-runtime	byok_runtime::Launch::tool_gate	field	tool_gate	pub byok_runtime::Launch::tool_gate: core::option::Option<alloc::sync::Arc<dyn byok_runtime::ToolGate>>	all	-
 byok-runtime	byok_runtime::Launch::without_asking	field	without_asking	pub byok_runtime::Launch::without_asking: bool	all	-
 byok-runtime	byok_runtime::MAX_TOOL_TEXT	constant	MAX_TOOL_TEXT	pub const byok_runtime::MAX_TOOL_TEXT: usize	all	-
@@ -5497,6 +5499,7 @@ byok-runtime	byok_runtime::PrepareInput::reasoning	field	reasoning	pub byok_runt
 byok-runtime	byok_runtime::PrepareInput::records	field	records	pub byok_runtime::PrepareInput::records: std::path::PathBuf	all	-
 byok-runtime	byok_runtime::PrepareInput::scratch	field	scratch	pub byok_runtime::PrepareInput::scratch: std::path::PathBuf	all	-
 byok-runtime	byok_runtime::PrepareInput::session_id	field	session_id	pub byok_runtime::PrepareInput::session_id: alloc::string::String	all	-
+byok-runtime	byok_runtime::PrepareInput::temperature	field	temperature	pub byok_runtime::PrepareInput::temperature: core::option::Option<f64>	all	-
 byok-runtime	byok_runtime::PreparedHistoryMessage	struct	PreparedHistoryMessage	pub struct byok_runtime::PreparedHistoryMessage	all	-
 byok-runtime	byok_runtime::PreparedHistoryMessage::role	field	role	pub byok_runtime::PreparedHistoryMessage::role: byok_runtime::PreparedRole	all	-
 byok-runtime	byok_runtime::PreparedHistoryMessage::text	field	text	pub byok_runtime::PreparedHistoryMessage::text: alloc::string::String	all	-
@@ -5771,6 +5774,7 @@ byok-runtime	byok_runtime::pipe::Launch::search_keys	field	search_keys	pub byok_
 byok-runtime	byok_runtime::pipe::Launch::skills	field	skills	pub byok_runtime::pipe::Launch::skills: alloc::vec::Vec<byok_runtime::Skill>	all	-
 byok-runtime	byok_runtime::pipe::Launch::state	field	state	pub byok_runtime::pipe::Launch::state: std::ffi::os_str::OsString	all	-
 byok-runtime	byok_runtime::pipe::Launch::subscription	field	subscription	pub byok_runtime::pipe::Launch::subscription: bool	all	-
+byok-runtime	byok_runtime::pipe::Launch::temperature	field	temperature	pub byok_runtime::pipe::Launch::temperature: core::option::Option<f64>	all	-
 byok-runtime	byok_runtime::pipe::Launch::tool_gate	field	tool_gate	pub byok_runtime::pipe::Launch::tool_gate: bool	all	-
 byok-runtime	byok_runtime::pipe::Launch::without_asking	field	without_asking	pub byok_runtime::pipe::Launch::without_asking: bool	all	-
 byok-runtime	byok_runtime::pipe::MAX_FRAME	constant	MAX_FRAME	pub const byok_runtime::pipe::MAX_FRAME: usize	all	-

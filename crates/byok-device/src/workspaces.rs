@@ -64,6 +64,7 @@ impl Place {
             executable: None,
             model: None,
             effort: None,
+            temperature: None,
             instructions: None,
             subscription: false,
             provider: None,

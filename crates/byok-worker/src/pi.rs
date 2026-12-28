@@ -113,6 +113,7 @@ fn descriptor() -> Descriptor {
         tool_gate: true,
         provider_key: true,
         effort: true,
+        temperature: true,
         instructions: true,
         file_scope: true,
         usage_per_request: true,
@@ -596,9 +597,13 @@ fn model_config(
     provider: &Provider,
     key: Option<&ProviderKey>,
     effort: Option<&str>,
+    temperature: Option<f64>,
     reasoning: Option<&byok_runtime::PreparedReasoning>,
 ) -> Result<Value, OpenError> {
     let mut config = service::config(provider, key)?;
+    if let Some(value) = temperature {
+        config["temperature"] = value.into();
+    }
     if reasoning.is_some() && effort.is_none() {
         return Err(OpenError::Unsupported(
             "prepared reasoning needs an effort".into(),
@@ -636,6 +641,7 @@ fn configured(launch: &Launch) -> Result<(Provider, Value, Value), OpenError> {
         &provider,
         launch.provider_key.as_ref(),
         launch.effort.as_deref(),
+        launch.temperature,
         launch.prepared.as_ref().and_then(|p| p.reasoning.as_ref()),
     )?;
     if launch.images {
@@ -694,6 +700,7 @@ impl Runtime for Pi {
             &input.provider,
             None,
             input.effort.as_deref(),
+            input.temperature,
             input.reasoning.as_ref(),
         )?;
         if input.images {
@@ -811,30 +818,32 @@ impl Runtime for Pi {
             let broken = |error: io::Error| error.to_string();
             let mut stdin = ChildStdin::from_std(stdin).map_err(broken)?;
             let mut stdout = BufReader::new(ChildStdout::from_std(stdout).map_err(broken)?);
-            stdin
-                .write_all(payload_line.as_bytes())
-                .await
-                .map_err(broken)?;
-            stdin.flush().await.map_err(broken)?;
+            // A pi that refuses its configuration exits without reading this. Its stdout then ends,
+            // and its stderr tells why.
+            if stdin.write_all(payload_line.as_bytes()).await.is_ok() {
+                let _ = stdin.flush().await;
+            }
             drop(stdin);
             let frame = until_bounded(&mut stdout, "prepared_request", MAX_CATALOG_BYTES).await?;
             let _ = timeout(EXIT_WITHIN, drain_eof(&mut stdout)).await;
             Ok::<Value, String>(frame)
         };
-        let result = match timeout(DISCOVERY_WITHIN, exchange).await {
-            Ok(result) => result,
-            Err(_) => Err("pi prepare request timed out".into()),
-        };
+        let answered = timeout(DISCOVERY_WITHIN, exchange).await;
+        let timed_out = answered.is_err();
+        let result = answered.unwrap_or_else(|_| Err("pi prepare request timed out".into()));
         tree.end().await?;
         let frame = match result {
             Ok(frame) => frame,
             Err(reason) => {
                 let last_words = last_words.await.unwrap_or_default();
-                return if last_words.is_empty() {
-                    Err(failed(reason))
+                return Err(if last_words.is_empty() {
+                    failed(reason)
+                } else if input.temperature.is_some() && !timed_out {
+                    // pi ended by itself and said why, so the same input is refused again.
+                    OpenError::Unsupported(format!("{reason}: {last_words}"))
                 } else {
-                    Err(failed(format!("{reason}: {last_words}")))
-                };
+                    failed(format!("{reason}: {last_words}"))
+                });
             }
         };
         let expected_contract =

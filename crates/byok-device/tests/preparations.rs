@@ -290,6 +290,7 @@ impl FakePreparer {
                 mcp_servers: true,
                 prepare_input: true,
                 effort: true,
+                temperature: true,
                 provider: true,
                 ..byok_runtime::testing::ScriptedRuntime::plain()
                     .descriptor()
@@ -331,6 +332,12 @@ impl Runtime for FakePreparer {
                 input.reasoning.unwrap().mapped_effort.as_deref(),
                 Some("medium")
             );
+        }
+        if let Some(value) = input.temperature
+            && value > 1.0
+        {
+            let why = "pi exited: temperature is too high";
+            return Err(OpenError::Unsupported(why.into()));
         }
         let _ = input.prompt;
         Ok(PreparedOutput {
@@ -918,6 +925,34 @@ async fn preparation_refuses_an_unsupported_or_unmapped_effort_before_runtime_wo
 }
 
 #[tokio::test]
+async fn preparation_refuses_a_temperature_that_the_runtime_does_not_take() {
+    use byok_wire::v9::json::Number;
+    for (declared, value, asked) in [(false, 0.2, 0), (true, 1.5, 1)] {
+        let (_dir, root) = temp_canonical();
+        let host = Arc::new(MockHost::default());
+        let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
+        let mut fake = FakePreparer::new(vec![]);
+        fake.descriptor.temperature = declared;
+        let fake = Arc::new(fake);
+        let mut req = prep_request(
+            &uuid(31),
+            "http://127.0.0.1:9999/v1",
+            "gpt-test",
+            4096,
+            vec![],
+            true,
+        );
+        req.selection.options.temperature = Number::new(value);
+        let (preps, _admission, _outbox, _ws, _homes, _conn) =
+            setup_device(&root, host.clone(), journal, fake.clone(), None).await;
+        preps.take(req).await.unwrap();
+        assert_eq!(host.completions()[0]["outcome"], "rejected");
+        assert_eq!(host.completions()[0]["reason"], "unsupported_input");
+        assert_eq!(fake.prepare_calls.load(SeqCst), asked);
+    }
+}
+
+#[tokio::test]
 async fn adr0015_five_point_crash_kill_matrix() {
     let (_dir, root) = temp_canonical();
     let host = Arc::new(MockHost::default());
@@ -945,6 +980,7 @@ async fn adr0015_five_point_crash_kill_matrix() {
     );
 
     salesko_effort(&mut req);
+    req.selection.options.temperature = byok_wire::v9::json::Number::new(0.2);
 
     // Point 1: fail journal write (nothing persisted) -> retry recomputes cleanly.
     toggle.fail_commit_preparation.store(true, SeqCst);
@@ -1028,6 +1064,7 @@ async fn adr0015_five_point_crash_kill_matrix() {
     let work = admission.admit(&offer1, &content1, &place).await.unwrap();
     assert!(work.prepared_pin.is_some());
     assert_eq!(work.launch.effort.as_deref(), Some("medium"));
+    assert_eq!(work.launch.temperature, Some(0.2));
     assert_eq!(work.launch.provider.as_ref().unwrap().vendor, None);
     assert_eq!(
         work.launch

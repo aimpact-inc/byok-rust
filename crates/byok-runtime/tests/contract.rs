@@ -15,6 +15,7 @@ fn launch() -> Launch {
         executable: None,
         model: None,
         effort: None,
+        temperature: None,
         instructions: None,
         provider: None,
         subscription: false,
@@ -65,7 +66,7 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         "tavily".into(),
         vec![ProviderKey::new("tvly-secret".into())],
     );
-    let cases: [(&str, Launch); 13] = [
+    let cases: [(&str, Launch); 14] = [
         (
             "resume",
             Launch {
@@ -98,6 +99,13 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
             "effort",
             Launch {
                 effort: Some("high".into()),
+                ..launch()
+            },
+        ),
+        (
+            "temperature",
+            Launch {
+                temperature: Some(0.0),
                 ..launch()
             },
         ),
@@ -173,6 +181,25 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
         assert_eq!(refused.map(drop), Err(unsupported.clone()));
         let refused = open(&ScriptedRuntime::plain(), launch).await;
         assert_eq!(refused.map(drop), Err(unsupported));
+    }
+}
+
+#[tokio::test]
+async fn a_temperature_has_to_be_finite() {
+    let runtime = ScriptedRuntime::new(Descriptor {
+        temperature: true,
+        ..ScriptedRuntime::plain().descriptor().clone()
+    });
+    let with = |value| Launch {
+        temperature: Some(value),
+        ..launch()
+    };
+    assert!(open(&runtime, with(0.2)).await.is_ok());
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let why = "a temperature that is not finite";
+        let refused = OpenError::Unsupported(why.into());
+        assert_eq!(open(&runtime, with(value)).await.unwrap_err(), refused);
+        assert_eq!(probe(&runtime, with(value)).await.unwrap_err(), refused);
     }
 }
 
@@ -463,6 +490,7 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
             ..Default::default()
         }),
         effort: Some("high".into()),
+        temperature: Some(0.2),
         cwd: "/work".into(),
         scratch: "/scratch".into(),
         records: "/records".into(),
@@ -502,6 +530,7 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
         panic!("expected a preparation frame");
     };
     assert_eq!(decoded.effort.as_deref(), Some("high"));
+    assert_eq!(decoded.temperature, Some(0.2));
     assert_eq!(
         decoded.reasoning.unwrap().mapped_effort.as_deref(),
         Some("vendor-high")

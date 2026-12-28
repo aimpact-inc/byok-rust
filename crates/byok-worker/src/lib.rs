@@ -368,6 +368,7 @@ async fn session(
             executable: launch.executable.map(Into::into),
             model: launch.model,
             effort: launch.effort,
+            temperature: launch.temperature,
             instructions: launch.instructions,
             provider: launch.provider,
             subscription: launch.subscription,
@@ -502,6 +503,7 @@ fn probe_launch(cwd: std::ffi::OsString, executable: Option<std::ffi::OsString>)
         executable: executable.map(Into::into),
         model: None,
         effort: None,
+        temperature: None,
         instructions: None,
         provider: None,
         subscription: false,
@@ -530,8 +532,9 @@ fn refusal(error: OpenError, redactor: &Redactor) -> OpenError {
         OpenError::Failed(reason) => OpenError::Failed(redactor.text(reason)),
         // The device ends whatever still runs.
         OpenError::StillRunning(_) => OpenError::Failed(redactor.text(error.to_string())),
-        // Names of options.
-        OpenError::Unsupported(_) | OpenError::Missing(_) => error,
+        // The name of an option, or the words of the agent about it.
+        OpenError::Unsupported(what) => OpenError::Unsupported(redactor.text(what)),
+        OpenError::Missing(_) => error,
     }
 }
 
