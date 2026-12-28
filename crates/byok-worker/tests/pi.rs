@@ -343,14 +343,9 @@ impl Host {
                 let turned = turned.clone();
                 let answer = answer.clone();
                 std::thread::spawn(move || {
-                    drop(serve(
-                        stream,
-                        &schema,
-                        answer.as_deref(),
-                        &told,
-                        &file,
-                        &turned,
-                    ));
+                    stage::model::to_the_end(stream, |stream| {
+                        serve(stream, &schema, answer.as_deref(), &told, &file, &turned)
+                    });
                 });
             }
         });
