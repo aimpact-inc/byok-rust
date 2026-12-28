@@ -106,8 +106,11 @@ pub trait Tools: Send + Sync {
     /// Read once for each session.
     fn listed(&self) -> Listed;
 
-    /// Whether a call without arguments is refused. Any other tool gets `{}`, because Codex leaves
-    /// them out when the model writes an empty text.
+    /// Whether a call without an object of arguments is refused by the tool itself, in words that tell
+    /// the model what to do next. [`Tools::call`] then gets what the agent sent, `null` when that is
+    /// nothing, and must return `Err`. For any other tool the gateway refuses what is no object, and
+    /// takes nothing for `{}`, because Codex leaves the arguments out when the model writes an empty
+    /// text.
     fn needs_arguments(&self) -> bool {
         false
     }
@@ -131,7 +134,8 @@ pub trait Tools: Send + Sync {
     fn attempted(&self) {}
 
     /// Runs only with a [`Grant`]. `arguments` is the JSON object as the agent sent it, and nobody has
-    /// compared it with the schema. The model reads both texts, `Err` as a failure.
+    /// compared it with the schema. It can be other JSON only with [`Tools::needs_arguments`]. The
+    /// model reads both texts, `Err` as a failure.
     ///
     /// The future is dropped when the grant or the session ends, the agent gives the call up, or the
     /// time is over. What must not stop half-way belongs into a task of its own.
