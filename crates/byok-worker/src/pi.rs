@@ -940,12 +940,24 @@ impl Runtime for Pi {
                 .map(|(_, value)| PathBuf::from(value))
                 .filter(|path| path.is_absolute())
             {
-                tools = tools.with_host_search(crate::search::DelegatedSearchConfig::new(
+                let search = crate::search::DelegatedSearchConfig::new(
                     codex_home,
                     start.cwd.clone(),
                     true,
                     false,
-                ));
+                );
+                #[cfg(feature = "testing")]
+                let search = {
+                    let mut search = search;
+                    if matches!(pin, Pin::Unpinned) {
+                        // Without an address of its own a test reaches nobody.
+                        let url = start.env.get(std::ffi::OsStr::new("BYOK_TEST_SEARCH_URL"));
+                        let url = url.and_then(|url| url.to_str());
+                        search.fast_path_url = url.unwrap_or("http://127.0.0.1:9/").to_owned();
+                    }
+                    search
+                };
+                tools = tools.with_host_search(search);
             }
             let (session, directory) = directory(&start)?;
             let skills = crate::skills::for_pi(&start)?;
