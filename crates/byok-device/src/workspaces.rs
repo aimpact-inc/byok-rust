@@ -12,6 +12,7 @@ use byok_wire::v9::terminal::MemoryChange;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -175,7 +176,11 @@ impl Held {
 }
 
 impl AgentWorkspaces {
+    /// The homes are those of the tenant that the device is paired with now, also when it is paired
+    /// again later. [`HomeError::OtherTenant`] then declines what still comes.
     pub fn new(homes: &Homes, admission: Arc<dyn Admission>) -> Self {
+        // A product may look at the files itself. After an error every offer tries again.
+        let _ = homes.settle();
         Self {
             homes: homes.share(),
             admission,
@@ -222,8 +227,13 @@ impl AgentWorkspaces {
                 code,
                 cause: None,
                 reason: error.to_string(),
-                retryable: match error {
-                    HomeError::Busy | HomeError::Io(_) => true,
+                retryable: match &error {
+                    HomeError::Busy | HomeError::OtherTenant => true,
+                    // Only the user can say whose homes these are, see `home/tenants.rs`.
+                    HomeError::Io(error) => !matches!(
+                        error.kind(),
+                        ErrorKind::InvalidData | ErrorKind::AlreadyExists
+                    ),
                     HomeError::Collision
                     | HomeError::InvalidAgent
                     | HomeError::InvalidRun

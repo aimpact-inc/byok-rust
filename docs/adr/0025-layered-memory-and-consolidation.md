@@ -117,7 +117,8 @@ pub enum MemoryScope {
 隔离规则：
 - 去重与聚类只在**完全相同**的 `(tenant, bot_id, scope)` 分区内执行，严禁把 `project:repo-a` 的规则并入 `project:repo-b` 或 `Global`。
 - 检索默认查询当前 `(tenant, bot_id, Global)` ∪ 当前会话命中的 `Project { repo_key }`；未关联项目时只查 `Global`，不扫描其他项目文件。
-- `bot_id` 由 Agent 的 home 区分（`agents/<agentId>`），`tenant` 的区分依靠一次配对用一个设备目录。已知缺口，待 owner 决定：在同一个目录里换租户重新配对、又用同一个 Agent id 时，旧的 home 还在，不满足 §2.5。当前项目只由嵌入设备的产品在 `byok_device::workspaces::HomeUse::project` 给出，模型和工具参数都不能指定。
+- `bot_id` 由 Agent 的 home 区分（`agents/<agentId>`）。`tenant` 由整个设备目录区分：`agents/`、`state/` 和 `readers/` 里只有当前租户的 home，`homes-tenant` 文件记着是谁的，别的租户的在 `other-tenants/<租户>/` 里，换回来时放回原处，从不删除。租户指 Host 的 origin 加租户 id。本机的 Host（进程内，或者 loopback 地址，不看协议和端口）算同一个 origin，因为产品会给自己的 Host 换端口，或者把它搬进进程；所以本机上两个不同的 Host 用同一个设备目录和同一个租户 id 时，home 是共用的。只有 `crates/byok-device/src/home/tenants.rs` 移动它们，步骤和中途被杀时的保证写在那里。没有把租户写进 home 的路径，因为 runtime 按工作目录找会话，产品也直接读这个路径。这条只管设备目录：Claude Code 自己的自动记忆在它的配置目录里，按工作目录存，不在其中。
+- 当前项目只由嵌入设备的产品在 `byok_device::workspaces::HomeUse::project` 给出，模型和工具参数都不能指定。
 - `notes/projects/` 和 `notes/threads/` 下的第一个名字就是所属项目或线程，直接放在这两个目录里的文件也不算 `Global`。
 - 文件路径映射沿用 `memory.rs:229-239` `is_memory` 允许的 `notes/` 结构（如 `notes/global/*.md` 与 `notes/projects/<safe_repo_key>/*.md`），兼容现有 `memory_recall` / `memory_save` 与 `revision` 机制。
 

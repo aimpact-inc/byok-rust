@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod pairing;
+
 use async_trait::async_trait;
 use byok_device::blobs::{BlobError, Download, Upload};
 use byok_device::connection::Speaker;
@@ -10,7 +12,7 @@ use byok_device::executions::{
     Declined, Executions, MESSAGE_REFUSED, RESULT_NOT_SUBMITTED, Refusal, Work,
 };
 use byok_device::gateway::SubmitResult;
-use byok_device::home::DeviceRoot;
+use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::images::Images;
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
@@ -678,8 +680,37 @@ impl Device {
     }
 
     async fn in_dir(events: Vec<Event>, uploads: Option<Arc<dyn Upload>>, root: &Path) -> Self {
-        let running = RUNNING.acquire().await.unwrap();
         let path = root.canonicalize().unwrap();
+        let device = DeviceRoot::open(&path.join("root")).unwrap();
+        Self::in_root(events, uploads, device, &path).await
+    }
+
+    /// The device in `place`, after it was paired with `tenant`. Each pairing has its own databases.
+    async fn paired(place: &Path, tenant: &str) -> Self {
+        let place = place.canonicalize().unwrap();
+        let root = loop {
+            match DeviceRoot::open(&place.join("root")) {
+                // The one before is about to end.
+                Err(HomeError::Busy) => sleep(Duration::from_millis(5)).await,
+                root => break root.unwrap(),
+            }
+        };
+        let identity = pairing::identity(&root, &place.join("keys"));
+        let installation = identity.pair(tenant).await.unwrap();
+        let databases = place.join(installation.device_id.as_str());
+        fs::create_dir(&databases).unwrap();
+        let mut device = Self::in_root(vec![end()], None, root, &databases).await;
+        device.home = place.join("root/agents/agent");
+        device
+    }
+
+    async fn in_root(
+        events: Vec<Event>,
+        uploads: Option<Arc<dyn Upload>>,
+        root: DeviceRoot,
+        path: &Path,
+    ) -> Self {
+        let running = RUNNING.acquire().await.unwrap();
         let store = SqliteMailbox::open(&path.join("mailbox")).unwrap();
         let (post, connection) = Connection::open(Arc::new(store)).await.unwrap();
         let trouble = connection.trouble();
@@ -696,10 +727,7 @@ impl Device {
         let store = SqliteProfileStore::open(&path.join("profiles")).unwrap();
         let profiles = Arc::new(Profiles::new(Arc::new(store), host.clone()));
         let outbox = Arc::new(TaskOutbox::new(post, speaker, uploads, profiles));
-        let homes = DeviceRoot::open(&path.join("root"))
-            .unwrap()
-            .recover()
-            .await;
+        let homes = root.recover().await;
         let disk = Disk {
             journal: SqliteJournal::open(&path.join("journal")).unwrap(),
             is_full: Arc::default(),
@@ -1181,6 +1209,94 @@ async fn an_agent_searches_the_memory_over_the_gateway() {
         assert_eq!(answer.as_ref().unwrap()["matches"], json!([hit]));
     }
     assert_eq!(seen.answers.len(), 4);
+}
+
+/// ADR-0025 §2.5. The same directory, the same agent id, and one pairing after the other.
+#[tokio::test]
+async fn a_tenant_sees_nothing_of_the_memory_of_another_one() {
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().join("root");
+    // What a new session of the tenant sees, and then it saves `saves`.
+    let run =
+        async |tenant: &str, saves: &[(&str, &str)]| {
+            let device = Device::paired(place.path(), tenant).await;
+            let mut calls = vec![
+                json!(["memory_recall", {}]),
+                json!(["memory_recall", { "path": "MEMORY.md" }]),
+                json!(["memory_recall", { "query": "harbor" }]),
+            ];
+            calls.extend(saves.iter().map(
+                |(path, content)| json!(["memory_save", { "path": path, "content": content }]),
+            ));
+            let offer = remembering("read-write", &format!("{MEMORY}{}", json!(calls)));
+            device.host.send("task.offer", &offer);
+            device.host.until("task.complete", 1).await;
+            let mut seen = std::mem::take(&mut *device.seen.lock().unwrap());
+            let saved = seen.answers.split_off(3);
+            let opening = seen.prompts[0].split(MEMORY).next().unwrap().to_owned();
+            let [list, read, search] = seen.answers.try_into().unwrap();
+            let paths = |answer: Option<Value>, list: &str| {
+                let files = answer.unwrap()[list].as_array().unwrap().clone();
+                let path = |file: &Value| file["path"].as_str().unwrap().to_owned();
+                files.iter().map(path).collect::<Vec<_>>()
+            };
+            let read = read.map(|file| file["content"].as_str().unwrap().to_owned());
+            let sees = (paths(list, "files"), read, paths(search, "matches"));
+            (opening, sees, saved.iter().all(Option::is_some))
+        };
+    let sees_nothing = |(opening, sees, saved): (String, _, bool)| {
+        assert!(!opening.contains("harbor"), "{opening}");
+        // Without a `MEMORY.md` the memory is empty.
+        assert_eq!(sees, (vec![], Some(String::new()), vec![]));
+        assert!(saved);
+    };
+    let sees = |tenant: &str, (opening, sees, _): (String, _, bool)| {
+        let own = format!("The harbor of {tenant}");
+        assert!(opening.contains(&own), "{opening}");
+        let paths = vec!["MEMORY.md".to_owned(), format!("notes/{tenant}.md")];
+        assert_eq!(sees, (paths.clone(), Some(own), paths));
+    };
+    let first = [
+        ("MEMORY.md", "The harbor of first"),
+        ("notes/first.md", "A harbor has tides"),
+    ];
+    let second = [
+        ("MEMORY.md", "The harbor of second"),
+        ("notes/second.md", "A harbor has ships"),
+    ];
+    let is_kept = |files: &[(&str, &str)]| {
+        for (path, content) in files {
+            // Not all of the root. Windows lets nobody read the lock of a device that is about to end.
+            let homes =
+                ["agents", "other-tenants"].map(|name| files_with(&root.join(name), content));
+            let found = homes.concat();
+            assert!(found.len() == 1 && found[0].ends_with(path), "{found:?}");
+        }
+    };
+
+    sees_nothing(run("first", &first).await);
+    // The same tenant pairs the device again, and has another device id.
+    sees("first", run("first", &[]).await);
+    sees_nothing(run("second", &second).await);
+    is_kept(&first);
+    sees("second", run("second", &[]).await);
+    sees("first", run("first", &[]).await);
+    is_kept(&second);
+    sees("second", run("second", &[]).await);
+}
+
+/// The files of the memory below `directory` with this content.
+fn files_with(directory: &Path, content: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_with(&path, content));
+        } else if fs::read(&path).unwrap() == content.as_bytes() {
+            found.push(path);
+        }
+    }
+    found
 }
 
 #[tokio::test]

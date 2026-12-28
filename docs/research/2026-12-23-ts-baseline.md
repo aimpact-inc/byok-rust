@@ -88,6 +88,7 @@
 | 63 | 配对请求的正文没有自己的时限，靠 Node 默认的 5 分钟。显示二维码时，外人能用不发正文的请求一直占着连接 | 同目录 `mobile-listener.ts:206-230` | 正文和请求头一样最多等 10 秒，超时回 408 | 同样加时限 |
 | 64 | 还没有证明身份的连接没有数量上限，外人开很多不说话的连接就能用完进程的文件句柄 | 同目录 `mobile-listener.ts:435` 没有设 `maxConnections` | 每个监听最多 128 个还没有成为会话的连接，多的立刻关掉；关闭监听时一起断开 | 设 `maxConnections` |
 | 65 | 主线程先占槽时，工作线程准入仍按总占用再预留一槽。四槽设备可能只有两个工作线程和一个主线程在跑 | `packages/bot-collaboration/src/rules/priority.ts:70-75` 的 `admitDeviceSlot` | 设备行区分主线程和其他占用。所有任务受总量限制，只有工作线程和产品任务共同受非主线程上限限制 | 用同一条规则，四个槽在主线程任一入场顺序都能容纳三个工作线程和一个主线程 |
+| 66 | 同一个设备目录换了租户重新配对，新租户用同一个 Agent id 就读到旧租户的记忆 | `packages/device/src/agent-home.ts:63`、`:364`：home 是 `<hostStorageRoot>/agents/<agentId>`，路径和租约都不看租户 | 根目录里只放当前租户的 home，换租户时把旧的整个移到一边，换回来再放回（[ADR-0025](../adr/0025-layered-memory-and-consolidation.md) §3.4） | 用同样的记号和步骤 |
 
 Bot 协作规则的改进在 [Bot 协作规则对照](2026-12-23-bot-rules.md) 里，这里不重复。
 

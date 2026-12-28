@@ -3072,6 +3072,7 @@ byok-device	byok_device::home::HomeError::InvalidAgent	variant	InvalidAgent	pub 
 byok-device	byok_device::home::HomeError::InvalidRun	variant	InvalidRun	pub byok_device::home::HomeError::InvalidRun	all	-
 byok-device	byok_device::home::HomeError::Io	variant	Io	pub byok_device::home::HomeError::Io(core::io::error::Error)	all	-
 byok-device	byok_device::home::HomeError::NoSession	variant	NoSession	pub byok_device::home::HomeError::NoSession	all	-
+byok-device	byok_device::home::HomeError::OtherTenant	variant	OtherTenant	pub byok_device::home::HomeError::OtherTenant	all	-
 byok-device	byok_device::home::HomeError::Unsupported	variant	Unsupported	pub byok_device::home::HomeError::Unsupported(byok_device::home::Access)	all	-
 byok-device	byok_device::home::HomeLease	struct	HomeLease	pub struct byok_device::home::HomeLease(_)	all	-
 byok-device	byok_device::home::HomeLease::directory	method	directory	pub fn byok_device::home::HomeLease::directory(&self) -> core::option::Option<&byok_platform::directory::Directory>	all	-
@@ -3137,6 +3138,7 @@ byok-device	byok_device::identity::IdentityError::Canonical	variant	Canonical	pu
 byok-device	byok_device::identity::IdentityError::Claim	variant	Claim	pub byok_device::identity::IdentityError::Claim(byok_wire::proof::claim::ClaimError)	all	-
 byok-device	byok_device::identity::IdentityError::CodeRejected	variant	CodeRejected	pub byok_device::identity::IdentityError::CodeRejected	all	-
 byok-device	byok_device::identity::IdentityError::Entry	variant	Entry	pub byok_device::identity::IdentityError::Entry	all	-
+byok-device	byok_device::identity::IdentityError::Homes	variant	Homes	pub byok_device::identity::IdentityError::Homes(core::io::error::Error)	all	-
 byok-device	byok_device::identity::IdentityError::Http	variant	Http	pub byok_device::identity::IdentityError::Http(byok_device::http::HttpError)	all	-
 byok-device	byok_device::identity::IdentityError::InstalledElsewhere	variant	InstalledElsewhere	pub byok_device::identity::IdentityError::InstalledElsewhere(alloc::string::String)	all	-
 byok-device	byok_device::identity::IdentityError::KeyStore	variant	KeyStore	pub byok_device::identity::IdentityError::KeyStore(byok_platform::key_store::KeyStoreError)	all	-
