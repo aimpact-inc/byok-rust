@@ -1707,11 +1707,12 @@ async fn a_client_sends_large_requests_and_goes_on_after_a_call_it_gave_up() {
 }
 
 #[tokio::test]
-async fn the_direct_way_in_works_alone() {
+async fn the_direct_way_in_works_alone_and_only_for_paired_phones() {
     let dir = tempfile::tempdir().unwrap();
     let service = host(dir.path()).service;
     let port = service.enable().await.unwrap().port();
     let phone = pair(&service, &RemoteEndpoint::LoopbackWs { port }).await;
+    let other = pair(&service, &RemoteEndpoint::LoopbackWs { port }).await;
     let direct = service
         .enable_lan_direct(LanDirectConfig {
             enabled: true,
@@ -1724,10 +1725,31 @@ async fn the_direct_way_in_works_alone() {
     let endpoint = RemoteEndpoint::LoopbackWs {
         port: direct.port(),
     };
-    let mut client = PhoneClient::connect(&endpoint, &phone.paired, phone.keys, true)
+    let keys = Arc::clone(&phone.keys);
+    let mut client = PhoneClient::connect(&endpoint, &phone.paired, keys, true)
         .await
         .unwrap();
     assert_eq!(client.call("status", json!({})).await.unwrap()["ok"], true);
+    let mut others = PhoneClient::connect(&endpoint, &other.paired, other.keys, true)
+        .await
+        .unwrap();
+
+    // It knows everything of a paired phone except its key.
+    let stranger = new_phone_keys();
+    let mut forged = serde_json::to_value(&phone.paired).unwrap();
+    forged["phoneId"] = json!(stranger.id().to_string());
+    let forged = serde_json::from_value(forged).unwrap();
+    let refused = PhoneClient::connect(&endpoint, &forged, stranger, false).await;
+    assert!(refused.is_err_and(|error| !matches!(error, ClientError::Revoked { .. })));
+
+    let phone_id = phone.keys.id().to_string();
+    service.revoke_phone(&phone_id).await.unwrap();
+    let told = soon(client.next_inbound()).await.unwrap();
+    assert!(matches!(told, PhoneInbound::Revoked { .. }), "{told:?}");
+    let refused = PhoneClient::connect(&endpoint, &phone.paired, phone.keys, true).await;
+    assert!(matches!(refused, Err(ClientError::Revoked { .. })));
+    // The session of another phone goes on.
+    assert_eq!(others.call("status", json!({})).await.unwrap()["ok"], true);
 }
 
 #[tokio::test]
