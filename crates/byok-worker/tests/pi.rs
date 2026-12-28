@@ -6150,6 +6150,54 @@ mod host_search {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn returned_citations_are_filtered_by_domain_and_all_disallowed_fails_closed() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        let mixed = json!({
+            "output": "filtered answer",
+            "results": [
+                {"url": "https://badrust-lang.org/spoof", "title": "Spoof"},
+                {"url": "https://blocked.rust-lang.org/no", "title": "Blocked"},
+                {"url": "https://RUST-LANG.ORG./ok", "title": "Exact"},
+                {"url": "https://doc.rust-lang.org/std", "title": "Sub"},
+            ]
+        });
+        let all_disallowed = json!({
+            "output": "only bad citations",
+            "results": [
+                {"url": "https://badrust-lang.org/spoof", "title": "Spoof"},
+                {"url": "https://sub.blocked.rust-lang.org/no", "title": "Blocked"},
+            ]
+        });
+        {
+            let mut replies = service.replies.lock().unwrap();
+            replies.push_back(Some((200, mixed.to_string())));
+            replies.push_back(Some((200, all_disallowed.to_string())));
+        }
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        let arguments = r#"{"query":"rust","count":2,"allowedDomains":["rust-lang.org"],
+            "blockedDomains":["blocked.rust-lang.org"]}"#;
+        assert_eq!(search(&mut session, arguments).await, "filtered answer");
+
+        let answer = &heard(&rig, "external_tool_response")[0]["result"];
+        let expected_sources = json!([
+            {"url": "https://rust-lang.org./ok", "title": "Exact"},
+            {"url": "https://doc.rust-lang.org/std", "title": "Sub"},
+        ]);
+        assert_eq!(answer["structuredContent"]["sources"], expected_sources);
+        assert_eq!(answer["details"]["results"], expected_sources);
+
+        let rejected = search(&mut session, arguments).await;
+        assert!(
+            rejected.contains("fast_path_domain_filter_ignored"),
+            "{rejected}"
+        );
+        assert_eq!(service.asked().len(), 2);
+        session.control.close().await.unwrap();
+        assert_eq!(runs(&rig), Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_failure_ends_the_call_and_a_filter_that_would_be_lost_sends_nothing() {
         let rig = Rig::new();
         let service = Service::start(Duration::ZERO);

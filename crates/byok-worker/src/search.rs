@@ -567,7 +567,13 @@ fn parse_fast_path_body(
     if summary.trim().is_empty() {
         return Err("fast_path_empty");
     }
-    Ok(answer(Some(&summary), results, query, secret))
+    answer(
+        Some(&summary),
+        results,
+        query,
+        secret,
+        "fast_path_domain_filter_ignored",
+    )
 }
 
 /// The answer of the CLI, which may stand in a code fence.
@@ -584,12 +590,13 @@ fn parse_cli_answer(
         .unwrap_or(text);
     let parsed: RawCliAnswer =
         serde_json::from_str(text).map_err(|_| "codex_cli_shape_mismatch")?;
-    Ok(answer(
+    answer(
         parsed.summary.as_deref(),
         parsed.results,
         query,
         secret,
-    ))
+        "codex_cli_domain_filter_ignored",
+    )
 }
 
 fn answer(
@@ -597,12 +604,13 @@ fn answer(
     results: Vec<RawCitation>,
     query: &SearchQuery,
     secret: &str,
-) -> SearchResponse {
-    let mut citations = sanitize_citations(results, secret);
+    ignored_filter_err: &'static str,
+) -> Result<SearchResponse, &'static str> {
+    let mut citations = sanitize_citations(results, query, secret, ignored_filter_err)?;
     if let Some(count) = query.count {
         citations.truncate(usize::try_from(count).unwrap_or(usize::MAX));
     }
-    SearchResponse {
+    Ok(SearchResponse {
         summary: summary.map(|text| redact_and_cap(text, secret, MAX_SUMMARY_BYTES)),
         provenance: SearchProvenance {
             channel: SearchChannelKind::DelegatedNative,
@@ -611,7 +619,7 @@ fn answer(
             degraded_reason: None,
             citations,
         },
-    }
+    })
 }
 
 /// Drops the marks `U+E200 cite … U+E201`, which only the Codex client can resolve.
@@ -629,12 +637,24 @@ fn without_citation_marks(text: &str) -> String {
     out
 }
 
-fn sanitize_citations(raw: Vec<RawCitation>, secret: &str) -> Vec<SearchCitation> {
+fn sanitize_citations(
+    raw: Vec<RawCitation>,
+    query: &SearchQuery,
+    secret: &str,
+    ignored_filter_err: &'static str,
+) -> Result<Vec<SearchCitation>, &'static str> {
     let cap = |text: &str| redact_and_cap(text, secret, MAX_TEXT_BYTES);
-    raw.into_iter()
+    let mut found_valid = false;
+    let citations: Vec<SearchCitation> = raw
+        .into_iter()
         .filter_map(|item| {
-            let url = valid_citation_url(&item.url)?;
+            let parsed = valid_citation_url(&item.url)?;
+            let url = parsed.to_string();
             if !secret.is_empty() && url.contains(secret) {
+                return None;
+            }
+            found_valid = true;
+            if !is_wanted_citation_url(&parsed, query) {
                 return None;
             }
             Some(SearchCitation {
@@ -645,10 +665,54 @@ fn sanitize_citations(raw: Vec<RawCitation>, secret: &str) -> Vec<SearchCitation
             })
         })
         .take(MAX_CITATIONS)
-        .collect()
+        .collect();
+    if citations.is_empty() && found_valid {
+        return Err(ignored_filter_err);
+    }
+    Ok(citations)
 }
 
-fn valid_citation_url(raw: &str) -> Option<String> {
+fn is_wanted_citation_url(url: &Url, query: &SearchQuery) -> bool {
+    let is_in = |domains: &[String]| domains.iter().any(|domain| is_under_domain(url, domain));
+    (query.allowed_domains.is_empty() || is_in(&query.allowed_domains))
+        && !is_in(&query.blocked_domains)
+}
+
+/// Matches `byok-device/src/search/adapter.rs` domain and optional path boundaries, plus
+/// ASCII case-folding and trailing-dot stripping on hosts.
+fn is_under_domain(url: &Url, domain: &str) -> bool {
+    let domain = domain
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.');
+    let domain = match domain.split_once("://") {
+        Some(_) => domain.to_owned(),
+        None => format!("https://{domain}"),
+    };
+    let Ok(domain) = Url::parse(&domain) else {
+        return false;
+    };
+    let (Some(host), Some(parent)) = (url.host_str(), domain.host_str()) else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let parent = parent.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || parent.is_empty() {
+        return false;
+    }
+    let path = domain.path().trim_end_matches('/');
+    let on_host = host == parent
+        || host
+            .strip_suffix(&parent)
+            .is_some_and(|rest| rest.ends_with('.'));
+    on_host
+        && url
+            .path()
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn valid_citation_url(raw: &str) -> Option<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_TEXT_BYTES || trimmed.chars().any(char::is_control)
     {
@@ -662,7 +726,7 @@ fn valid_citation_url(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(parsed.to_string())
+    Some(parsed)
 }
 
 fn redact_and_cap(text: &str, secret: &str, most: usize) -> String {
@@ -1370,7 +1434,7 @@ mod tests {
             count: Some(1),
             ..cli_query()
         };
-        let text = "```json\n{\"summary\":\"s\",\"results\":[{\"url\":\"https://a.example/\"},{\"url\":\"https://b.example/\"}]}\n```";
+        let text = "```json\n{\"summary\":\"s\",\"results\":[{\"url\":\"https://rust-lang.org/a\"},{\"url\":\"https://rust-lang.org/b\"}]}\n```";
         let response = parse_cli_answer(text, &query, "").unwrap();
         assert_eq!(response.summary.as_deref(), Some("s"));
         assert_eq!(response.provenance.citations.len(), 1);
@@ -1389,5 +1453,143 @@ mod tests {
         assert_eq!(active_cooldown_ms(dir.path(), 1_500), Some(500));
         assert_eq!(active_cooldown_ms(dir.path(), 2_000), None);
         assert_eq!(active_cooldown_ms(dir.path(), 3_000), None);
+    }
+
+    #[test]
+    fn citation_domain_filter_enforces_boundary_case_trailing_dot_and_blocked_precedence() {
+        let query = SearchQuery {
+            query: "example".into(),
+            count: Some(4),
+            allowed_domains: vec!["Example.COM.".into(), "docs.org/guide".into()],
+            blocked_domains: vec!["blocked.example.com".into()],
+            recency_days: None,
+        };
+        let urls = [
+            "https://badexample.com/",
+            "https://example.com.evil.net/",
+            "https://blocked.example.com/",
+            "https://sub.blocked.example.com/",
+            "https://docs.org/guidelines",
+            "https://EXAMPLE.COM./root",
+            "https://sub.example.com/page",
+            "https://docs.org/guide/start",
+        ];
+        let results: Vec<_> = urls.iter().map(|url| json!({ "url": url })).collect();
+        let fast = json!({ "output": "ok", "results": results }).to_string();
+        let fast_urls: Vec<_> = parse_fast_path_body(fast.as_bytes(), &query, "")
+            .unwrap()
+            .provenance
+            .citations
+            .into_iter()
+            .map(|c| c.url)
+            .collect();
+        assert_eq!(
+            fast_urls,
+            vec![
+                "https://example.com./root",
+                "https://sub.example.com/page",
+                "https://docs.org/guide/start",
+            ]
+        );
+
+        let cli = json!({ "summary": "ok", "results": results }).to_string();
+        let cli_urls: Vec<_> = parse_cli_answer(&cli, &query, "")
+            .unwrap()
+            .provenance
+            .citations
+            .into_iter()
+            .map(|c| c.url)
+            .collect();
+        assert_eq!(cli_urls, fast_urls);
+
+        // Root/dot-only domain filters must never match arbitrary hosts.
+        let dot_query = SearchQuery {
+            allowed_domains: vec![".".into()],
+            ..query.clone()
+        };
+        assert_eq!(
+            parse_fast_path_body(fast.as_bytes(), &dot_query, ""),
+            Err("fast_path_domain_filter_ignored")
+        );
+
+        // Filtering runs before MAX_CITATIONS capping and query.count truncation.
+        let mut padded: Vec<_> = (0..MAX_CITATIONS)
+            .map(|i| json!({ "url": format!("https://other.example/{i}") }))
+            .collect();
+        padded.push(json!({ "url": "https://ok.example.com/kept" }));
+        let padded_body = json!({ "output": "ok", "results": padded }).to_string();
+        let one_query = SearchQuery {
+            count: Some(1),
+            ..query.clone()
+        };
+        let kept = parse_fast_path_body(padded_body.as_bytes(), &one_query, "").unwrap();
+        assert_eq!(
+            kept.provenance.citations[0].url,
+            "https://ok.example.com/kept"
+        );
+
+        // Wildcard prefix and bare blocked-domain precedence match adapter.rs.
+        let blocked_exact = SearchQuery {
+            allowed_domains: vec!["*.example.com".into()],
+            blocked_domains: vec!["example.com".into()],
+            ..one_query
+        };
+        let only_blocked =
+            json!({ "summary": "ok", "results": [{ "url": "https://sub.example.com/" }] })
+                .to_string();
+        assert_eq!(
+            parse_cli_answer(&only_blocked, &blocked_exact, ""),
+            Err("codex_cli_domain_filter_ignored")
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_path_all_disallowed_citations_fail_closed_with_zero_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        write_auth(dir.path());
+        let body = Box::leak(
+            json!({
+                "output": "summary from disallowed sites",
+                "results": [
+                    { "url": "https://badexample.com/a", "title": "Bad" },
+                    { "url": "https://blocked.example.com/b", "title": "Blocked" }
+                ]
+            })
+            .to_string()
+            .into_boxed_str(),
+        );
+        let (url, hits) = mock_search_server(200, body, Duration::ZERO).await;
+        let mut cfg = DelegatedSearchConfig::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            true,
+        );
+        cfg.fast_path_url = url;
+        let query = SearchQuery {
+            query: "example".into(),
+            count: Some(3),
+            allowed_domains: vec!["example.com".into()],
+            blocked_domains: vec!["blocked.example.com".into()],
+            recency_days: None,
+        };
+        let cli = StubCli {
+            calls: AtomicUsize::new(0),
+            result: Err(SearchDelegateError::Unavailable("unused")),
+        };
+        let metered = StubMetered {
+            calls: AtomicUsize::new(0),
+            supports_filters: true,
+        };
+        let err = execute_delegated_search(&cfg, &query, &cli, Some(&metered))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SearchDelegateError::UpstreamError("fast_path_domain_filter_ignored")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cli.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
     }
 }
