@@ -855,7 +855,8 @@ impl Turns {
         self.bots.execute(tenant, &Call::of_host(intent), now).await
     }
 
-    /// Gives free slots to the threads that wait for them, in the order in which they wait.
+    /// On a device, serve waiting main threads before workers can fill the last slot.
+    /// Within each class the longest wait wins, including across pages.
     async fn fill_rooms(&self, now: u64, failed: &mut Vec<Trouble>) -> Result<(), StoreError> {
         let mut last_room = None;
         loop {
@@ -868,25 +869,24 @@ impl Turns {
                 let tenant = &room.row.tenant;
                 let mut last = None;
                 let mut is_used = true;
-                let mut is_full = false;
+                let mut mains = room.is_of(&Full::Device);
                 'room: loop {
-                    let page = self.bots.waiting(&room, last.as_ref(), PAGE).await?;
+                    let page = if mains {
+                        self.bots.waiting_mains(&room, last.as_ref(), PAGE).await?
+                    } else {
+                        self.bots.waiting(&room, last.as_ref(), PAGE).await?
+                    };
                     last = page.last().cloned();
                     if last.is_none() {
+                        if mains {
+                            mains = false;
+                            continue;
+                        }
                         break;
                     }
                     for (_, thread) in page {
-                        // One place is kept for main threads.
-                        if is_full && !self.is_main(tenant, &thread).await? {
-                            continue;
-                        }
                         match self.start(tenant, &thread, now).await {
-                            Ok(Waits::For(full)) if room.is_of(&full) => {
-                                if is_full {
-                                    break 'room;
-                                }
-                                is_full = true;
-                            }
+                            Ok(Waits::For(full)) if room.is_of(&full) => break 'room,
                             // Who waits for something else says nothing about the others here.
                             Ok(Waits::For(_) | Waits::ForDevice | Waits::No) => {}
                             Err(error) => {
@@ -1034,11 +1034,6 @@ impl Turns {
             self.start(tenant, &thread, now).await?;
         }
         Ok(())
-    }
-
-    async fn is_main(&self, tenant: &TenantId, thread: &ThreadId) -> Result<bool, StoreError> {
-        let thread = self.bots.thread(tenant, thread).await?;
-        Ok(thread.is_some_and(|thread| thread.is_main()))
     }
 
     /// Starts the next turn of a thread, or lets it wait or blocks it.

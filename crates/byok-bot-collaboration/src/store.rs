@@ -808,6 +808,16 @@ impl Bots {
         self.threads(&freed.row.tenant, of, after, limit).await
     }
 
+    pub(crate) async fn waiting_mains(
+        &self,
+        freed: &Freed,
+        after: Option<&(u64, ThreadId)>,
+        limit: u32,
+    ) -> Result<Vec<(u64, ThreadId)>, StoreError> {
+        let of = (rows::WAITS_MAIN, freed.row.key.as_str());
+        self.threads(&freed.row.tenant, of, after, limit).await
+    }
+
     /// Notes that a [`Self::start`] of the waiting threads was tried, up to one that still waits
     /// for this. A slot that came free since then is not forgotten.
     pub async fn used(&self, freed: &Freed) -> Result<(), StoreError> {
