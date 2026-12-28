@@ -669,8 +669,10 @@ impl SearchPoolTools {
                 .or_else(|| target.provider.default_endpoint())
                 .unwrap_or_default();
             if let Err(err) = check_url(endpoint, true) {
-                last_error = err.to_string();
-                continue;
+                return Err(redact_secrets(
+                    &err.to_string(),
+                    self.resolved.keys.secrets(),
+                ));
             }
             match execute_tool_target(
                 &self.client,
@@ -684,8 +686,11 @@ impl SearchPoolTools {
             .await
             {
                 Ok(response) => return Ok(response),
-                Err(err) => {
+                Err(TargetFailure::TryNextProvider(err)) => {
                     last_error = redact_secrets(&err, self.resolved.keys.secrets());
+                }
+                Err(TargetFailure::FailClosed(err)) => {
+                    return Err(redact_secrets(&err, self.resolved.keys.secrets()));
                 }
             }
         }
@@ -797,6 +802,11 @@ fn tool_backend(search: &WebSearch) -> Option<&SearchToolBackend> {
     }
 }
 
+enum TargetFailure {
+    TryNextProvider(String),
+    FailClosed(String),
+}
+
 async fn execute_tool_target(
     client: &Client,
     target: &SearchToolTarget,
@@ -805,7 +815,7 @@ async fn execute_tool_target(
     query: &SearchQuery,
     count: u32,
     cost: SearchCostClass,
-) -> std::result::Result<SearchResponse, String> {
+) -> std::result::Result<SearchResponse, TargetFailure> {
     let provider = target.provider;
     let mut seen = BTreeSet::new();
     let mut candidates = keys
@@ -819,34 +829,51 @@ async fn execute_tool_target(
         .peekable();
     // A keyless target still runs once. Only an explicit capacity refusal tries a second key.
     let response = loop {
-        let request =
-            adapter::request(client, provider, endpoint, candidates.next(), query, count)?;
+        let request = adapter::request(client, provider, endpoint, candidates.next(), query, count)
+            .map_err(|error| match error {
+                adapter::RequestError::UnsupportedFilter(msg) => {
+                    TargetFailure::TryNextProvider(msg)
+                }
+                adapter::RequestError::InvalidQuery(msg) => TargetFailure::FailClosed(msg),
+            })?;
         let response = request
             .send()
             .await
-            .map_err(|_| "search provider request failed".to_owned())?;
+            .map_err(|_| TargetFailure::FailClosed("search provider request failed".to_owned()))?;
         let status = response.status();
         if status.is_success() {
             break response;
         }
-        if !matches!(
+        if matches!(
             status,
             reqwest::StatusCode::PAYMENT_REQUIRED | reqwest::StatusCode::TOO_MANY_REQUESTS
-        ) || candidates.peek().is_none()
-        {
-            return Err(format!("search provider returned HTTP {}", status.as_u16()));
+        ) {
+            if candidates.peek().is_some() {
+                continue;
+            }
+            return Err(TargetFailure::TryNextProvider(format!(
+                "search provider returned HTTP {}",
+                status.as_u16()
+            )));
         }
+        return Err(TargetFailure::FailClosed(format!(
+            "search provider returned HTTP {}",
+            status.as_u16()
+        )));
     };
     let body = response
         .bytes()
         .await
-        .map_err(|_| "failed to read search response".to_owned())?;
+        .map_err(|_| TargetFailure::FailClosed("failed to read search response".to_owned()))?;
     if body.len() > 1024 * 1024 {
-        return Err("search response exceeded 1 MiB limit".into());
+        return Err(TargetFailure::FailClosed(
+            "search response exceeded 1 MiB limit".into(),
+        ));
     }
     let parsed: Value = serde_json::from_slice(&body)
-        .map_err(|_| "invalid JSON from search provider".to_owned())?;
-    let citations = adapter::citations(provider, &parsed, query, count, keys)?;
+        .map_err(|_| TargetFailure::FailClosed("invalid JSON from search provider".to_owned()))?;
+    let citations = adapter::citations(provider, &parsed, query, count, keys)
+        .map_err(TargetFailure::FailClosed)?;
     Ok(SearchResponse {
         summary: parsed["answer"]
             .as_str()

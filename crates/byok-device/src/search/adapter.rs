@@ -15,6 +15,15 @@ use url::Url;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Why a provider request could not be built before sending anything over HTTP.
+#[derive(Debug)]
+pub(super) enum RequestError {
+    /// Invalid user/query input or clock range; fail closed instead of trying another provider.
+    InvalidQuery(String),
+    /// Filter unsupported by this provider; the pool may advance to another provider without sending.
+    UnsupportedFilter(String),
+}
+
 /// One query for one service.
 pub(super) fn request(
     client: &Client,
@@ -23,16 +32,22 @@ pub(super) fn request(
     key: Option<&str>,
     query: &SearchQuery,
     count: u32,
-) -> Result<RequestBuilder, String> {
+) -> Result<RequestBuilder, RequestError> {
     let (allowed, blocked) = (&query.allowed_domains, &query.blocked_domains);
     if allowed
         .iter()
         .chain(blocked)
         .any(|domain| !is_plain(domain))
     {
-        return Err("a domain filter is not a domain".into());
+        return Err(RequestError::InvalidQuery(
+            "a domain filter is not a domain".into(),
+        ));
     }
-    let since = query.recency_days.map(since).transpose()?;
+    let since = query
+        .recency_days
+        .map(since)
+        .transpose()
+        .map_err(RequestError::InvalidQuery)?;
     let post = |body: &Value| {
         let request = client.post(endpoint);
         request
@@ -139,9 +154,9 @@ pub(super) fn request(
                 Some(30) => pairs.push(("time_range", "month".into())),
                 Some(365) => pairs.push(("time_range", "year".into())),
                 Some(_) => {
-                    return Err(
+                    return Err(RequestError::UnsupportedFilter(
                         "this search provider takes only 1, 30 or 365 days of recency".into(),
-                    );
+                    ));
                 }
             }
             client.get(endpoint).query(&pairs)

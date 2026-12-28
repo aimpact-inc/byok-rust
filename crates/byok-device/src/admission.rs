@@ -2,7 +2,7 @@
 
 use crate::blobs::{BlobError, Download};
 use crate::executions::{Declined, Refusal, Work, prepared_tool_surface};
-use crate::gateway::Grant;
+use crate::gateway::{GatePermission, Grant, Permission};
 use crate::images::Images;
 use crate::preparations::{Preparations, check_prepared_target};
 use crate::runtimes::Runtimes;
@@ -13,7 +13,7 @@ use crate::workspaces::{Admission, HomeUse, Place};
 use async_trait::async_trait;
 use byok_kernel::AttemptId;
 use byok_kernel::device::Offer;
-use byok_runtime::{FileRoot, McpServer, Skill, pipe};
+use byok_runtime::{FileRoot, McpServer, Skill, ToolGate, pipe};
 use byok_wire::v9::common::{AgentRef, BlobRef, SkillId, ToolsetId};
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, Instruction};
@@ -39,6 +39,7 @@ pub struct TaskAdmission {
     consent: watch::Receiver<bool>,
     skills: Option<Skills>,
     preparations: Option<Arc<Preparations>>,
+    search_gate: Option<Arc<dyn ToolGate>>,
 }
 
 impl TaskAdmission {
@@ -62,7 +63,15 @@ impl TaskAdmission {
             consent: watch::channel(false).1,
             skills: None,
             preparations: None,
+            search_gate: None,
         }
+    }
+
+    /// Sets the [`ToolGate`] that checks product-path `byok_web_search` calls before any HTTP
+    /// request is sent. Useful when `host_approves` is `false` for CLI runtimes.
+    pub fn with_search_gate(mut self, gate: Arc<dyn ToolGate>) -> Self {
+        self.search_gate = Some(gate);
+        self
     }
 
     /// Enables pre-claim verification and atomic pinning of prepared offers (`ADR-0015`).
@@ -409,7 +418,11 @@ impl Admission for TaskAdmission {
         // a search service allows its use, so a search that costs money needs no other consent
         // (ADR-0024 §3.2).
         let (right, grant) = Grant::new();
-        let permission = Arc::new(WhileTaskRuns(grant));
+        let has_search_gate = self.search_gate.is_some();
+        let permission: Arc<dyn Permission> = match &self.search_gate {
+            Some(gate) => Arc::new(GatePermission::with_grant(gate.clone(), grant)),
+            None => Arc::new(WhileTaskRuns(grant)),
+        };
         let search = self
             .runtimes
             .search_tool(chosen.runtime.descriptor(), true, Some(permission))
@@ -423,7 +436,12 @@ impl Admission for TaskAdmission {
             .await
             .map_err(Declined::Unable)?;
         if let Some(search) = search {
-            tools = Some(TaskTools::with_search(tools, search, right));
+            tools = Some(TaskTools::with_search(
+                tools,
+                search,
+                right,
+                has_search_gate,
+            ));
         }
         Ok(Work {
             runtime,

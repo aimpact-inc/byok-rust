@@ -371,6 +371,17 @@ impl fmt::Debug for Executions {
     }
 }
 
+async fn authorize_gateway_tool(at: &At, call: &ToolCall) -> Verdict {
+    let tools = lock(&at.shared.parts)
+        .active
+        .get(&at.attempt)
+        .and_then(|active| active.tools.upgrade());
+    let Some(tools) = tools else {
+        return execution_ended();
+    };
+    tools.request(call, Caller::ProductMcp).await
+}
+
 impl Executions {
     /// Reads this installation's toolset results for a live attempt. The index starts
     /// when the worker is requested and is removed on revocation. Nothing is journaled.

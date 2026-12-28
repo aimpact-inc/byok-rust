@@ -791,6 +791,7 @@ impl Toolsets {
             stdio: stdio_tools,
             remote: remote_tools,
             search: None,
+            search_has_gate: false,
             right: TaskRight {
                 _grant: holder,
                 _search: None,
@@ -818,6 +819,7 @@ pub struct TaskTools {
     pub remote: Vec<Arc<RemoteTaskTools>>,
     /// Of the user of this device. No offer asks for it.
     pub(crate) search: Option<Arc<SearchPoolTools>>,
+    pub(crate) search_has_gate: bool,
     pub right: TaskRight,
 }
 
@@ -827,12 +829,14 @@ impl TaskTools {
         tools: Option<Self>,
         search: Arc<SearchPoolTools>,
         right: GrantHolder,
+        has_search_gate: bool,
     ) -> Self {
         let mut tools = tools.unwrap_or_else(|| Self {
             tools: Vec::new(),
             stdio: Vec::new(),
             remote: Vec::new(),
             search: None,
+            search_has_gate: false,
             right: TaskRight {
                 _grant: Grant::new().0,
                 _search: None,
@@ -840,6 +844,7 @@ impl TaskTools {
             },
         });
         tools.search = Some(search);
+        tools.search_has_gate = has_search_gate;
         tools.right._search = Some(right);
         tools
     }

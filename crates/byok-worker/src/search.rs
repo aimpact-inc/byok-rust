@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{sleep, timeout};
 use url::Url;
@@ -99,7 +100,36 @@ impl std::fmt::Display for SearchDelegateError {
     }
 }
 
+impl SearchDelegateError {
+    /// Bounded static error code safe to project into telemetry and tool-end events.
+    pub(crate) fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidQuery(reason)
+            | Self::CapabilityUnsupported(reason)
+            | Self::ParameterRejected(reason)
+            | Self::AuthDenied(reason)
+            | Self::UpstreamError(reason)
+            | Self::Unavailable(reason) => reason,
+            Self::Disabled => "disabled",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::CallLimitReached => "call_limit_reached",
+        }
+    }
+}
+
 impl std::error::Error for SearchDelegateError {}
+
+/// Telemetry projected into `Event::ToolEnded.output.result.details.hostSearch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DelegatedSearchObservation {
+    pub sent_count: usize,
+    pub channel: Option<SearchChannelKind>,
+    pub extra_fee_possible: Option<bool>,
+    pub degraded_from: Option<SearchChannelKind>,
+    pub degraded_reason: Option<String>,
+    pub citations: Vec<SearchCitation>,
+    pub error: Option<String>,
+}
 
 /// Configuration for one Channel 2 delegated search call.
 #[derive(Clone, Debug)]
@@ -341,41 +371,92 @@ fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>, fallback: Dur
 
 /// Executes Channel 2 search with single-flight `CODEX_HOME` locking, strict ADR-0024 §3.2 failure
 /// handling, persisted `429` cooldowns, and capability-gated fallbacks.
+#[cfg(test)]
 pub(crate) async fn execute_delegated_search(
     cfg: &DelegatedSearchConfig,
     query: &SearchQuery,
     cli: &dyn CliFallback,
     metered: Option<&dyn MeteredFallback>,
 ) -> Result<SearchResponse, SearchDelegateError> {
-    query
-        .validate()
-        .map_err(SearchDelegateError::InvalidQuery)?;
+    let sent = AtomicUsize::new(0);
+    execute_delegated_search_observed(cfg, query, cli, metered, &sent)
+        .await
+        .0
+}
+
+/// Same as [`execute_delegated_search`], returning a [`DelegatedSearchObservation`] and updating
+/// `sent` as each outbound attempt begins so cancellation still reflects requests actually started.
+pub(crate) async fn execute_delegated_search_observed(
+    cfg: &DelegatedSearchConfig,
+    query: &SearchQuery,
+    cli: &dyn CliFallback,
+    metered: Option<&dyn MeteredFallback>,
+    sent: &AtomicUsize,
+) -> (
+    Result<SearchResponse, SearchDelegateError>,
+    DelegatedSearchObservation,
+) {
+    let fail = |error: SearchDelegateError, sent_count: usize| {
+        let obs = DelegatedSearchObservation {
+            sent_count,
+            channel: None,
+            extra_fee_possible: None,
+            degraded_from: None,
+            degraded_reason: None,
+            citations: Vec::new(),
+            error: Some(error.error_code().to_owned()),
+        };
+        (Err(error), obs)
+    };
+    let succeed = |response: SearchResponse, sent_count: usize| {
+        let obs = DelegatedSearchObservation {
+            sent_count,
+            channel: Some(response.provenance.channel),
+            extra_fee_possible: Some(response.provenance.extra_fee_possible),
+            degraded_from: response.provenance.degraded_from,
+            degraded_reason: response.provenance.degraded_reason.clone(),
+            citations: response.provenance.citations.clone(),
+            error: None,
+        };
+        (Ok(response), obs)
+    };
+    if let Err(reason) = query.validate() {
+        return fail(SearchDelegateError::InvalidQuery(reason), 0);
+    }
     if !cfg.allow_delegated_native {
-        return Err(SearchDelegateError::Disabled);
+        return fail(SearchDelegateError::Disabled, 0);
     }
 
     let mut calls_used = 0usize;
     let fast_result = {
-        let _lock = lock_home(&cfg.codex_home).await?;
-        fast_path_search(cfg, query, &mut calls_used).await
+        let _lock = match lock_home(&cfg.codex_home).await {
+            Ok(lock) => lock,
+            Err(error) => return fail(error, 0),
+        };
+        fast_path_search(cfg, query, &mut calls_used, sent).await
     };
     let degraded_reason = match fast_result {
-        Ok(response) => return Ok(response),
+        Ok(response) => return succeed(response, calls_used),
         Err(SearchDelegateError::CapabilityUnsupported(reason)) => reason,
-        Err(other) => return Err(other),
+        Err(other) => return fail(other, calls_used),
     };
 
     if !cli_supports_query(query) {
-        return Err(SearchDelegateError::CapabilityUnsupported(
-            "cli_filters_unsupported",
-        ));
+        return fail(
+            SearchDelegateError::CapabilityUnsupported("cli_filters_unsupported"),
+            calls_used,
+        );
     }
     if calls_used >= cfg.max_calls {
-        return Err(SearchDelegateError::CallLimitReached);
+        return fail(SearchDelegateError::CallLimitReached, calls_used);
     }
     calls_used += 1;
+    sent.store(calls_used, Ordering::SeqCst);
     let cli_result = {
-        let _lock = lock_home(&cfg.codex_home).await?;
+        let _lock = match lock_home(&cfg.codex_home).await {
+            Ok(lock) => lock,
+            Err(error) => return fail(error, calls_used - 1),
+        };
         cli.search(
             &cfg.codex_home,
             &cfg.cwd,
@@ -390,30 +471,43 @@ pub(crate) async fn execute_delegated_search(
             response.provenance.degraded_from = Some(SearchChannelKind::DelegatedNative);
             response.provenance.degraded_reason = Some(degraded_reason.to_owned());
             response.provenance.extra_fee_possible = false;
-            Ok(response)
+            succeed(response, calls_used)
         }
         Err(SearchDelegateError::CapabilityUnsupported(cli_reason)) => {
             if !cfg.allow_extra_fee {
-                return Err(SearchDelegateError::CapabilityUnsupported(cli_reason));
+                return fail(
+                    SearchDelegateError::CapabilityUnsupported(cli_reason),
+                    calls_used,
+                );
             }
             if calls_used >= cfg.max_calls {
-                return Err(SearchDelegateError::CallLimitReached);
+                return fail(SearchDelegateError::CallLimitReached, calls_used);
             }
             let Some(metered) = metered else {
-                return Err(SearchDelegateError::Unavailable("metered_fallback_missing"));
+                return fail(
+                    SearchDelegateError::Unavailable("metered_fallback_missing"),
+                    calls_used,
+                );
             };
             if !metered.supports_query(query) {
-                return Err(SearchDelegateError::CapabilityUnsupported(
-                    "metered_filters_unsupported",
-                ));
+                return fail(
+                    SearchDelegateError::CapabilityUnsupported("metered_filters_unsupported"),
+                    calls_used,
+                );
             }
-            let mut response = metered.search(query).await?;
-            response.provenance.degraded_from = Some(SearchChannelKind::DelegatedNative);
-            response.provenance.degraded_reason = Some(cli_reason.to_owned());
-            response.provenance.extra_fee_possible = true;
-            Ok(response)
+            calls_used += 1;
+            sent.store(calls_used, Ordering::SeqCst);
+            match metered.search(query).await {
+                Ok(mut response) => {
+                    response.provenance.degraded_from = Some(SearchChannelKind::DelegatedNative);
+                    response.provenance.degraded_reason = Some(cli_reason.to_owned());
+                    response.provenance.extra_fee_possible = true;
+                    succeed(response, calls_used)
+                }
+                Err(error) => fail(error, calls_used),
+            }
         }
-        Err(other) => Err(other),
+        Err(other) => fail(other, calls_used),
     }
 }
 
@@ -421,6 +515,7 @@ async fn fast_path_search(
     cfg: &DelegatedSearchConfig,
     query: &SearchQuery,
     calls_used: &mut usize,
+    sent: &AtomicUsize,
 ) -> Result<SearchResponse, SearchDelegateError> {
     if !cfg.fast_path_enabled || cfg.fast_path_url.trim().is_empty() {
         return Err(SearchDelegateError::CapabilityUnsupported(
@@ -454,6 +549,7 @@ async fn fast_path_search(
         return Err(SearchDelegateError::CallLimitReached);
     }
     *calls_used += 1;
+    sent.store(*calls_used, Ordering::SeqCst);
     let auth_header = Zeroizing::new(format!("Bearer {}", auth.access_token.as_str()));
     let mut request = client
         .post(endpoint)
