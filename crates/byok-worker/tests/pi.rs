@@ -1672,8 +1672,10 @@ mod with_a_fake {
             .lines()
             .rev()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find_map(|mut frame| {
-                (frame["type"] == "external_tool_response").then(|| frame["result"].take())
+            .find(|frame| frame["type"] == "external_tool_response")
+            .map(|mut frame| {
+                assert!(frame["error"].is_null(), "{}", frame["error"]);
+                frame["result"].take()
             })
             .unwrap()
     }
