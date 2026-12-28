@@ -6,7 +6,7 @@
 use byok_runtime::Provider;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -61,8 +61,9 @@ impl Model {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let shared = served.clone();
-                // The client may close the connection at any time.
-                std::thread::spawn(move || drop(serve(stream, &shared)));
+                std::thread::spawn(move || {
+                    to_the_end(stream, |stream| serve(stream, &shared));
+                });
             }
         });
         Self { port, shared }
@@ -87,6 +88,17 @@ impl Model {
     pub fn received(&self) -> Vec<String> {
         self.shared.received.lock().unwrap().clone()
     }
+}
+
+/// Lets the client read all of the answer. Windows can reset a connection that is closed right after a
+/// large one, and then the client loses the rest. The client may close it at any time.
+pub fn to_the_end(stream: TcpStream, serve: impl FnOnce(TcpStream) -> io::Result<()>) {
+    let Ok(mut rest) = stream.try_clone() else {
+        return;
+    };
+    drop(serve(stream));
+    drop(rest.shutdown(Shutdown::Write));
+    drop(io::copy(&mut rest, &mut io::sink()));
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {

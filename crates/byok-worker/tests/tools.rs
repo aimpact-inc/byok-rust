@@ -8,6 +8,7 @@ use byok_runtime::{FileRoot, McpServer, ProviderKey};
 use byok_worker::tools::{Answer, Tools, definitions};
 use serde_json::{Value, json};
 use stage::Stage;
+use std::cell::OnceCell;
 use std::fs;
 use std::future::{Future, pending};
 use std::io::Write;
@@ -832,16 +833,19 @@ async fn endless_output_does_not_hold_up_the_end() {
     let command = "yes & \
         (while kill -0 $$; do sleep 0.01; done; touch exited) >/dev/null 2>&1 & \
         until [ -e exit ]; do sleep 0.01; done; exit 5";
+    // The tool can see it later than the other process, and nothing shows when it has.
+    let seen = OnceCell::new();
     let has_exited = || {
         if scene.stage.path("scratch").join("pi-bash-1.log").exists() {
             fs::write(scene.path("exit"), "").unwrap();
         }
         scene.path("exited").exists()
+            && seen.get_or_init(Instant::now).elapsed() > Duration::from_millis(500)
     };
     let text = scene.out_of_time(command, has_exited).await;
     let (_, end) = text
         .split_once("Command timed out after 3 seconds. ")
-        .unwrap();
+        .unwrap_or_else(|| panic!("{text}"));
     assert!(
         end.starts_with("The shell exited with code 5 after "),
         "{end}"

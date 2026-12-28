@@ -1,6 +1,6 @@
 # ADR-0025 分层记忆单一权威、无向量检索索引与安全 Sleep 整理
 
-状态：已批准（owner，2026-12-26），代码已合入。检索（§3.2、§3.4）已接入 `memory_recall`，去重、整理预览和回滚（§3.5、§3.6）尚未接入运行时。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`。
+状态：已批准（owner，2026-12-26），代码已合入。检索（§3.2、§3.4）已接入 `memory_recall`，夜间整理只读记忆并保存报告（§3.6，owner 于 2026-12-28 批准）。来源核验、确认、去重、结构化计划、应用和回滚（§3.3、§3.5、§3.6）尚未接入运行时。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`。
 
 遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向与 [ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0012](0012-placement-of-remaining-features.md)、[ADR-0020](0020-chief-outbox-routing-and-memory.md)、[ADR-0021](0021-unified-outbox-and-working-state.md)。
 
@@ -136,6 +136,8 @@ pub enum MemoryScope {
 
 ### 3.6 基于既有 `dream.rs` 的渐进演进、预览与回滚
 
+**现在的做法（owner，2026-12-28）。** 整理回合只能读记忆：offer 固定是 `AgentMemory::Read`，设备不给它 `memory_save`。它的回复是一份报告，存进这一晚的行，由 `DreamRecord::report` 读出，没有人应用。所以在第 3、4 条接上之前，夜里不整理任何内容，逐字节相同的重复项也不合并。第 2 条的规则约束的是报告里提议什么。
+
 先观察既有 PR #299 与 `crates/byok-bot-collaboration/src/dream.rs` 的实际使用效果，在此基础上做增量强化，不推翻重来：
 
 1. **保留现有调度与安全基座**：继续沿用 `rules/dream.rs:3` 默认关闭（`Dream::off`）、每个本地日历夜最多触发一次、`Source::Dream`（`rules/turn.rs:30-32`）不推渠道、不问询用户、不开新线程/Routine、独立新会话运行。
@@ -158,7 +160,7 @@ pub enum MemoryScope {
 | --- | --- |
 | `byok-device` | `MEMORY.md` / `notes/*` 唯一文件权威（`memory.rs`、`8 KiB` 常驻上限）；可重建词法/CJK 双字检索索引（缓存目录与 `notes/` 分离）；本地整理快照与 CAS 回滚 |
 | `byok-bot-collaboration`（`wasm = true`） | `MemoryOriginAnchor` 与 `VerifiedOrigin` 来源核验纯规则（识别真实 `Source::Owner` 与非引用段）；`MemoryScope` 分区与逐字节精确去重规则；既有 `dream.rs` / `rules/dream.rs` 收紧提示与 `ConsolidationPlan` 契约 |
-| `byok-kernel` / `byok-store` / `byok-host` | 不变；不把设备文件记忆复制进 Host DB |
+| `byok-kernel` / `byok-store` / `byok-host` | 不变；不把设备文件记忆复制进 Host DB。例外是整理报告里引用的原文（§3.6）：它是那一晚的记录，不能当记忆编辑，也不会同步回设备 |
 
 ## 5. 测试要求
 
