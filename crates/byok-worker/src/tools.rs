@@ -6,8 +6,8 @@
 //! - While the user lets the agents [work without asking](Launch::without_asking), they have the rights
 //!   of the user, on every path.
 //! - Otherwise nobody answers a question, so `bash` is refused, and `edit` and `write` stay in the
-//!   working directory. No command passes: to tell the harmless ones would mean to judge the text of a
-//!   shell command, and no sandbox would catch a wrong guess.
+//!   working directory, outside `.git` and `.agents` there. No command passes: to tell the harmless
+//!   ones would mean to judge the text of a shell command, and no sandbox would catch a wrong guess.
 //! - With a [`ToolGate`](byok_runtime::ToolGate) the Host decides about each call instead.
 //!
 //! A task that names a [scope](Launch::file_scope) keeps all the file tools inside it.
