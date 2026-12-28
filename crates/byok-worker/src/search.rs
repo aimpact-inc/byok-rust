@@ -1046,7 +1046,7 @@ mod tests {
                 SearchDelegateError::UpstreamError("fast_path_timeout"),
             ),
         ] {
-            let (url, _) = mock_search_server(status, body, delay).await;
+            let (url, hits) = mock_search_server(status, body, delay).await;
             let mut cfg = DelegatedSearchConfig::new(
                 dir.path().to_path_buf(),
                 dir.path().to_path_buf(),
@@ -1076,6 +1076,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err, expected, "status={status}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{expected:?}");
             assert_eq!(cli.calls.load(Ordering::SeqCst), 0);
             assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
         }

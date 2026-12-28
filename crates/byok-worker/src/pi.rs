@@ -940,12 +940,27 @@ impl Runtime for Pi {
                 .map(|(_, value)| PathBuf::from(value))
                 .filter(|path| path.is_absolute())
             {
-                tools = tools.with_host_search(crate::search::DelegatedSearchConfig::new(
+                let search = crate::search::DelegatedSearchConfig::new(
                     codex_home,
                     start.cwd.clone(),
                     true,
                     false,
-                ));
+                );
+                #[cfg(feature = "testing")]
+                let search = {
+                    let mut search = search;
+                    if matches!(pin, Pin::Unpinned) {
+                        // A test that names neither reaches nobody and starts no real Codex.
+                        let named = |name| start.env.get(std::ffi::OsStr::new(name));
+                        let url = named("BYOK_TEST_SEARCH_URL").and_then(|url| url.to_str());
+                        search.fast_path_url = url.unwrap_or("http://127.0.0.1:9/").to_owned();
+                        let codex = named("BYOK_TEST_SEARCH_CODEX").map(PathBuf::from);
+                        search.codex_executable =
+                            Some(codex.unwrap_or_else(|| start.scratch.join("no-codex")));
+                    }
+                    search
+                };
+                tools = tools.with_host_search(search);
             }
             let (session, directory) = directory(&start)?;
             let skills = crate::skills::for_pi(&start)?;
