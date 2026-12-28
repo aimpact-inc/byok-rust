@@ -24,6 +24,7 @@ mod store;
 use super::mcp::{HANDSHAKE_CAP, MAX_PAGES, MAX_TOOLS, format_call_result};
 use super::{Grant, GrantHolder, Limits, Listed, Permission, Tools};
 use async_trait::async_trait;
+use byok_kernel::AttemptId;
 use byok_runtime::ToolCall;
 use oauth::OAuthRuntime;
 pub use oauth::{OAuthAuthorizationRequest, OAuthLoginOptions, OAuthOpener};
@@ -63,6 +64,8 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 /// What the user is asked to approve before calling a non-allowlisted remote MCP tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteToolRequest {
+    /// The task that owns the toolset. Standalone gateway sessions have no attempt.
+    pub attempt: Option<AttemptId>,
     /// Logical MCP server name (`<server>` in `mcp__<server>__<tool>`).
     pub server: String,
     /// Canonical URL of the remote `streamable-http` MCP server.
@@ -99,6 +102,7 @@ pub trait RemoteApprover: Send + Sync {
 /// connected [`RemoteServer`].
 #[derive(Clone)]
 pub struct RemotePermission {
+    attempt: Option<AttemptId>,
     store: RemoteMcpStore,
     server: Arc<RemoteServer>,
     approver: Option<Arc<dyn RemoteApprover>>,
@@ -122,15 +126,7 @@ impl RemotePermission {
         approver: Option<Arc<dyn RemoteApprover>>,
     ) -> (GrantHolder, Self) {
         let (holder, grant) = Grant::new();
-        (
-            holder,
-            Self {
-                store,
-                server,
-                approver,
-                grant,
-            },
-        )
+        (holder, Self::with_grant(store, server, approver, grant))
     }
 
     /// Creates a `RemotePermission` whose grants end when the caller's existing [`Grant`] ends.
@@ -141,11 +137,17 @@ impl RemotePermission {
         grant: Grant,
     ) -> Self {
         Self {
+            attempt: None,
             store,
             server,
             approver,
             grant,
         }
+    }
+
+    pub(crate) fn for_attempt(mut self, attempt: &AttemptId) -> Self {
+        self.attempt = Some(attempt.clone());
+        self
     }
 }
 
@@ -183,6 +185,7 @@ impl Permission for RemotePermission {
             ));
         };
         let request = RemoteToolRequest {
+            attempt: self.attempt.clone(),
             server: self.server.name().to_owned(),
             server_url: self.server.url().to_owned(),
             tool: tool.to_owned(),
@@ -280,6 +283,8 @@ impl AuthProvider {
     }
 }
 
+type ServerInfoCheck = dyn Fn(Option<&str>) -> bool + Send + Sync;
+
 /// One connected remote `streamable-http` MCP server exposed to the loopback gateway as [`Tools`].
 pub struct RemoteServer {
     name: String,
@@ -316,6 +321,15 @@ impl RemoteServer {
         secret: Option<RemoteSecret>,
         limits: Limits,
     ) -> Result<Arc<Self>, RemoteError> {
+        Self::connect_static(spec, secret, limits, None).await
+    }
+
+    async fn connect_static(
+        spec: RemoteSpec,
+        secret: Option<RemoteSecret>,
+        limits: Limits,
+        check: Option<&ServerInfoCheck>,
+    ) -> Result<Arc<Self>, RemoteError> {
         let validated = validate_spec(&spec)?;
         let auth_header = match (&validated.auth, secret) {
             (RemoteAuth::None, None) => None,
@@ -333,13 +347,15 @@ impl RemoteServer {
                 ));
             }
         };
-        Self::connect_with_provider(validated, AuthProvider::Static(auth_header), limits).await
+        Self::connect_with_provider(validated, AuthProvider::Static(auth_header), limits, check)
+            .await
     }
 
     async fn connect_oauth(
         spec: RemoteSpec,
         oauth: Arc<OAuthRuntime>,
         limits: Limits,
+        check: Option<&ServerInfoCheck>,
     ) -> Result<Arc<Self>, RemoteError> {
         let validated = validate_spec(&spec)?;
         if !matches!(validated.auth, RemoteAuth::OAuth { .. }) {
@@ -347,13 +363,14 @@ impl RemoteServer {
                 "connect_oauth requires RemoteAuth::OAuth".into(),
             ));
         }
-        Self::connect_with_provider(validated, AuthProvider::OAuth(oauth), limits).await
+        Self::connect_with_provider(validated, AuthProvider::OAuth(oauth), limits, check).await
     }
 
     async fn connect_with_provider(
         validated: store::ValidatedSpec,
         auth: AuthProvider,
         limits: Limits,
+        check: Option<&ServerInfoCheck>,
     ) -> Result<Arc<Self>, RemoteError> {
         let mut builder = reqwest::Client::builder().redirect(Policy::none());
         if validated.is_loopback {
@@ -385,7 +402,7 @@ impl RemoteServer {
         };
 
         let deadline = limits.time.min(HANDSHAKE_CAP);
-        let handshake_result = timeout(deadline, server.handshake()).await;
+        let handshake_result = timeout(deadline, server.handshake(check)).await;
         let discovered = match handshake_result {
             Ok(Ok(listed)) => listed,
             Ok(Err(error)) => {
@@ -476,7 +493,7 @@ impl RemoteServer {
         lock(&self.state).closed_reason.clone()
     }
 
-    async fn handshake(&self) -> Result<Listed, RemoteError> {
+    async fn handshake(&self, check: Option<&ServerInfoCheck>) -> Result<Listed, RemoteError> {
         let init_params = json!({
             "protocolVersion": PROTOCOLS[0],
             "capabilities": {},
@@ -518,6 +535,15 @@ impl RemoteServer {
             let mut state = lock(&self.state);
             state.protocol_version = version.to_owned();
             state.session_id = session_id.clone();
+        }
+        if let Some(accept) = check
+            && !accept(
+                init_result
+                    .pointer("/serverInfo/name")
+                    .and_then(Value::as_str),
+            )
+        {
+            return Err(RemoteError::ServerRejected);
         }
 
         self.post_notification(

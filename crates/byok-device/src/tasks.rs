@@ -126,7 +126,7 @@ const INTERRUPTED: &str = "daemon_interrupted";
 const AROUND_MESSAGE: usize = 64;
 
 /// How much of a tool call a person sees who has to approve it.
-const MOST_SUMMARY_BYTES: usize = 4096;
+pub(crate) const MOST_SUMMARY_BYTES: usize = 4096;
 
 /// What the Host may ask of a task that `runtime` runs on this device, for a claim and for a hello.
 /// The Host steers only a task whose claim says that it can. See

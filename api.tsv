@@ -2794,6 +2794,7 @@ byok-device	byok_device::executions::Executions::offer	method	offer	pub async fn
 byok-device	byok_device::executions::Executions::open	method	open	pub async fn byok_device::executions::Executions::open(byok_device::home::Homes, alloc::sync::Arc<dyn byok_store::journal::Journal>, alloc::sync::Arc<dyn byok_device::executions::Workspaces>, alloc::sync::Arc<dyn byok_device::executions::Outbox>) -> core::result::Result<Self, byok_store::StoreError>	all	-
 byok-device	byok_device::executions::Executions::report_answered	method	report_answered	pub fn byok_device::executions::Executions::report_answered(&self, &byok_kernel::ids::AttemptId)	all	-
 byok-device	byok_device::executions::Executions::report_too_early	method	report_too_early	pub fn byok_device::executions::Executions::report_too_early(&self, &byok_kernel::ids::AttemptId)	all	-
+byok-device	byok_device::executions::Executions::request_mcp_approval	method	request_mcp_approval	pub async fn byok_device::executions::Executions::request_mcp_approval(&self, &byok_kernel::ids::AttemptId, &str) -> byok_runtime::Verdict	all	-
 byok-device	byok_device::executions::Executions::steer	method	steer	pub async fn byok_device::executions::Executions::steer(&self, &byok_kernel::ids::AttemptId, byok_device::executions::Steer) -> core::result::Result<(), byok_device::executions::Unacknowledged>	all	-
 byok-device	byok_device::executions::Executions::stop	method	stop	pub async fn byok_device::executions::Executions::stop(&self)	all	-
 byok-device	byok_device::executions::Executions::trouble	method	trouble	pub fn byok_device::executions::Executions::trouble(&self) -> tokio::sync::watch::Receiver<alloc::string::String>	all	-
@@ -2965,6 +2966,7 @@ byok-device	byok_device::gateway::RemoteError::NothingToKeep	variant	NothingToKe
 byok-device	byok_device::gateway::RemoteError::OAuth	variant	OAuth	pub byok_device::gateway::RemoteError::OAuth(alloc::string::String)	all	-
 byok-device	byok_device::gateway::RemoteError::Protocol	variant	Protocol	pub byok_device::gateway::RemoteError::Protocol(alloc::string::String)	all	-
 byok-device	byok_device::gateway::RemoteError::Random	variant	Random	pub byok_device::gateway::RemoteError::Random	all	-
+byok-device	byok_device::gateway::RemoteError::ServerRejected	variant	ServerRejected	pub byok_device::gateway::RemoteError::ServerRejected	all	-
 byok-device	byok_device::gateway::RemoteError::Storage	variant	Storage	pub byok_device::gateway::RemoteError::Storage(&'static str, core::io::error::Error)	all	-
 byok-device	byok_device::gateway::RemoteError::TooLong	variant	TooLong	pub byok_device::gateway::RemoteError::TooLong	all	-
 byok-device	byok_device::gateway::RemoteError::Transport	variant	Transport	pub byok_device::gateway::RemoteError::Transport(alloc::string::String)	all	-
@@ -2984,6 +2986,8 @@ byok-device	byok_device::gateway::RemoteMcpStore::put_server	method	put_server	p
 byok-device	byok_device::gateway::RemoteMcpStore::remove_server	method	remove_server	pub fn byok_device::gateway::RemoteMcpStore::remove_server(&self, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
 byok-device	byok_device::gateway::RemoteMcpStore::revoke	method	revoke	pub fn byok_device::gateway::RemoteMcpStore::revoke(&self, &str, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
 byok-device	byok_device::gateway::RemoteMcpStore::revoke_url	method	revoke_url	pub fn byok_device::gateway::RemoteMcpStore::revoke_url(&self, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::supports_dynamic_registration	method	supports_dynamic_registration	pub async fn byok_device::gateway::RemoteMcpStore::supports_dynamic_registration(&str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::with_server_info_check	method	with_server_info_check	pub fn byok_device::gateway::RemoteMcpStore::with_server_info_check(self, impl core::ops::function::Fn(core::option::Option<&str>) -> bool + core::marker::Send + core::marker::Sync + 'static) -> Self	all	-
 byok-device	byok_device::gateway::RemotePermission	struct	RemotePermission	pub struct byok_device::gateway::RemotePermission	all	-
 byok-device	byok_device::gateway::RemotePermission::new	method	new	pub fn byok_device::gateway::RemotePermission::new(byok_device::gateway::RemoteMcpStore, alloc::sync::Arc<byok_device::gateway::RemoteServer>, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>) -> (byok_device::gateway::GrantHolder, Self)	all	-
 byok-device	byok_device::gateway::RemotePermission::with_grant	method	with_grant	pub fn byok_device::gateway::RemotePermission::with_grant(byok_device::gateway::RemoteMcpStore, alloc::sync::Arc<byok_device::gateway::RemoteServer>, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>, byok_device::gateway::Grant) -> Self	all	-
@@ -3014,6 +3018,7 @@ byok-device	byok_device::gateway::RemoteSpec::name	field	name	pub byok_device::g
 byok-device	byok_device::gateway::RemoteSpec::url	field	url	pub byok_device::gateway::RemoteSpec::url: alloc::string::String	all	-
 byok-device	byok_device::gateway::RemoteToolRequest	struct	RemoteToolRequest	pub struct byok_device::gateway::RemoteToolRequest	all	-
 byok-device	byok_device::gateway::RemoteToolRequest::arguments	field	arguments	pub byok_device::gateway::RemoteToolRequest::arguments: alloc::string::String	all	-
+byok-device	byok_device::gateway::RemoteToolRequest::attempt	field	attempt	pub byok_device::gateway::RemoteToolRequest::attempt: core::option::Option<byok_kernel::ids::AttemptId>	all	-
 byok-device	byok_device::gateway::RemoteToolRequest::full_name	field	full_name	pub byok_device::gateway::RemoteToolRequest::full_name: alloc::string::String	all	-
 byok-device	byok_device::gateway::RemoteToolRequest::server	field	server	pub byok_device::gateway::RemoteToolRequest::server: alloc::string::String	all	-
 byok-device	byok_device::gateway::RemoteToolRequest::server_url	field	server_url	pub byok_device::gateway::RemoteToolRequest::server_url: alloc::string::String	all	-
