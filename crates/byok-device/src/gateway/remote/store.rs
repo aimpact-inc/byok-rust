@@ -14,11 +14,11 @@
 
 use super::super::Limits;
 use super::super::mcp::validate_server_name;
-use super::RemoteServer;
 use super::oauth::{
     OAuthLoginOptions, OAuthOpener, OAuthRuntime, OAuthTokens, build_oauth_http_client,
     execute_browser_login,
 };
+use super::{RemoteServer, ServerInfoCheck};
 use crate::home::DeviceRoot;
 use crate::identity::Secrets;
 use crate::providers::Place;
@@ -183,6 +183,8 @@ pub struct AllowlistEntry {
 /// No variant holds a secret, fixed header value, or unvalidated URL containing credentials.
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteError {
+    #[error("remote MCP server rejected by the configured server identity check")]
+    ServerRejected,
     #[error("invalid remote MCP server id")]
     InvalidId,
     #[error("{0}")]
@@ -238,7 +240,13 @@ impl From<RemoteError> for OpenError {
 /// Device-local registry of remote `streamable-http` MCP servers, their KeyStore-backed credentials,
 /// and the URL-bound ADR-0013 tool allowlist.
 #[derive(Clone)]
-pub struct RemoteMcpStore(Arc<StoreInner>);
+pub struct RemoteMcpStore(StoreHandle);
+
+#[derive(Clone)]
+struct StoreHandle {
+    shared: Arc<StoreInner>,
+    check: Option<Arc<ServerInfoCheck>>,
+}
 
 #[derive(Default)]
 struct LiveRegistry {
@@ -284,13 +292,28 @@ impl RemoteMcpStore {
     pub fn open(root: &DeviceRoot, secrets: Box<dyn Secrets>) -> Result<Self, RemoteError> {
         let directory = Directory::open(root.path())
             .map_err(|error| RemoteError::Storage(SERVERS_FILE, error))?;
-        Ok(Self(Arc::new(StoreInner {
-            directory: Mutex::new(directory),
-            secrets,
-            live: Mutex::default(),
-            refresh_locks: Mutex::default(),
-            _lock: root.share(),
-        })))
+        Ok(Self(StoreHandle {
+            shared: Arc::new(StoreInner {
+                directory: Mutex::new(directory),
+                secrets,
+                live: Mutex::default(),
+                refresh_locks: Mutex::default(),
+                _lock: root.share(),
+            }),
+            check: None,
+        }))
+    }
+
+    /// Checks the actual `initialize` response on every connection made through this handle
+    /// and its subsequent clones. The callback sees `serverInfo.name` or `None` for a missing
+    /// or non-string name. Returning false rejects the session before tool discovery.
+    #[must_use]
+    pub fn with_server_info_check(
+        mut self,
+        check: impl Fn(Option<&str>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.0.check = Some(Arc::new(check));
+        self
     }
 
     /// Registers or updates a remote `streamable-http` MCP server.
@@ -408,7 +431,7 @@ impl RemoteMcpStore {
         }
 
         if let Some(mut slot) = delete_old_slot {
-            self.0.secrets.delete(&slot.key_name())?;
+            self.0.shared.secrets.delete(&slot.key_name())?;
             slot.stores.remove(&self.place());
             if !slot.stores.is_empty() {
                 index.retired_slots.push(slot);
@@ -443,7 +466,7 @@ impl RemoteMcpStore {
         }
 
         if let Some((key_name, encoded)) = pending_write {
-            self.0.secrets.write(&key_name, &encoded)?;
+            self.0.shared.secrets.write(&key_name, &encoded)?;
         }
 
         Ok(RemoteServerRecord {
@@ -528,7 +551,7 @@ impl RemoteMcpStore {
         // Crash-safe order (same as `Providers::remove`): delete secret from KeyStore first so a
         // crash in between never leaves an unreachable secret behind.
         if let Some(mut slot) = entry.secret_slot {
-            self.0.secrets.delete(&slot.key_name())?;
+            self.0.shared.secrets.delete(&slot.key_name())?;
             slot.stores.remove(&self.place());
             if !slot.stores.is_empty() {
                 index.retired_slots.push(slot);
@@ -552,7 +575,7 @@ impl RemoteMcpStore {
         let mut kept = Vec::with_capacity(index.retired_slots.len());
         for mut slot in std::mem::take(&mut index.retired_slots) {
             if slot.stores.contains(&place) {
-                self.0.secrets.delete(&slot.key_name())?;
+                self.0.shared.secrets.delete(&slot.key_name())?;
                 slot.stores.remove(&place);
                 changed = true;
             }
@@ -609,7 +632,7 @@ impl RemoteMcpStore {
                 secret,
                 generation,
             } => (
-                RemoteServer::connect(spec, secret, limits).await?,
+                RemoteServer::connect_static(spec, secret, limits, self.0.check.as_deref()).await?,
                 generation,
             ),
             LoadedConnect::OAuth {
@@ -628,13 +651,14 @@ impl RemoteMcpStore {
                     *tokens,
                 ));
                 (
-                    RemoteServer::connect_oauth(spec, oauth, limits).await?,
+                    RemoteServer::connect_oauth(spec, oauth, limits, self.0.check.as_deref())
+                        .await?,
                     generation,
                 )
             }
         };
         let stale = {
-            let mut live = lock(&self.0.live);
+            let mut live = lock(&self.0.shared.live);
             if live.generation(id) != generation {
                 true
             } else {
@@ -656,7 +680,7 @@ impl RemoteMcpStore {
     /// Disconnects all active [`RemoteServer`] connections opened for `id`, terminating in-flight
     /// calls, rejecting future calls, and sending best-effort HTTP `DELETE` for active MCP sessions.
     pub async fn disconnect(&self, id: &str) {
-        let active = lock(&self.0.live).invalidate(id);
+        let active = lock(&self.0.shared.live).invalidate(id);
         for server in active {
             server.close().await;
         }
@@ -768,7 +792,7 @@ impl RemoteMcpStore {
     }
 
     pub(super) fn oauth_refresh_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = lock(&self.0.refresh_locks);
+        let mut locks = lock(&self.0.shared.refresh_locks);
         locks.retain(|_, weak| weak.strong_count() > 0);
         if let Some(existing) = locks.get(id).and_then(Weak::upgrade) {
             return existing;
@@ -836,7 +860,7 @@ impl RemoteMcpStore {
         // before writing KeyStore entry so an in-flight refresh cannot race and overwrite it.
         self.mark_live_disconnected(id, "remote MCP OAuth credentials updated");
         index.write(&directory, seen)?;
-        self.0.secrets.write(&key_name, &encoded)?;
+        self.0.shared.secrets.write(&key_name, &encoded)?;
 
         Ok(RemoteServerRecord {
             id: id.to_owned(),
@@ -855,7 +879,7 @@ impl RemoteMcpStore {
     ) -> Result<OAuthTokens, RemoteError> {
         validate_id(id)?;
         let directory = self.directory();
-        if lock(&self.0.live).generation(id) != expected_generation {
+        if lock(&self.0.shared.live).generation(id) != expected_generation {
             return Err(RemoteError::OAuth(format!(
                 "remote MCP server `{id}` was modified or disconnected"
             )));
@@ -887,7 +911,7 @@ impl RemoteMcpStore {
     ) -> Result<(), RemoteError> {
         let encoded = OAuthSecretEntry::encode(expected_url, tokens)?;
         let directory = self.directory();
-        if lock(&self.0.live).generation(id) != expected_generation {
+        if lock(&self.0.shared.live).generation(id) != expected_generation {
             return Err(RemoteError::OAuth(format!(
                 "remote MCP server `{id}` was modified or disconnected during token refresh"
             )));
@@ -908,14 +932,14 @@ impl RemoteMcpStore {
         if slot.stores.insert(self.place()) {
             index.write(&directory, seen)?;
         }
-        self.0.secrets.write(&key_name, &encoded)?;
+        self.0.shared.secrets.write(&key_name, &encoded)?;
         Ok(())
     }
 
     fn load_for_connect(&self, id: &str) -> Result<LoadedConnect, RemoteError> {
         validate_id(id)?;
         let directory = self.directory();
-        let generation = lock(&self.0.live).generation(id);
+        let generation = lock(&self.0.shared.live).generation(id);
         let (index, _) = ServersIndex::read(&directory)?;
         let entry = index
             .servers
@@ -1002,7 +1026,13 @@ impl RemoteMcpStore {
         canonical_url: &Url,
         slot: &SecretSlot,
     ) -> Result<Option<RemoteSecret>, RemoteError> {
-        let Some(bytes) = self.0.secrets.read(&slot.key_name())?.map(Zeroizing::new) else {
+        let Some(bytes) = self
+            .0
+            .shared
+            .secrets
+            .read(&slot.key_name())?
+            .map(Zeroizing::new)
+        else {
             return Ok(None);
         };
         // Never quote KeyStore bytes on parse failure so secrets cannot leak into error strings.
@@ -1021,7 +1051,13 @@ impl RemoteMcpStore {
         auth: &RemoteAuth,
         slot: &SecretSlot,
     ) -> Result<Option<OAuthTokens>, RemoteError> {
-        let Some(bytes) = self.0.secrets.read(&slot.key_name())?.map(Zeroizing::new) else {
+        let Some(bytes) = self
+            .0
+            .shared
+            .secrets
+            .read(&slot.key_name())?
+            .map(Zeroizing::new)
+        else {
             return Ok(None);
         };
         // Never quote KeyStore bytes on parse failure so secrets cannot leak into error strings.
@@ -1056,19 +1092,19 @@ impl RemoteMcpStore {
     }
 
     fn mark_live_disconnected(&self, id: &str, reason: &str) {
-        let active = lock(&self.0.live).invalidate(id);
+        let active = lock(&self.0.shared.live).invalidate(id);
         for server in active {
             server.mark_disconnected(reason);
         }
     }
 
     fn place(&self) -> Place {
-        let file = self.0.secrets.file();
+        let file = self.0.shared.secrets.file();
         file.map_or(Place::System, |file| Place::File(format!("{file:?}")))
     }
 
     fn directory(&self) -> MutexGuard<'_, Directory> {
-        lock(&self.0.directory)
+        lock(&self.0.shared.directory)
     }
 }
 

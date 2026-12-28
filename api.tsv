@@ -2965,6 +2965,7 @@ byok-device	byok_device::gateway::RemoteError::NothingToKeep	variant	NothingToKe
 byok-device	byok_device::gateway::RemoteError::OAuth	variant	OAuth	pub byok_device::gateway::RemoteError::OAuth(alloc::string::String)	all	-
 byok-device	byok_device::gateway::RemoteError::Protocol	variant	Protocol	pub byok_device::gateway::RemoteError::Protocol(alloc::string::String)	all	-
 byok-device	byok_device::gateway::RemoteError::Random	variant	Random	pub byok_device::gateway::RemoteError::Random	all	-
+byok-device	byok_device::gateway::RemoteError::ServerRejected	variant	ServerRejected	pub byok_device::gateway::RemoteError::ServerRejected	all	-
 byok-device	byok_device::gateway::RemoteError::Storage	variant	Storage	pub byok_device::gateway::RemoteError::Storage(&'static str, core::io::error::Error)	all	-
 byok-device	byok_device::gateway::RemoteError::TooLong	variant	TooLong	pub byok_device::gateway::RemoteError::TooLong	all	-
 byok-device	byok_device::gateway::RemoteError::Transport	variant	Transport	pub byok_device::gateway::RemoteError::Transport(alloc::string::String)	all	-
@@ -2984,6 +2985,8 @@ byok-device	byok_device::gateway::RemoteMcpStore::put_server	method	put_server	p
 byok-device	byok_device::gateway::RemoteMcpStore::remove_server	method	remove_server	pub fn byok_device::gateway::RemoteMcpStore::remove_server(&self, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
 byok-device	byok_device::gateway::RemoteMcpStore::revoke	method	revoke	pub fn byok_device::gateway::RemoteMcpStore::revoke(&self, &str, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
 byok-device	byok_device::gateway::RemoteMcpStore::revoke_url	method	revoke_url	pub fn byok_device::gateway::RemoteMcpStore::revoke_url(&self, &str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::supports_dynamic_registration	method	supports_dynamic_registration	pub async fn byok_device::gateway::RemoteMcpStore::supports_dynamic_registration(&str) -> core::result::Result<bool, byok_device::gateway::RemoteError>	all	-
+byok-device	byok_device::gateway::RemoteMcpStore::with_server_info_check	method	with_server_info_check	pub fn byok_device::gateway::RemoteMcpStore::with_server_info_check(self, impl core::ops::function::Fn(core::option::Option<&str>) -> bool + core::marker::Send + core::marker::Sync + 'static) -> Self	all	-
 byok-device	byok_device::gateway::RemotePermission	struct	RemotePermission	pub struct byok_device::gateway::RemotePermission	all	-
 byok-device	byok_device::gateway::RemotePermission::new	method	new	pub fn byok_device::gateway::RemotePermission::new(byok_device::gateway::RemoteMcpStore, alloc::sync::Arc<byok_device::gateway::RemoteServer>, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>) -> (byok_device::gateway::GrantHolder, Self)	all	-
 byok-device	byok_device::gateway::RemotePermission::with_grant	method	with_grant	pub fn byok_device::gateway::RemotePermission::with_grant(byok_device::gateway::RemoteMcpStore, alloc::sync::Arc<byok_device::gateway::RemoteServer>, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::RemoteApprover>>, byok_device::gateway::Grant) -> Self	all	-

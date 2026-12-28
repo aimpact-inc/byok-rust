@@ -175,6 +175,7 @@ struct MockState {
     mode: ResponseMode,
     session_id: Option<String>,
     protocol_version: String,
+    server_info: Value,
     tools: Vec<Value>,
     paginate_tools: bool,
     emit_list_changed_in_sse: bool,
@@ -271,6 +272,7 @@ fn mock_state(auth: ExpectedAuth, mode: ResponseMode, session_id: Option<&str>) 
         mode,
         session_id: session_id.map(str::to_owned),
         protocol_version: "2025-11-25".into(),
+        server_info: json!({ "name": "mock-remote", "version": "1.0" }),
         tools: default_tools(),
         paginate_tools: false,
         emit_list_changed_in_sse: false,
@@ -440,11 +442,11 @@ async fn handle_mock_http(
 
     let result_payload = match method.as_str() {
         "initialize" => {
-            let version = state.lock().unwrap().protocol_version.clone();
+            let guard = state.lock().unwrap();
             json!({
-                "protocolVersion": version,
+                "protocolVersion": guard.protocol_version,
                 "capabilities": { "tools": { "listChanged": true } },
-                "serverInfo": { "name": "mock-remote", "version": "1.0" }
+                "serverInfo": guard.server_info
             })
         }
         "tools/list" => {
@@ -709,6 +711,57 @@ impl RemoteApprover for ScriptedApprover {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| ApprovalDecision::Deny("no decision scripted".into()))
+    }
+}
+
+#[tokio::test]
+async fn server_info_is_checked_before_discovery_on_every_connection() {
+    let (_tmp, root) = temp_root();
+    let device = DeviceRoot::open(&root).unwrap();
+    let store = RemoteMcpStore::open(&device, Box::<MemorySecrets>::default())
+        .unwrap()
+        .with_server_info_check(|name| name == Some("mock-remote"));
+    let server = MockRemoteServer::start(mock_state(
+        ExpectedAuth::None,
+        ResponseMode::Json,
+        Some("session"),
+    ))
+    .await;
+    store
+        .put_server(
+            "remote.test",
+            RemoteSpec {
+                name: "localalias".into(),
+                url: server.url(),
+                auth: RemoteAuth::None,
+                headers: BTreeMap::new(),
+            },
+            RemoteSecretChange::Clear,
+        )
+        .unwrap();
+    let connected = store
+        .connect("remote.test", Limits::default())
+        .await
+        .unwrap();
+    connected.close().await;
+    for info in [json!({"name":"localalias"}), json!({})] {
+        {
+            let mut state = server.state.lock().unwrap();
+            state.server_info = info;
+            state.received_headers.clear();
+            state.deleted_sessions.clear();
+        }
+        assert!(matches!(
+            store
+                .clone()
+                .connect("remote.test", Limits::default())
+                .await,
+            Err(RemoteError::ServerRejected)
+        ));
+        let requests = server.received_headers();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "initialize");
+        assert_eq!(server.deleted_sessions().len(), 1);
     }
 }
 
@@ -2836,6 +2889,7 @@ struct MockOAuthState {
     as_issuer_override: Option<String>,
     as_auth_endpoint_override: Option<String>,
     advertise_s256: bool,
+    advertise_registration: bool,
     redirect_prm: bool,
     redirect_token: bool,
     expected_client_secret: Option<String>,
@@ -2865,6 +2919,7 @@ impl Default for MockOAuthState {
             as_issuer_override: None,
             as_auth_endpoint_override: None,
             advertise_s256: true,
+            advertise_registration: true,
             redirect_prm: false,
             redirect_token: false,
             expected_client_secret: None,
@@ -3003,18 +3058,18 @@ async fn handle_mock_oauth_request(
             } else {
                 json!(["plain"])
             };
-            json_resp(
-                StatusCode::OK,
-                json!({
-                    "issuer": issuer,
-                    "authorization_endpoint": auth_endpoint,
-                    "token_endpoint": format!("{}/token", guard.origin),
-                    "registration_endpoint": format!("{}/register", guard.origin),
-                    "code_challenge_methods_supported": methods,
-                    "response_types_supported": ["code"],
-                    "grant_types_supported": ["authorization_code", "refresh_token"]
-                }),
-            )
+            let mut metadata = json!({
+                "issuer": issuer,
+                "authorization_endpoint": auth_endpoint,
+                "token_endpoint": format!("{}/token", guard.origin),
+                "code_challenge_methods_supported": methods,
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"]
+            });
+            if guard.advertise_registration {
+                metadata["registration_endpoint"] = json!(format!("{}/register", guard.origin));
+            }
+            json_resp(StatusCode::OK, metadata)
         }
         (Method::POST, "/register") => {
             let body: Value = serde_json::from_slice(&body_bytes).unwrap();
@@ -3420,6 +3475,14 @@ async fn oauth_browser_login_dcr_pkce_tool_call_and_keystore_only_custody() {
 
     let srv = MockOAuthServer::start(MockOAuthState::default()).await;
 
+    assert!(
+        RemoteMcpStore::supports_dynamic_registration(&srv.mcp_url())
+            .await
+            .unwrap()
+    );
+    assert!(srv.state.lock().unwrap().registered_clients.is_empty());
+    assert!(secrets.snapshot().is_empty());
+
     // Direct RemoteServer::connect refuses OAuth (must go through RemoteMcpStore for refresh).
     let direct_err = RemoteServer::connect(
         RemoteSpec {
@@ -3515,6 +3578,16 @@ async fn oauth_browser_login_dcr_pkce_tool_call_and_keystore_only_custody() {
     assert_no_secret_on_disk(&root, &refresh_tok);
     assert_no_secret_on_disk(&root, "dcr-client-1");
 
+    let rejected = store.clone().with_server_info_check(|name| {
+        assert_eq!(name, Some("mock-oauth-mcp"));
+        false
+    });
+    assert!(matches!(
+        rejected.connect("oauth.mcp", Limits::default()).await,
+        Err(RemoteError::ServerRejected)
+    ));
+    assert_eq!(srv.state.lock().unwrap().deleted_sessions, 1);
+
     // Connect through Gateway with ADR-0013 approval + read-only session check.
     let approver = ScriptedApprover::new([ApprovalDecision::AlwaysAllow]);
     let gateway = Gateway::open(Limits::default()).await.unwrap();
@@ -3547,9 +3620,15 @@ async fn oauth_browser_login_dcr_pkce_tool_call_and_keystore_only_custody() {
     let srv_wk = MockOAuthServer::start(MockOAuthState {
         include_www_authenticate_prm: false,
         expected_client_secret: Some("conf-secret-xyz".into()),
+        advertise_registration: false,
         ..Default::default()
     })
     .await;
+    assert!(
+        !RemoteMcpStore::supports_dynamic_registration(&srv_wk.mcp_url())
+            .await
+            .unwrap()
+    );
     store
         .put_server(
             "oauth.conf",
@@ -3942,6 +4021,10 @@ async fn oauth_security_fail_closed_state_mismatch_bad_redirect_metadata_and_tim
         }
     });
     srv.state.lock().unwrap().advertise_s256 = false;
+    assert!(matches!(
+        RemoteMcpStore::supports_dynamic_registration(&srv.mcp_url()).await,
+        Err(RemoteError::OAuth(_))
+    ));
     let err = store
         .login_oauth("oauth.sec", OAuthLoginOptions::default(), &canary_opener)
         .await
