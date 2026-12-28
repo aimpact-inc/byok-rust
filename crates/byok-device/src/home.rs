@@ -10,7 +10,7 @@
 //!    journal and recovers every execution. Before that nobody can take an offer, so the Host keeps
 //!    it.
 
-use crate::memory::{self, AgentMemory, Fingerprint, MemoryAccess};
+use crate::memory::{self, AgentMemory, Fingerprint, MemoryAccess, MemoryIndex};
 use crate::restart::{Restart, RestartNeeded};
 use crate::worker::Workers;
 use byok_platform::directory::{Directory, DirectoryId, DirectoryLock, FileVersion};
@@ -40,6 +40,8 @@ const LONGEST_ROOT: usize = 160;
 
 /// In a home. Each reader has a directory of its own there, below the files that it reads.
 const RUNS: &str = ".byok/runs";
+/// In a home too, so that it goes with the files that it is made from. It is no part of the memory.
+const MEMORY_INDEX: &str = ".byok/memory-index";
 /// The session of each of these directories, in a file of the same name. It is not in the home, so
 /// that no agent changes it by accident.
 const READERS: &str = "readers";
@@ -501,10 +503,19 @@ impl HomeLease {
         })
     }
 
-    /// The memory of the agent, for a task that holds this home.
-    pub(crate) fn memory(&self, access: MemoryAccess) -> Option<AgentMemory> {
-        let home = self.0.as_ref()?.directory.clone();
-        Some(AgentMemory::new(home, self.path()?, access))
+    /// The memory of the agent, for a task that holds this home and works in `project`.
+    pub(crate) fn memory(
+        &self,
+        access: MemoryAccess,
+        project: Option<String>,
+    ) -> Option<AgentMemory> {
+        let held = self.0.as_ref()?;
+        let path = self.path()?;
+        // The index lies with the files that it is made from, so it needs no tenant to tell whose they
+        // are, and nothing here knows one.
+        let index = MemoryIndex::new(path.join(MEMORY_INDEX), "", held.agent.as_str());
+        let home = held.directory.clone();
+        Some(AgentMemory::new(home, path, access, index, project))
     }
 
     /// The size of a `MEMORY.md` that this writer leaves too large for the next session.

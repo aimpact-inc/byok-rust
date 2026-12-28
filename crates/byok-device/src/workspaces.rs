@@ -38,6 +38,14 @@ pub struct HomeUse {
     pub resume: Option<SessionRef>,
     /// What the work may do with the memory in the home. It becomes [`Work::memory`].
     pub memory: Option<MemoryAccess>,
+    /// The project that the work belongs to: the name of its directory below `notes/projects/` in the
+    /// memory. A search of the memory finds the files of this one beside those for all projects, and
+    /// without it only the latter. Only the product knows it, so [`TaskAdmission`] leaves it empty. A
+    /// product with projects puts its own [`Admission`] around that one and sets it. Never take it
+    /// from what the model says.
+    ///
+    /// [`TaskAdmission`]: crate::admission::TaskAdmission
+    pub project: Option<String>,
 }
 
 /// Where an execution runs.
@@ -138,7 +146,9 @@ impl Held {
                     scratch,
                     state,
                 };
-                let memory = needs.memory.and_then(|access| home.memory(access));
+                let memory = needs
+                    .memory
+                    .and_then(|access| home.memory(access, needs.project.clone()));
                 Ok(Self {
                     agent,
                     ending: None,

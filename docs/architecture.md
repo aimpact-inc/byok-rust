@@ -411,6 +411,8 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 - **不能当记忆读的文件挡住会话。** `MEMORY.md` 有几个硬链接、不是普通文件或者不是 UTF-8，任务在认领之后、agent 启动之前失败，`failure.class` 是 `agent_memory_resident_*`。用 `agentMemory: none` 的任务可以修好它。输出加密的任务不在明文里说出这个原因。
 - **存的时候要说改的是哪一版。** `memory_recall` 给出内容的 `revision`，`memory_save` 带上它；文件已经变了就不存，模型得重读。写入先写旁边的临时文件，再替换，目录也落盘。
 - **上限和 TS 一样。** 一个文件 256 KiB，一共 128 个文件、1 MiB。只让记忆变小的保存不受后两项限制。不跟随任何链接。
+- **按词查找。** `memory_recall` 带 `query` 时返回最多 10 个文件，每个有路径、`revision`、范围和一行显示匹配处的片段，并写明是信息、不是指令。`path` 和 `query` 不能一起给。规则见 [ADR-0025](adr/0025-layered-memory-and-consolidation.md) §3.2 和 §3.4：默认只找各项目共用的文件；产品在 `Admission::home_use` 里给出 `HomeUse::project` 时，加上 `notes/projects/<project>/` 里的文件；别的项目和 `notes/threads/` 不在结果里。项目不写进工具的说明，所以换项目不影响续接会话。
+- **索引只是缓存。** 它在 `<home>/.byok/memory-index/`，跟着 home 走，不算记忆的文件，也不进改动报告。每次查找都重新读文件，按内容的 `revision` 更新索引。索引坏了、没有或写不了，查找照样有结果。
 - **不问主人。** 任务的 `agentMemory` 就是许可。只读的任务看不到 `memory_save`，硬调也会被拒绝。
 - 任务交还 home 之前，设备等正在写的那次保存做完，之后的一律拒绝。
 

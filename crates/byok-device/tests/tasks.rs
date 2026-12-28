@@ -423,6 +423,7 @@ impl Admission for Admit {
             is_reader: assignment.is_reader,
             resume: assignment.resume,
             memory: assignment.memory,
+            project: Some("alpha".into()),
         })
     }
 
@@ -1147,6 +1148,39 @@ async fn a_session_reads_what_an_earlier_one_saved_and_stays_the_same_itself() {
     assert_eq!(fixed[0], fixed[1]);
     assert!(fixed[0].1.contains("memory_save"));
     assert!(fixed[2].1.contains("memory_recall") && !fixed[2].1.contains("memory_save"));
+}
+
+/// In real time too.
+#[tokio::test]
+async fn an_agent_searches_the_memory_over_the_gateway() {
+    let device = Device::start(vec![end()]).await;
+    let calls = json!([
+        ["memory_save", { "path": "notes/projects/alpha/a.md", "content": "发布前检查权限" }],
+        ["memory_save", { "path": "notes/projects/beta/b.md", "content": "权限" }],
+        ["memory_recall", { "query": "权限" }],
+    ]);
+    let writer = remembering("read-write", &format!("{MEMORY}{calls}"));
+    device.host.send("task.offer", &writer);
+    device.host.until("task.complete", 1).await;
+    let calls = json!([["memory_recall", { "query": "权限" }]]);
+    let mut reader = remembering("read", &format!("{MEMORY}{calls}"));
+    reader["homeAccess"] = json!("memory-reader");
+    device.host.send_for("task-2", "task.offer", &reader);
+    let complete = device.host.until("task.complete", 2).await.remove(1);
+    let unchanged = json!({ "outcome": "unchanged" });
+    assert_eq!(complete["agentHomeMemoryChange"], unchanged);
+
+    let seen = device.seen.lock().unwrap();
+    let hit = json!({
+        "path": "notes/projects/alpha/a.md",
+        "revision": revision("发布前检查权限"),
+        "scope": { "kind": "project", "repo_key": "alpha" },
+        "snippet": "发布前检查权限",
+    });
+    for answer in &seen.answers[2..] {
+        assert_eq!(answer.as_ref().unwrap()["matches"], json!([hit]));
+    }
+    assert_eq!(seen.answers.len(), 4);
 }
 
 #[tokio::test]
