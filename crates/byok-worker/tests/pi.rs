@@ -343,14 +343,9 @@ impl Host {
                 let turned = turned.clone();
                 let answer = answer.clone();
                 std::thread::spawn(move || {
-                    drop(serve(
-                        stream,
-                        &schema,
-                        answer.as_deref(),
-                        &told,
-                        &file,
-                        &turned,
-                    ));
+                    stage::model::to_the_end(stream, |stream| {
+                        serve(stream, &schema, answer.as_deref(), &told, &file, &turned)
+                    });
                 });
             }
         });
@@ -1672,8 +1667,10 @@ mod with_a_fake {
             .lines()
             .rev()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find_map(|mut frame| {
-                (frame["type"] == "external_tool_response").then(|| frame["result"].take())
+            .find(|frame| frame["type"] == "external_tool_response")
+            .map(|mut frame| {
+                assert!(frame["error"].is_null(), "{}", frame["error"]);
+                frame["result"].take()
             })
             .unwrap()
     }
