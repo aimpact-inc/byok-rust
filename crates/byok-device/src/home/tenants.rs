@@ -15,12 +15,15 @@
 //! tenant, begins with step 1 or 3 and does the rest.
 
 use super::HOMES;
+use crate::http::IN_PROCESS_ORIGIN;
 use crate::identity::StoredPairing;
+use crate::search::is_loopback;
 use base16ct::lower::encode_string as hex;
 use byok_platform::directory::{Directory, FileVersion};
 use sha2::{Digest as _, Sha256};
 use std::io::{self, Read as _};
 use std::path::Path;
+use url::Url;
 
 const MARK: &str = "homes-tenant";
 const APART: &str = "other-tenants";
@@ -29,13 +32,22 @@ const UNKNOWN: &str = "unknown";
 const NAME_CHARS: usize = 32;
 
 /// A tenant of one Host, as a name for a directory. Two Hosts can give the same id to their tenants.
+///
+/// All Hosts on this computer count as one. A product can move its own Host to another port, or into
+/// its process, and that is no other tenant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tenant(String);
 
 impl Tenant {
     pub fn of(pairing: &StoredPairing) -> Self {
+        let is_here = Url::parse(&pairing.origin).is_ok_and(|url| is_loopback(&url));
+        let origin = if is_here {
+            IN_PROCESS_ORIGIN
+        } else {
+            &pairing.origin
+        };
         let tenant = pairing.installation.tenant_id.as_str();
-        let name = serde_json::json!([pairing.origin, tenant]).to_string();
+        let name = serde_json::json!([origin, tenant]).to_string();
         Self(hex(&Sha256::digest(name)[..NAME_CHARS / 2]))
     }
 }

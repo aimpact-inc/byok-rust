@@ -115,6 +115,11 @@ impl Device {
         self.place().join("root")
     }
 
+    /// The directory that [`Files`] keeps the entries in.
+    pub fn keys(&self) -> PathBuf {
+        self.place().join("secrets")
+    }
+
     pub fn lock(&self) -> DeviceRoot {
         lock(&self.place())
     }

@@ -8,6 +8,8 @@ mod connection;
 mod device;
 mod host;
 mod http;
+#[path = "../pairing/mod.rs"]
+mod pairing;
 mod toolsets;
 mod ts;
 
@@ -411,14 +413,61 @@ async fn memory_at(host: &Host, device: &Device) -> Option<String> {
     fs::read_to_string(device.root().join("agents/agent/MEMORY.md")).ok()
 }
 
-/// The Host chooses the id of a tenant, so another one can use the same.
+/// The same with the Host in the process of the device.
+async fn memory_in_process(tenant: &str, device: &Device) -> Option<String> {
+    let root = device.lock();
+    let identity = pairing::identity(&root, &device.keys());
+    identity.pair(tenant).await.unwrap();
+    let homes = root.recover().await;
+    homes.acquire("agent", Access::Writer).unwrap().release();
+    fs::read_to_string(device.root().join("agents/agent/MEMORY.md")).ok()
+}
+
+/// A device that an older version has paired with `host`. The home of its agent has no mark.
+async fn with_a_memory(host: &Host) -> Device {
+    let device = Device::new();
+    let identity = device.open(&host.url);
+    identity.pair(&host.code()).await.unwrap();
+    drop(identity);
+    let home = device.root().join("agents/agent");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("MEMORY.md"), "mine").unwrap();
+    device
+}
+
+/// A product with a Host of its own can move it to another port, or into its process.
 #[tokio::test]
-async fn the_homes_go_by_the_host_too() {
-    let (here, elsewhere, device) = (Host::start(), Host::start(), Device::new());
-    assert_eq!(memory_at(&here, &device).await, None);
-    fs::write(device.root().join("agents/agent/MEMORY.md"), "mine").unwrap();
-    assert_eq!(memory_at(&elsewhere, &device).await, None);
-    assert_eq!(memory_at(&here, &device).await.unwrap(), "mine");
+async fn the_homes_stay_when_a_host_moves_on_this_computer() {
+    let (here, moved) = (Host::start(), Host::start());
+    assert_ne!(here.url, moved.url);
+    let mine = Some("mine".to_owned());
+    let device = with_a_memory(&here).await;
+    assert_eq!(memory_at(&here, &device).await, mine);
+    assert_eq!(memory_at(&moved, &device).await, mine);
+    assert_eq!(memory_in_process(TENANT, &device).await, mine);
+    for in_process in [false, true] {
+        let device = with_a_memory(&here).await;
+        let found = if in_process {
+            memory_in_process(TENANT, &device).await
+        } else {
+            memory_at(&moved, &device).await
+        };
+        assert_eq!(found, mine, "the first thing after the upgrade");
+    }
+
+    // Another tenant there still gets nothing.
+    let other = Host::start();
+    other.state().tenant = Some("another");
+    for in_process in [false, true] {
+        let device = with_a_memory(&here).await;
+        let found = if in_process {
+            memory_in_process("another", &device).await
+        } else {
+            memory_at(&other, &device).await
+        };
+        assert_eq!(found, None);
+        assert_eq!(memory_at(&here, &device).await, mine);
+    }
 }
 
 /// Homes of an older version have no mark, and the new pairing is the first thing that this version
@@ -426,14 +475,9 @@ async fn the_homes_go_by_the_host_too() {
 #[tokio::test]
 async fn a_killed_pairing_does_not_give_homes_without_a_mark_to_the_new_tenant() {
     for stop in 0..=3 {
-        let (here, elsewhere, device) = (Host::start(), Host::start(), Device::new());
-        let identity = device.open(&here.url);
-        identity.pair(&here.code()).await.unwrap();
-        drop(identity);
-        let home = device.root().join("agents/agent");
-        fs::create_dir_all(&home).unwrap();
-        fs::write(home.join("MEMORY.md"), "mine").unwrap();
-
+        let (here, elsewhere) = (Host::start(), Host::start());
+        elsewhere.state().tenant = Some("another");
+        let device = with_a_memory(&here).await;
         let code = elsewhere.code();
         let mut process = device.pair_elsewhere(&elsewhere.url, &code, Some(stop));
         until_stopped(&mut process);

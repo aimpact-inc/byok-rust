@@ -343,7 +343,7 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 `homeAccess: memory-reader` 的任务只读 home，可以和写者同时跑，一个 home 最多 8 个读者。它在 `<home>/.byok/runs/<任务 id>/` 里工作，目录在任务结束后留 7 天，一个 home 最多留 32 个。接着跑读者的会话要回到原来的目录，设备在 `<root>/readers/<agent>/` 里记着哪个会话在哪个目录；目录清掉以后，这个会话就用 `reader_session_unavailable` 拒绝。写者和读者不能接对方的会话。
 
-**一个设备目录一次只有一个租户的 home。** `agents/`、`state/` 和 `readers/` 一起属于当前配对的租户，也就是 Host 的 origin 加租户 id，记在 `homes-tenant` 里。同一个租户重新配对，设备 id 变了，home 不变。换了租户，这次启动第一次用到 home 时把旧的整个移到 `other-tenants/<名字>/`，再把新租户以前留下的放回来，路径不变，所以会话还能续接。名字是 `["<origin>","<租户 id>"]` 的 SHA-256 的前 32 个十六进制字符。什么都不删。
+**一个设备目录一次只有一个租户的 home。** `agents/`、`state/` 和 `readers/` 一起属于当前配对的租户，也就是 Host 的 origin 加租户 id，记在 `homes-tenant` 里。本机的 Host 都算 `https://byok.internal`：进程内的，和 `localhost`、`*.localhost`、`127.0.0.0/8`、`[::1]` 上任何协议和端口的。产品给自己的 Host 换端口或搬进进程，home 照旧。网络上的 Host 按 origin 分开，换了地址就算新租户。同一个租户重新配对，设备 id 变了，home 不变。换了租户，这次启动第一次用到 home 时把旧的整个移到 `other-tenants/<名字>/`，再把新租户以前留下的放回来，路径不变，所以会话还能续接。名字是 `["<origin>","<租户 id>"]` 的 SHA-256 的前 32 个十六进制字符，本机的 Host 用上面那个 origin。什么都不删。
 
 - **由 `home/tenants.rs` 一处移动，由 `Registry::settle` 一处决定。** 每个找 home 的入口都先经过它。先移走，再改记号，再放回，所以中途被杀时，根目录里的总是记号所说的那个租户的，下次启动接着做完。
 - **旧版本留下的 home 没有记号，归升级时已配对的租户。** 新的配对或 `byok unpair` 换掉登记之前先写下记号，所以升级后马上换租户也不会交错。那时没有配对，或者登记读不出来，就记成 `unknown`，谁也得不到，文件在 `other-tenants/unknown/`。

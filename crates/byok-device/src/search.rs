@@ -1014,7 +1014,8 @@ fn protocol_name(protocol: Protocol) -> &'static str {
     }
 }
 
-fn is_loopback(url: &Url) -> bool {
+/// Whether the host is this computer, whatever the scheme and the port.
+pub(crate) fn is_loopback(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     let address = host.trim_matches(['[', ']']).parse::<IpAddr>();
     let host = host.trim_end_matches('.');

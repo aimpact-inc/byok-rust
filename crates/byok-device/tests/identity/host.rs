@@ -44,6 +44,8 @@ pub struct State {
     pub page: Option<String>,
     /// A poll gets no answer.
     pub holds: bool,
+    /// The tenant of the next pairings, when it is not [`TENANT`].
+    pub tenant: Option<&'static str>,
     nonces: HashSet<String>,
     /// Where the next pairing stops for ever: before or after the registration.
     pub stop: Option<(Stop, Sender<()>)>,
@@ -229,7 +231,7 @@ impl State {
         };
         let answer = json!({
             "deviceId": id,
-            "tenantId": TENANT,
+            "tenantId": self.tenant.unwrap_or(TENANT),
             "accessToken": self.token(),
             "expiresIn": self.token_seconds,
         });

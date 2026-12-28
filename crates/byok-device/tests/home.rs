@@ -812,6 +812,58 @@ fn homes_without_a_mark_belong_to_the_pairing_of_that_time() {
     assert_eq!(found(&root.join("other-tenants/unknown")), all_of("a"));
 }
 
+/// Two Hosts on the network can have the same id for a tenant. Those on this computer count as one, see
+/// `the_homes_stay_when_a_host_moves_on_this_computer` in `tests/identity`.
+#[test]
+fn hosts_on_the_network_do_not_share_homes() {
+    let (_temp, root) = storage();
+    drop(start(&root, Some("local")));
+    let [entry] = fs::read_dir(keys(&root))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+    // No test reaches these Hosts, so the pairing with each is written as if it had finished.
+    let work_with = |origin: &str| {
+        let mut stored = stored.clone();
+        stored["enrollment"]["origin"] = origin.into();
+        fs::write(&entry, stored.to_string()).unwrap();
+        work(&root, None);
+        found(&root)
+    };
+    let network = [
+        "https://a.example",
+        "https://b.example",
+        "https://a.example:8443",
+        "https://localhost.example",
+        "https://10.0.0.1",
+    ];
+    for origin in network {
+        assert_eq!(work_with(origin), NOTHING, "{origin}");
+        fill(&root, origin);
+    }
+    let here = [
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:2",
+        "http://127.8.0.1",
+        "http://localhost:1",
+        "https://localhost",
+        "https://a.localhost",
+        "http://[::1]:1",
+        "https://byok.internal",
+    ];
+    assert_eq!(work_with(here[0]), NOTHING);
+    fill(&root, "here");
+    for origin in here {
+        assert_eq!(work_with(origin), all_of("here"), "{origin}");
+    }
+    for origin in network {
+        assert_eq!(work_with(origin), all_of(origin));
+    }
+}
+
 #[test]
 fn the_session_of_a_reader_stays_with_its_tenant() {
     let (_temp, root) = storage();
