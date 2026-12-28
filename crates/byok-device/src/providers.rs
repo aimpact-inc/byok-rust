@@ -192,7 +192,7 @@ impl Providers {
     pub fn put(
         &self,
         profile_ref: &ProviderProfileRef,
-        provider: Provider,
+        mut provider: Provider,
         capabilities: &Capabilities,
         key: KeyChange,
     ) -> Result<Profile> {
@@ -201,6 +201,8 @@ impl Providers {
         provider
             .check_temperature()
             .map_err(ProviderError::Temperature)?;
+        // Minus zero equals zero, so it gets no new revision, but the hash would cover another text.
+        provider.temperature = provider.temperature.map(|value| value + 0.0);
         let directory = self.directory();
         let (mut index, seen) = Index::read(&directory)?;
         let previous = match self.read(&index, profile_ref.as_str()) {

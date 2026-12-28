@@ -379,6 +379,10 @@ fn a_profile_keeps_its_temperature() {
     let resolved = providers.resolve(&second.binding, None).unwrap();
     assert_eq!(resolved.provider.temperature, Some(0.7));
     assert_eq!(resolved.key.unwrap().expose(), "key");
+    // Equal numbers, so a Host keeps its binding.
+    let zero = put(&providers, "main", warm(0.0), KeyChange::Keep).unwrap();
+    put(&providers, "main", warm(-0.0), KeyChange::Keep).unwrap();
+    providers.resolve(&zero.binding, None).unwrap();
 }
 
 #[test]
