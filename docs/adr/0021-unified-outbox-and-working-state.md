@@ -79,7 +79,7 @@
    ```
    其中 `ApprovalEvent` 覆盖 `Waiting { approval_id, asked_at }`、`Decided { approval_id }`、`ResolvedLocal { approval_id }`、`Closed`。
 3. `crates/byok-host/src/runs/approvals.rs` 的 `await_approval`、`decide_approval`、`resolve_approval_local` 与 `closing` 各自合并 `self.follower.approval(...)` 返回的 `checks` 与 `rows`：
-   - 不接入 Bot 协作的产品（如 Salesko）沿用默认空实现，零行为变化；
+   - 不接入 Bot 协作的产品沿用默认空实现，零行为变化；
    - 接入 `byok-bot-collaboration` 的 Host 在 `Waiting` 时同事务写入 `L2` Outbox 条目（`subject = ToolApproval { attempt, approval_id }`）及对应 `Delivery`；在 `Decided` / `ResolvedLocal` / `Closed` 时同事务迁移至 `Resolved`（`Closed` 为 `Superseded`）并撤销关联未发 `Delivery`。
 4. 若 `decide_approval` 在 `commit_runs` 前因乐观锁冲突重试，重新调用 `follower.approval` 读取最新状态，与现有 `Follower::follow` / `Follower::home` 契约一致。
 
