@@ -111,7 +111,7 @@ pub(super) fn forward(
     bot: &Bot,
     thread: &Thread,
     new: TurnId,
-    audience: super::channel::Audience,
+    audience: super::messaging::Audience,
     what: Forwarded<'_>,
     note: Option<String>,
     now: u64,

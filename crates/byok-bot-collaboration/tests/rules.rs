@@ -2,7 +2,7 @@
 //! must hold in each of them. A second group of tests covers limits that the walk leaves out.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
-use byok_bot_collaboration::rules::channel::{
+use byok_bot_collaboration::rules::messaging::{
     self, Content, Delivery, Failed, NoRoute, Received, Refused, Route, Sender, Shown, Strangers,
     Unheard, hear,
 };
@@ -894,10 +894,10 @@ fn a_conversation_keeps_the_latest_strangers_for_thirty_days() {
     let message = |number: usize| Received {
         key: number.to_string(),
         thread: ThreadId::new("main").unwrap(),
-        channel: "chat".into(),
+        platform: "chat".into(),
         message: number.to_string(),
         at: number as u64,
-        became: channel::Became::Unheard(Unheard::NotVerified),
+        became: messaging::Became::Unheard(Unheard::NotVerified),
     };
     let mut row = Strangers::none(ThreadId::new("main").unwrap());
     assert_eq!(row.forget_at(), None);

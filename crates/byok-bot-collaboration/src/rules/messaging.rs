@@ -1,4 +1,4 @@
-//! Talks over a channel: who is heard, what the owner is told, and one message on its way out.
+//! Talks over a chat platform: who is heard, what the owner is told, and one message on its way out.
 
 use super::outbox::Subject;
 use super::{Block, Ending, Proposal, Row, Thread, Turn};
@@ -43,7 +43,8 @@ pub struct Received {
     /// The same platform message has the same key.
     pub key: String,
     pub thread: ThreadId,
-    pub channel: String,
+    #[serde(rename = "channel")]
+    pub platform: String,
     /// The id of the message on the platform.
     pub message: String,
     pub at: u64,
@@ -207,7 +208,7 @@ pub enum Attention {
     L2,
 }
 
-/// Whether and how a visible event leaves over an external channel.
+/// Whether and how a visible event leaves over a chat platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryPolicy {
@@ -431,7 +432,8 @@ pub struct Delivery {
     /// The turn that made it.
     pub turn: TurnId,
     pub created_at: u64,
-    pub channel: String,
+    #[serde(rename = "channel")]
+    pub platform: String,
     pub content: Content,
     /// The one that the owner sent again with this one.
     pub again: Option<String>,
@@ -537,10 +539,10 @@ impl Delivery {
         turn: &Turn,
         bot: BotId,
         content: Content,
-        (route, channel): (Route, String),
+        (route, platform): (Route, String),
         now: u64,
     ) -> Self {
-        Self::new_for_turn(id, turn.id.clone(), bot, content, (route, channel), now)
+        Self::new_for_turn(id, turn.id.clone(), bot, content, (route, platform), now)
     }
 
     pub fn new_for_turn(
@@ -548,7 +550,7 @@ impl Delivery {
         turn: TurnId,
         bot: BotId,
         content: Content,
-        (route, channel): (Route, String),
+        (route, platform): (Route, String),
         now: u64,
     ) -> Self {
         Self {
@@ -556,7 +558,7 @@ impl Delivery {
             bot,
             turn,
             created_at: now,
-            channel,
+            platform,
             content,
             again: None,
             route,
@@ -617,11 +619,11 @@ impl Delivery {
     }
 
     /// The same content on another way. For the platform it is a new message.
-    fn anew(&self, id: String, (route, channel): (Route, String), now: u64) -> Self {
+    fn anew(&self, id: String, (route, platform): (Route, String), now: u64) -> Self {
         Self {
             id,
             created_at: now,
-            channel,
+            platform,
             route,
             attempts: 0,
             is_replaced: false,

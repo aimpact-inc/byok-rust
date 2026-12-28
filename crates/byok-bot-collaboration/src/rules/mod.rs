@@ -11,10 +11,10 @@ mod ask;
 mod bot;
 mod budget;
 mod card;
-pub mod channel;
 mod deed;
 pub mod dream;
 pub mod memory;
+pub mod messaging;
 pub mod outbox;
 mod question;
 mod quote;
@@ -36,10 +36,6 @@ pub use card::{
     CardEnding, ERROR_MAX_CHARS, Gone, Later, Lost, NotRun, Offer, OfferError, OnCard, Proposal,
     Step, Verdict,
 };
-pub use channel::{
-    Attention, Audience, BlockKind, DeliveryPolicy, OutputDecision, OutputKind, attention,
-    decide_output,
-};
 pub use deed::{
     ACTIVE_THREADS_MAX, CONTINUED_PER_ROOT, CONTINUED_PER_THREAD, Deed, FORWARDS_PER_TURN,
     MESSAGES_PER_ROOT, OPENED_PER_ROOT, REACTIONS_PER_MESSAGE, REACTIONS_PER_TURN, Reach, Reacted,
@@ -55,6 +51,10 @@ pub use memory::{
     MemoryPartition, MemoryScope, PromotionDecision, ReviewCandidate, ReviewCandidateKind,
     ScopeError, VerifiedOrigin, build_owner_anchor, can_auto_merge, can_auto_promote_global,
     exact_dedup_key, origin_of, verify_owner_anchor,
+};
+pub use messaging::{
+    Attention, Audience, BlockKind, DeliveryPolicy, OutputDecision, OutputKind, attention,
+    decide_output,
 };
 pub use outbox::{OutboxEvent, OutboxHead, OutboxItem, OutboxPage, OutboxState, Subject};
 pub use question::{

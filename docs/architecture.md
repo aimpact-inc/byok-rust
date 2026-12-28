@@ -14,6 +14,7 @@ flowchart TB
     bots[byok-bot-collaboration]
     host[byok-host]
     device[byok-device]
+    remote[byok-remote]
   end
   subgraph ports[合约与适配]
     store[byok-store]
@@ -23,12 +24,14 @@ flowchart TB
   subgraph pure[纯规则]
     kernel[byok-kernel]
     wire[byok-wire]
+    relay[byok-relay-wire]
   end
   cli --> host & device
   bots --> host & store
   host --> store & wire
   device --> store & wire & runtime & platform
   worker --> runtime & platform
+  remote --> wire & relay & platform
   store --> kernel
   runtime --> kernel
   device -. 启动进程 .-> worker
@@ -68,6 +71,8 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 **插件包。** `byok_device::plugins::Plugins` 按公开的 Agent Plugins 1.1.0 布局读取与管理插件文件夹（`plugin.json`、可选 `skills/<name>/SKILL.md`、可选 `mcp.json`，不接受自定义 `byok.plugin.json` 或专用字段，见 [ADR-0013](adr/0013-plugin-package.md)）。全包拒绝符号链接与非法 `plugin.json`；`hooks.json`、`stdio`/`sse` server、带固定 `headers` 的远端 server 以及单个非法或与现有插件/用户/产品重名的技能或 server 按项跳过并报告诊断，其余有效项照常安装。采用预览—复制—摘要核对流程：`preview` 对待装内容算规范 SHA-256 摘要，`install` 先复制到设备独占目录 `<root>/plugins/installed/<name>/<gen>/` 再对副本重算摘要并比对，源目录在预览与安装之间被改动则拒绝，安装后改动或删除源目录不影响已装副本。技能不加前缀交给 `Skills`，远端 `streamable-http` MCP server 不加前缀注册进 `RemoteMcpStore`（初始 0 条允许名单，经 `Toolsets::plugins` / `Toolsets::with_plugins` 接入任务与 `conn.hello`，wire v9 不变，只读主对话拿不到插件工具）；升级原子切换至新世代目录（运行中任务用旧副本做完，工具集摘要变更的会话按 I12 重新开启，URL 不变时保留用户凭据与允许名单，URL 变更或删除插件时同步清掉技能副本、远端注册、允许名单与 `KeyStore` 密钥）。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
+
+**手机连接。** `byok-remote` 让手机连进桌面应用，和 Host、设备都没有依赖：产品实现 `PhoneBridge`，自己决定手机能调用什么、看到什么，再把调用转给 Host。手机经本机监听（前面通常是一条隧道）、中继或局域网直连进来，三条路用同一种加密会话和同一份撤销记录。中继的合约在 `byok-relay-wire`，它不依赖别的 byok crate，所以中继服务端里没有解密的代码。见 [ADR-0026](adr/0026-remote-crates.md)。
 
 ## 公开接口的清单
 
@@ -276,7 +281,7 @@ sequenceDiagram
 
 内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write`、`web_fetch` 和 `todo`，并由 `byok_worker::pi` 在父会话额外提供 `subagent`（见 [ADR-0016](adr/0016-pi-subagents.md)）。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。`todo` 为每个会话维护独立的内存待办清单（支持 `create`、`update`、`list`、`get`、`delete`、`clear` 及状态机与依赖环校验），失败时不改状态；成功时把完整清单放在 `Answer.details` 里，经 pi-runtime 的 `externalToolResult` 透传而不发给模型，再由 driver 投影为 wire v9 的 `output.result.details.tasks`。`subagent` 经共享的 `ProcessTrees` 派生独立的一次性 `pi-runtime` 子进程并行执行子任务（同时最多 4 个、在途排队最多 16 个、嵌套深度固定为 1，子进程配置显式关闭内置搜索 `"search": false` 且不继承父会话 `instructions`/`skills`，不暴露 `subagent`/`todo`/`mcp__byokagentresult__*`/`mcp__byokagentmessage__*`，并将逐次请求的 `request_usage` 实时并入父任务 `Event::Usage`）。
 
-只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑；`subagent` 声明 `parallel: true` 以支持并行派发，但并非只读且不可重跑（崩溃恢复时直接丢弃未完成轮次，不重放）；`todo` 改写本会话状态所以非并行。只读模式（`Launch::read_only`）下 `todo` 和 `subagent` 均予放行，`subagent` 强制继承只读并拒绝 `readOnly: false`；可写父任务若为某次子 Agent 传 `readOnly: true`，该子 Agent 只拿到 `read` 和 `web_fetch` 且不给任何 MCP 工具（[ADR-0013](adr/0013-plugin-package.md)）。driver 把内置工具排在 Host 的 MCP 工具前面，合成一份清单（最多 128 个，含 `subagent`；预先准备输入隐藏内置工具时不含内置工具）；两种工具走同一条路，先问 `ToolGate` 再执行。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
+只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑；`subagent` 声明 `parallel: true` 以支持并行派发，但并非只读且不可重跑（崩溃恢复时直接丢弃未完成轮次，不重放）；`todo` 改写本会话状态所以非并行。只读模式（`Launch::read_only`）下 `todo` 和 `subagent` 均予放行，`subagent` 强制继承只读并拒绝 `readOnly: false`；可写父任务若为某次子 Agent 传 `readOnly: true`，该子 Agent 只拿到 `read` 和 `web_fetch` 且不给任何 MCP 工具（[ADR-0013](adr/0013-plugin-package.md)）。driver 把内置工具排在 Host 的 MCP 工具前面，合成一份清单（最多 128 个，含 `subagent`；预先准备输入隐藏内置工具时不含内置工具）；两种工具走同一条路，先问 `ToolGate` 再执行。pi-runtime 发请求时按名字重排。driver 不声明 `variesBySession`：它把 Host 的 MCP 工具移到清单最后，换角色时能多共用一段缓存，但实测的 4B 模型在有答案时仍继续调用这些工具，停在等用户批准。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
 
 **权限。** `read` 能读用户的每个文件。`bash`、`edit` 和 `write` 看用户有没有打开“不问直接执行”：
 
@@ -544,7 +549,7 @@ sequenceDiagram
 
 ### 渠道
 
-`byok_bot_collaboration::channel` 让主人在聊天平台上和 Bot 说话。产品为平台实现 `Channel`，它只验证和翻译，Host 作决定，规则在 `rules/channel.rs`。
+`byok_bot_collaboration::messaging` 让主人在聊天平台上和 Bot 说话。产品为平台实现 `Platform`，它只验证和翻译，Host 作决定，规则在 `rules/messaging.rs`。
 
 ```mermaid
 stateDiagram-v2
@@ -559,12 +564,12 @@ stateDiagram-v2
 
 - **不重复发。** 一次尝试就是 `Actions` 的一个动作，key 带着第几次。没有答复就去查，24 小时内间隔越来越长；查不清就停在 `Sending`，主人看到“可能没送达”，可以自己再发一条。平台确定没收到，才有下一次尝试。平台每次拿到的投递 id 都一样。
 - **路。** 先用主人那条消息的回复凭据；过期了，走主人允许过的地址；都没有就不发，主人在应用里看。回合结束时回复凭据已经过期，也留下一条“太晚了”的记录，主人允许地址以后可以再发。撤回允许，等着的消息立刻作废。
-- **凭据。** 回复凭据只在收到的那条消息的行里，发送时才读出来；过期或没有东西再需要它，就删掉。动作的记录和 `Channels::received` 的列表里都没有它。
+- **凭据。** 回复凭据只在收到的那条消息的行里，发送时才读出来；过期或没有东西再需要它，就删掉。动作的记录和 `Messaging::received` 的列表里都没有它。
 - **发什么。** 主线程的答案、提问和卡片。别的线程只发一条“需要你”，内容在应用里看。
 - **谁能说话。** 只有适配器验证过、并且是 Bot 主人的人能开始回合。别人、别的 Bot、群里的消息什么都不会开始。没验证的人和不是主人的人，每个对话只留最近 50 条记录，最多 30 天，和主人的消息不在同一行。
 - **转发和引用。** 主人转发或引用的别人的话，适配器放进 `Incoming::quoted`，不能放进 `text`。Bot 收到的是标明“别人的话”的数据。主人只转发、自己一个字没写，这个回合的权限是 `Outside`：可以回答和提问，不能要求动作和规则。
 
-`Channels::due` 列出该发的，产品给每条开一个任务去调用 `Channels::send`，因为它要等平台。
+`Messaging::due` 列出该发的，产品给每条开一个任务去调用 `Messaging::send`，因为它要等平台。
 
 ## 界面读什么
 

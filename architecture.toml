@@ -35,6 +35,17 @@ owns = "Every OS call that needs unsafe or cfg(os): process trees, directory han
 internal = []
 external = ["libc", "parking_lot", "thiserror", "windows-sys", "zeroize"]
 
+[crates.byok-relay-wire]
+status = "active"
+owns = "The contract between a host and a relay that cannot decrypt: rooms, the signed hello, messages, close codes"
+internal = []
+external = ["base64", "p256", "serde", "sha2", "thiserror", "url"]
+
+[crates.byok-remote]
+status = "active"
+owns = "The way of a phone into a desktop app: pairing, admission, revocation, encrypted sessions, relay and direct routes"
+internal = ["byok-platform", "byok-relay-wire", "byok-wire"]
+
 [crates.byok-worker]
 status = "active"
 owns = "The process that runs an agent; the only crate that names oar types or speaks the pi-runtime RPC"

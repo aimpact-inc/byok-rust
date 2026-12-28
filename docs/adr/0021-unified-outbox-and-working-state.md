@@ -16,7 +16,7 @@
 
 ## 2. `P1`：三维正交输出决策
 
-在 `crates/byok-bot-collaboration/src/rules/channel.rs` 中，将对人输出拆分为三个正交维度（纯函数，不碰 I/O），取代“只要 `thread.is_main()` 就无条件产出 `Content::Answer`”的现有规则：
+在 `crates/byok-bot-collaboration/src/rules/messaging.rs` 中，将对人输出拆分为三个正交维度（纯函数，不碰 I/O），取代“只要 `thread.is_main()` 就无条件产出 `Content::Answer`”的现有规则：
 
 - **`Audience`**（入站时持久化在 `Turn` / `Root`，产品层写入；直聊默认 `DirectOwner`）：
   - `DirectOwner`：用户直接与该 Bot 对话。
@@ -46,11 +46,11 @@
 
 ## 3. 非回合结束的 `L2` 触发点与跨 crate 同事务机制
 
-现有 `channel::queue` 仅在回合结束时执行（`crates/byok-bot-collaboration/src/turns/ear.rs:511`），漏掉了线程阻塞与 `byok-host` `ToolGate` 队头工具审批。按以下两个机制补齐：
+现有 `messaging::queue` 仅在回合结束时执行（`crates/byok-bot-collaboration/src/turns/ear.rs:511`），漏掉了线程阻塞与 `byok-host` `ToolGate` 队头工具审批。按以下两个机制补齐：
 
 ### 3.1 线程阻塞（`BudgetExhausted` / `NoOffer`）
 
-1. 扩展 `rules/channel.rs:182-186` 的 `Waits`（与 `views.rs:94-96` 的 `Listed::NeedsYou` 口径对齐）：
+1. 扩展 `rules/messaging.rs:182-186` 的 `Waits`（与 `views.rs:94-96` 的 `Listed::NeedsYou` 口径对齐）：
    - `Waits::Question`
    - `Waits::Card`
    - `Waits::ToolApproval`
@@ -135,11 +135,11 @@
 
 ### 4.3 第三方 IM `Delivery` 的三态诚实保证
 
-在 `crates/byok-bot-collaboration/src/rules/channel.rs` 与 `channel/out.rs` 上扩展取消语义，不伪造无法兑现的平台承诺：
+在 `crates/byok-bot-collaboration/src/rules/messaging.rs` 与 `messaging/out.rs` 上扩展取消语义，不伪造无法兑现的平台承诺：
 
 | `Delivery` 状态 | 撤销发生时的系统行为与保证 |
 | --- | --- |
-| 尚未发送（`Waiting`） | 同事务置为 `State::Superseded { at }`；`Channels::due` 与 `Channels::send` 跳过，**保证绝不再发出** |
+| 尚未发送（`Waiting`） | 同事务置为 `State::Superseded { at }`；`Messaging::due` 与 `Messaging::send` 跳过，**保证绝不再发出** |
 | 正在发送（`Sending`，`SEND_MS = 15_000` 在途） | 置取消标记（`superseded_at: Some(at)`）；若平台回调返回失败/拒收，直接收敛为 `Superseded` **不重试**；若平台回调返回已接受与 `message_id`，转入下一行处理 |
 | 平台已接受（`Arrived`） | 有平台消息 ID 时，已处理标记和撤回的唤醒时间一起提交。渠道调度器通过现有 Action 领取一次撤回尝试，适配器支持时才调用平台。投递历史始终保留，第三方平台可能仍然显示原通知 |
 

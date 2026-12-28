@@ -1,13 +1,14 @@
 //! `byok search`: device-local BYOK web search policy and credential custody.
 
 use crate::failure::{Exit, Failure};
+use crate::provider::Speaks;
 use crate::{has_root, say, secret};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::search::{
-    ConfiguredSearch, KeyStateView, MagpieSearch, Place, Protocol, ProviderKey, Search,
-    SearchFallback, SearchPoolStrategy, SearchRoute, SearchToolBackend, SearchToolProvider,
-    SearchToolTarget, SearcherModel, SlotChange, WebSearch,
+    ConfiguredSearch, KeyStateView, MagpieSearch, Place, ProviderKey, Search, SearchFallback,
+    SearchPoolStrategy, SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget,
+    SearcherModel, SlotChange, WebSearch,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,25 +79,6 @@ impl From<PoolStrategyArg> for SearchPoolStrategy {
     }
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Speaks {
-    OpenaiChat,
-    OpenaiResponses,
-    AnthropicMessages,
-    GoogleGenerativeAi,
-}
-
-impl From<Speaks> for Protocol {
-    fn from(value: Speaks) -> Self {
-        match value {
-            Speaks::OpenaiChat => Self::OpenAiChat,
-            Speaks::OpenaiResponses => Self::OpenAiResponses,
-            Speaks::AnthropicMessages => Self::AnthropicMessages,
-            Speaks::GoogleGenerativeAi => Self::GoogleGenerativeAi,
-        }
-    }
-}
-
 #[derive(Debug, Args)]
 pub(crate) struct ToolArgs {
     #[arg(long)]
@@ -113,7 +95,8 @@ pub(crate) struct ToolArgs {
     /// Native search engine when primary model is Z.ai in auto mode
     #[arg(long, value_name = "NAME")]
     engine: Option<String>,
-    /// Bypass primary model native search and always use this HTTP tool
+    /// Bypass primary model native search and always use this HTTP tool. Codex and Claude Code get it
+    /// only with this, and keep their own search beside it
     #[arg(long)]
     direct: bool,
     /// Read this many keys (one per line) for round-robin / failover within the slot
@@ -140,6 +123,8 @@ pub(crate) struct PoolArgs {
     max_searches: Option<u32>,
     #[arg(long, value_name = "NAME")]
     engine: Option<String>,
+    /// Bypass primary model native search and always use this pool. Codex and Claude Code get it only
+    /// with this, and keep their own search beside it
     #[arg(long)]
     direct: bool,
     /// Keep stored keys for slots whose target service identity did not change

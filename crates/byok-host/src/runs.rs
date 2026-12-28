@@ -54,6 +54,25 @@ use std::fmt;
 use std::sync::Arc;
 use work::Ready;
 
+fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
+    StoreError::Backend(error.into())
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    area: &str,
+    key: &str,
+) -> Result<Option<Versioned<T>>, StoreError> {
+    let Some(row) = store.load_row(tenant, area, key).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Versioned {
+        revision: row.revision,
+        value: serde_json::from_str(&row.value).map_err(backend)?,
+    }))
+}
+
 const PAGE: u32 = 64;
 /// How long a blob of the product stays that nothing names yet.
 const PUT_MS: u64 = 24 * 60 * 60 * 1000;

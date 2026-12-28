@@ -11,8 +11,8 @@
 mod retention;
 
 use self::retention::Head;
-use crate::channel::{self, Content, Waits};
-use crate::rules::channel::{Attention, Audience, BlockKind, OutputKind, attention};
+use crate::messaging::{self, Content, Waits};
+use crate::rules::messaging::{Attention, Audience, BlockKind, OutputKind, attention};
 use crate::rules::outbox::{
     OpenItem, OutboxEvent, OutboxItem, OutboxPage, Subject, next_state, open_item, transition,
 };
@@ -405,27 +405,28 @@ impl<'a> OutboxBatch<'a> {
 
     /// Supersedes every non-terminal item indexed under `THREAD_ACTIVE` for `thread`.
     pub async fn supersede_thread(&mut self, thread: &ThreadId) -> Result<(), StoreError> {
+        self.supersede_active(THREAD_ACTIVE, thread.as_str()).await
+    }
+
+    async fn keys<T: Record>(&self, index: &str, group: &str) -> Result<Vec<String>, StoreError> {
         let mut last = None;
         let mut keys = Vec::new();
         loop {
             let page = self
                 .store
-                .places(
-                    self.tenant,
-                    OutboxItem::AREA,
-                    THREAD_ACTIVE,
-                    thread.as_str(),
-                    last.as_ref(),
-                    PAGE,
-                )
+                .places(self.tenant, T::AREA, index, group, last.as_ref(), PAGE)
                 .await?;
             let done = page.len() < PAGE as usize;
             last = page.last().cloned();
             keys.extend(page.into_iter().map(|(_, key)| key));
             if done {
-                break;
+                return Ok(keys);
             }
         }
+    }
+
+    async fn supersede_active(&mut self, index: &str, group: &str) -> Result<(), StoreError> {
+        let keys = self.keys::<OutboxItem>(index, group).await?;
         for key in keys {
             if let Some((item, _)) = self.load_item(&key).await? {
                 let subject = item.subject;
@@ -439,33 +440,14 @@ impl<'a> OutboxBatch<'a> {
 
     /// Cancels all unsent/in-flight `Delivery` rows associated with `subject`.
     pub async fn cancel_deliveries(&mut self, subject: &Subject) -> Result<(), StoreError> {
-        let group = subject.key();
-        let mut last = None;
-        let mut keys = Vec::new();
-        loop {
-            let page = self
-                .store
-                .places(
-                    self.tenant,
-                    channel::Delivery::AREA,
-                    channel::SUBJECT_INDEX,
-                    &group,
-                    last.as_ref(),
-                    PAGE,
-                )
-                .await?;
-            let done = page.len() < PAGE as usize;
-            last = page.last().cloned();
-            keys.extend(page.into_iter().map(|(_, key)| key));
-            if done {
-                break;
-            }
-        }
+        let keys = self
+            .keys::<messaging::Delivery>(messaging::SUBJECT_INDEX, &subject.key())
+            .await?;
         for key in keys {
             if self.written_deliveries.contains(&key) {
                 continue;
             }
-            let found = load::<channel::Delivery>(self.store, self.tenant, &key).await?;
+            let found = load::<messaging::Delivery>(self.store, self.tenant, &key).await?;
             if let (Some(delivery), Some(revision)) = found
                 && let Some(next) = delivery.cancel(self.now)
             {
@@ -932,7 +914,7 @@ async fn sync_blocks_diff(
                 title: after.title().as_str().into(),
                 why: Waits::Blocked(*kind),
             };
-            if let Some(delivery) = channel::queue_subject_delivery(
+            if let Some(delivery) = messaging::queue_subject_delivery(
                 batch.store,
                 batch.tenant,
                 after.bot(),
@@ -991,27 +973,7 @@ async fn sync_set_limits(
     }
     let blocked_by = Find::BlockedBy(after_root.id());
     let (index, group) = blocked_by.index();
-    let mut last = None;
-    let mut thread_ids = Vec::new();
-    loop {
-        let page = input
-            .store
-            .places(
-                input.tenant,
-                Thread::AREA,
-                index,
-                group,
-                last.as_ref(),
-                PAGE,
-            )
-            .await?;
-        let done = page.len() < PAGE as usize;
-        last = page.last().cloned();
-        thread_ids.extend(page.into_iter().map(|(_, key)| key));
-        if done {
-            break;
-        }
-    }
+    let thread_ids = batch.keys::<Thread>(index, group).await?;
     for key in thread_ids {
         let Ok(thread_id) = ThreadId::new(key) else {
             continue;
@@ -1075,7 +1037,7 @@ pub(crate) async fn apply_tool_approval_event(
                     title: thread.title().as_str().into(),
                     why: Waits::ToolApproval,
                 };
-                if let Some(delivery) = channel::queue_subject_delivery(
+                if let Some(delivery) = messaging::queue_subject_delivery(
                     store,
                     tenant,
                     thread.bot(),
@@ -1101,34 +1063,9 @@ pub(crate) async fn apply_tool_approval_event(
             batch.cancel_deliveries(&subject).await?;
         }
         ApprovalEvent::Closed => {
-            let mut last = None;
-            let mut keys = Vec::new();
-            loop {
-                let page = store
-                    .places(
-                        tenant,
-                        OutboxItem::AREA,
-                        ATTEMPT_ACTIVE,
-                        attempt.as_str(),
-                        last.as_ref(),
-                        PAGE,
-                    )
-                    .await?;
-                let done = page.len() < PAGE as usize;
-                last = page.last().cloned();
-                keys.extend(page.into_iter().map(|(_, key)| key));
-                if done {
-                    break;
-                }
-            }
-            for key in keys {
-                if let Some((item, _)) = batch.load_item(&key).await? {
-                    let subject = item.subject;
-                    if batch.apply(&subject, OutboxEvent::Supersede).await? {
-                        batch.cancel_deliveries(&subject).await?;
-                    }
-                }
-            }
+            batch
+                .supersede_active(ATTEMPT_ACTIVE, attempt.as_str())
+                .await?;
         }
     }
     Ok(Added {
@@ -1145,7 +1082,8 @@ mod register;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::channel::Delivery;
+    use crate::rules::messaging::Delivery;
+    use crate::rules::outbox::OutboxState;
     use crate::rules::{Audience, Authority, Command, Decision, Source, Title, decide};
     use crate::store::rows::change;
     use crate::turns::Profile;
@@ -1214,9 +1152,9 @@ mod tests {
             turn: turn_id.clone(),
             owner: owner.clone(),
         };
-        let push = crate::channel::Allowed {
+        let push = crate::messaging::Allowed {
             id: "push-1".into(),
-            channel: "fake".into(),
+            platform: "fake".into(),
             target: "direct".into(),
             by: owner.clone(),
             at: 1,
@@ -1347,6 +1285,56 @@ mod tests {
         assert_eq!(page2.items.len(), 1);
         assert_eq!(page2.items[0].state, crate::rules::OutboxState::Superseded);
         assert!(outbox.open(&tenant, &owner, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_a_thread_supersedes_the_items_of_every_page() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteStore::open(&dir.path().join("test.sqlite")).unwrap();
+        let tenant = TenantId::new("t").unwrap();
+        let (main, other) = (
+            ThreadId::new("main").unwrap(),
+            ThreadId::new("other").unwrap(),
+        );
+        let answer = |id: String| Subject::Answer {
+            turn: TurnId::new(id).unwrap(),
+        };
+        // They all have the same time, so only the key tells the pages apart.
+        let closed: Vec<_> = (0..=2 * PAGE)
+            .map(|n| answer(format!("main-{n}")))
+            .collect();
+        let kept = answer("other".into());
+        let mut batch = OutboxBatch::new(&store, &tenant, 1);
+        let items = closed.iter().map(|subject| (subject, &main));
+        for (subject, thread) in items.chain([(&kept, &other)]) {
+            let opened = batch.open(OpenItem {
+                subject: subject.clone(),
+                owner: PersonId::new("owner").unwrap(),
+                bot: crate::BotId::new("bot").unwrap(),
+                thread: thread.clone(),
+                audience: Audience::DirectOwner,
+                attention: Attention::L1,
+            });
+            assert!(opened.await.unwrap());
+        }
+        let rows = batch.finish().unwrap();
+        write_rows(&store, &tenant, Vec::new(), rows).await.unwrap();
+
+        let mut batch = OutboxBatch::new(&store, &tenant, 2);
+        batch.supersede_thread(&main).await.unwrap();
+        let rows = batch.finish().unwrap();
+        write_rows(&store, &tenant, Vec::new(), rows).await.unwrap();
+
+        let state = async |subject: &Subject| {
+            let (item, _) = load::<OutboxItem>(&store, &tenant, &subject.key())
+                .await
+                .unwrap();
+            item.unwrap().state
+        };
+        for subject in &closed {
+            assert_eq!(state(subject).await, OutboxState::Superseded);
+        }
+        assert_eq!(state(&kept).await, OutboxState::Open);
     }
 
     #[tokio::test]

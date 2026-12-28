@@ -12,8 +12,8 @@
 //! No row holds what only a Host knows at the moment: whether a running agent asks for permission to
 //! use a tool, what is left of a quota, and what a turn that waits for a slot waits for.
 
-use crate::channel::UNDELIVERED;
-use crate::rules::channel::Delivery;
+use crate::messaging::UNDELIVERED;
+use crate::rules::messaging::Delivery;
 use crate::rules::{
     Bot, Card, CardEnd, Live, Origin, Question, QuestionEnd, Reactions, Routine, Rule, Status,
     Thread, Turn, TurnEnd,
@@ -258,7 +258,7 @@ impl Views {
     }
 
     /// Messages of a Bot that did not arrive, or perhaps not, and that the owner can send again
-    /// with [`Channels::again`](crate::channel::Channels::again). The newest first.
+    /// with [`Messaging::again`](crate::messaging::Messaging::again). The newest first.
     pub async fn undelivered(
         &self,
         tenant: &TenantId,

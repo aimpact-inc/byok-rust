@@ -1,0 +1,10 @@
+{
+  "type": "host_hello",
+  "version": 1,
+  "hostKeyId": "NvL30JWvySgtObTAwVgnojew4IINfUWH9kKJrcy0pDc",
+  "hostSignPublicKey": "BAkUSYXinzVisGiKzi10RF9buHzCTbfBbUkJMg1TgtrGif4_5ZN3vtuoayzYTVaiUwgGe2S-uG611NKxPD_wpmo",
+  "hostKemPublicKey": "BHOAf23wxLLLVv9IBNkMgSLbeUwn-V66TTtzJMR9rEBLLrxRnSjyZayLc0Z7Bc-Uji_mcR1E2JYt7OIbmY3JIso",
+  "instanceId": "desktop-01",
+  "timestampMs": 1798190000000,
+  "signature": "pNQzVcSm_8hVIzpnGudkjjocAoC0JEYI-PvKaBJhjoU6y-ZBRfHlnNOQqJiGj6_5Sjsoqy9OBCGCWZAPCOlMoA"
+}
