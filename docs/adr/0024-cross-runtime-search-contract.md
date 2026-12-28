@@ -96,7 +96,7 @@ pub struct SearchProvenance {
 #### 通道 ② 细则：单权威委派与可降级快路径
 
 1. **为什么合规**：OpenAI 官方允许第三方 Coding Agent 使用 ChatGPT OAuth 且开源了 `codex-rs`。本通道严格复用 `oar` 托管的隔离 `CODEX_HOME`，不建立第二套 OAuth 登录器或独立 refresh token 存储，避免旋转 Refresh Token 双端互踢（`refresh_token_reused`）。
-2. **串行化刷新保护**：`byok-worker` 针对每个 `CODEX_HOME` 路径持有单飞锁（mutex / 文件锁），确保并发委派与正常 `codex` 会话不并发刷新同一份凭据。
+2. **串行化刷新保护**：`byok-worker` 针对每个 `CODEX_HOME` 持有单飞锁（目录里的文件锁，因为每个会话有自己的 worker 进程），确保并发委派与正常 `codex` 会话不并发刷新同一份凭据。
 3. **按失败原因处理**。原生检索受委派许可、账号、数据去向、过滤条件、调用次数和渠道授权约束。下表同时适用于首次调用和后续候选。每次实际发送计入调用上限。
 
    | 结果 | 处理 |

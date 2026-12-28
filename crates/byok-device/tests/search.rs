@@ -391,6 +391,59 @@ async fn channel3_mounts_read_only_pool_tool_enforces_gate_budget_and_redacts_ke
 }
 
 #[tokio::test]
+async fn an_agent_finds_the_pool_and_a_denied_call_sends_nothing() {
+    let provider = SearchToolProvider::Searxng;
+    let answer = answer_of(provider, "https://example.com/").to_string();
+    let (endpoint, hits) = mock_provider(answer).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = DeviceRoot::open(&dir.path().canonicalize().unwrap().join("root")).unwrap();
+    let search = Search::open(&root, Box::new(MemorySecrets::default())).unwrap();
+    let policy = WebSearch {
+        route: SearchRoute::Tool(SearchToolBackend::Single {
+            target: target_at(provider, endpoint),
+            count: None,
+        }),
+        max_searches: None,
+    };
+    let key = SlotChange::Set(vec![ProviderKey::new(SEARCH_KEY_MARKER.into())]);
+    search
+        .put(policy, BTreeMap::from([("slot".into(), key)]))
+        .unwrap();
+    let allow = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(TogglePermission {
+        allow: allow.clone(),
+        grant: Grant::new(),
+        calls: Arc::default(),
+    });
+    let tools = search.tool_server(true, Some(gate)).unwrap().unwrap();
+    let gateway = Gateway::open(Limits::default()).await.unwrap();
+    // As the device serves it to a session: the tools are their own permission.
+    let serving = gateway.serve(tools.clone(), tools, true).unwrap();
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ask = async |method: &str, params: Value| {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let request = client.post(&serving.address().url).body(body.to_string());
+        request.send().await.unwrap().text().await.unwrap()
+    };
+    let call = json!({ "name": BYOK_WEB_SEARCH_TOOL, "arguments": { "query": "rust" } });
+    let listed = ask("tools/list", json!({})).await;
+    let tools: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(tools["result"]["tools"][0]["name"], BYOK_WEB_SEARCH_TOOL);
+
+    let denied = ask("tools/call", call.clone()).await;
+    assert!(denied.contains("denied by tool gate"), "{denied}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    allow.store(true, Ordering::SeqCst);
+    let found = ask("tools/call", call).await;
+    assert!(found.contains("https://example.com/"), "{found}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ask("tools/list", json!({})).await, listed);
+    serving.close().await;
+}
+
+#[tokio::test]
 async fn channel3_blocks_metered_provider_when_extra_fee_disallowed() {
     let dir = tempfile::tempdir().unwrap();
     let root_path = dir.path().canonicalize().unwrap().join("root");

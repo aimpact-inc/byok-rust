@@ -983,6 +983,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Gone	enum	Gone	pub enum by
 byok-bot-collaboration	byok_bot_collaboration::rules::Gone::HostRestarted	variant	HostRestarted	pub byok_bot_collaboration::rules::Gone::HostRestarted	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Gone::StartTimeout	variant	StartTimeout	pub byok_bot_collaboration::rules::Gone::StartTimeout	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Holder	enum	Holder	pub enum byok_bot_collaboration::rules::Holder	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Holder::Main	variant	Main	pub byok_bot_collaboration::rules::Holder::Main(byok_bot_collaboration::ThreadId)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Holder::Run	variant	Run	pub byok_bot_collaboration::rules::Holder::Run(byok_kernel::ids::RunId)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Holder::Thread	variant	Thread	pub byok_bot_collaboration::rules::Holder::Thread(byok_bot_collaboration::ThreadId)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Idle	enum	Idle	pub enum byok_bot_collaboration::rules::Idle	all	-
@@ -3904,6 +3905,7 @@ byok-device	byok_device::workspaces::AgentWorkspaces::new	method	new	pub fn byok
 byok-device	byok_device::workspaces::HomeUse	struct	HomeUse	pub struct byok_device::workspaces::HomeUse	all	-
 byok-device	byok_device::workspaces::HomeUse::is_reader	field	is_reader	pub byok_device::workspaces::HomeUse::is_reader: bool	all	-
 byok-device	byok_device::workspaces::HomeUse::memory	field	memory	pub byok_device::workspaces::HomeUse::memory: core::option::Option<byok_device::memory::MemoryAccess>	all	-
+byok-device	byok_device::workspaces::HomeUse::project	field	project	pub byok_device::workspaces::HomeUse::project: core::option::Option<alloc::string::String>	all	-
 byok-device	byok_device::workspaces::HomeUse::resume	field	resume	pub byok_device::workspaces::HomeUse::resume: core::option::Option<byok_runtime::SessionRef>	all	-
 byok-device	byok_device::workspaces::Place	struct	Place	pub struct byok_device::workspaces::Place	all	-
 byok-device	byok_device::workspaces::Place::home	field	home	pub byok_device::workspaces::Place::home: std::path::PathBuf	all	-

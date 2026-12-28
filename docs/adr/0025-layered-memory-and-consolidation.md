@@ -1,6 +1,6 @@
 # ADR-0025 分层记忆单一权威、无向量检索索引与安全 Sleep 整理
 
-状态：已批准（owner，2026-12-26），代码已合入，尚未接入运行时。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`。
+状态：已批准（owner，2026-12-26），代码已合入。检索（§3.2、§3.4）已接入 `memory_recall`，去重、整理预览和回滚（§3.5、§3.6）尚未接入运行时。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`。
 
 遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向与 [ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0012](0012-placement-of-remaining-features.md)、[ADR-0020](0020-chief-outbox-routing-and-memory.md)、[ADR-0021](0021-unified-outbox-and-working-state.md)。
 
@@ -42,7 +42,7 @@
 
 在 `byok-device` 新增纯本地、可随时丢弃重建的索引模块（如 `crates/byok-device/src/memory/index.rs`）：
 
-1. **存储位置**：设备侧独立索引目录（不在 `notes/` 下，因此不占 `MOST_FILES = 128` 或 `MOST_SAVED_BYTES = 1 MiB` 配额，也不会触发 `MemoryChange::ReaderAttributed`）。
+1. **存储位置**：Agent home 里的 `.byok/memory-index/`，随 home 一起清理（不在 `notes/` 下，因此不占 `MOST_FILES = 128` 或 `MOST_SAVED_BYTES = 1 MiB` 配额，也不会触发 `MemoryChange::ReaderAttributed`）。
 2. **分词规则（确定性、零外部模型）**：
    - 文本预处理：Unicode NFKC 归一化，ASCII 转小写；
    - ASCII / 数字连续串按词切分（保留 `_` / `-` / `.` 路径片段）；
@@ -52,7 +52,7 @@
    - 每个文件索引项记录 `(relative_path, scope, sha256_revision)`，与 `memory.rs:208` `revision()` 同源；
    - 每次查询前（或保存后异步）校验文件 `revision`，变更即单文件重索引，删除即移除索引项；
    - 索引损坏、版本不匹配或缺失时直接删除缓存并重建，**绝不阻塞** `memory_recall` 或新会话启动（降级回退到直接扫描文件）。
-4. **检索输出**：返回按 BM25/词频加权并严格受 `(tenant, bot_id, scope)` 过滤的片段、文件路径与当前 `revision`；同样标注为“数据而非指令”。可选未来向量索引只允许作并列召回排序增强，不得取代词法索引，更不得用于自动删改。
+4. **检索输出**：返回按 BM25/词频加权并严格受 `(tenant, bot_id, scope)` 过滤的片段、文件路径与当前 `revision`；同样标注为“数据而非指令”。入口是 `memory_recall` 的 `query` 参数，不能和 `path` 一起给；列文件和按路径读的结果不变。可选未来向量索引只允许作并列召回排序增强，不得取代词法索引，更不得用于自动删改。
 
 ### 3.3 蒸馏真实来源核验与 `MemoryOriginAnchor`
 
@@ -117,6 +117,8 @@ pub enum MemoryScope {
 隔离规则：
 - 去重与聚类只在**完全相同**的 `(tenant, bot_id, scope)` 分区内执行，严禁把 `project:repo-a` 的规则并入 `project:repo-b` 或 `Global`。
 - 检索默认查询当前 `(tenant, bot_id, Global)` ∪ 当前会话命中的 `Project { repo_key }`；未关联项目时只查 `Global`，不扫描其他项目文件。
+- `bot_id` 由 Agent 的 home 区分（`agents/<agentId>`），`tenant` 的区分依靠一次配对用一个设备目录。已知缺口，待 owner 决定：在同一个目录里换租户重新配对、又用同一个 Agent id 时，旧的 home 还在，不满足 §2.5。当前项目只由嵌入设备的产品在 `byok_device::workspaces::HomeUse::project` 给出，模型和工具参数都不能指定。
+- `notes/projects/` 和 `notes/threads/` 下的第一个名字就是所属项目或线程，直接放在这两个目录里的文件也不算 `Global`。
 - 文件路径映射沿用 `memory.rs:229-239` `is_memory` 允许的 `notes/` 结构（如 `notes/global/*.md` 与 `notes/projects/<safe_repo_key>/*.md`），兼容现有 `memory_recall` / `memory_save` 与 `revision` 机制。
 
 ### 3.5 自动去重仅限文本逐字节一致

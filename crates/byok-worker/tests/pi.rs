@@ -5964,3 +5964,340 @@ mod track_2a {
 fn actor() {
     tool_stage::enter();
 }
+
+/// `SearchFallback::Host` from the call of the model to the search service, which is on the loopback
+/// interface here. The token is worth nothing, and Codex is a script.
+mod host_search {
+    use super::*;
+    use byok_runtime::SearchFallback;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex as StdMutex, PoisonError};
+
+    const TOKEN: &str = "token-marker-416-0000000000";
+    const QUERY: &str = r#"{"query":"rust"}"#;
+
+    /// `None` ends the connection without an answer.
+    type Reply = Option<(u16, String)>;
+
+    struct Service {
+        url: String,
+        /// The authorization and the body of every request.
+        asked: Arc<StdMutex<Vec<(String, Value)>>>,
+        replies: Arc<StdMutex<VecDeque<Reply>>>,
+        /// The most requests that waited for an answer at the same time.
+        most: Arc<AtomicUsize>,
+    }
+
+    impl Service {
+        fn start(delay: Duration) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let this = Self {
+                url: format!("http://{}/search", listener.local_addr().unwrap()),
+                asked: Arc::default(),
+                replies: Arc::default(),
+                most: Arc::default(),
+            };
+            let (asked, replies) = (this.asked.clone(), this.replies.clone());
+            let (most, open) = (this.most.clone(), Arc::new(AtomicUsize::new(0)));
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let (asked, replies) = (asked.clone(), replies.clone());
+                    let (most, open) = (most.clone(), open.clone());
+                    std::thread::spawn(move || {
+                        most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        asked.lock().unwrap().push(read(&stream));
+                        std::thread::sleep(delay);
+                        open.fetch_sub(1, Ordering::SeqCst);
+                        let reply = replies.lock().unwrap().pop_front();
+                        if let Some((status, body)) = reply.unwrap_or_else(|| found(1)) {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 {status} Status\r\nretry-after: 30\r\n\
+                                 connection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                        }
+                    });
+                }
+            });
+            this
+        }
+
+        fn asked(&self) -> Vec<(String, Value)> {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    fn read(stream: &TcpStream) -> (String, Value) {
+        let mut reader = BufReader::new(stream);
+        let (mut line, mut length, mut authorization) = (String::new(), 0, String::new());
+        while reader.read_line(&mut line).unwrap() > 2 {
+            let (name, value) = line.split_once(':').unwrap_or_default();
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" => length = value.trim().parse().unwrap(),
+                "authorization" => authorization = value.trim().into(),
+                _ => {}
+            }
+            line.clear();
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (authorization, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn found(results: usize) -> Reply {
+        let result = |at| json!({"url": format!("https://rust-lang.org/{at}"), "title": "Rust"});
+        let results: Vec<_> = (0..results).map(result).collect();
+        let body = json!({"output": "a language", "results": results});
+        Some((200, body.to_string()))
+    }
+
+    fn choose_model(rig: &Rig) {
+        fs::write(rig.stage.path("codex/config.toml"), "model = \"chosen\"\n").unwrap();
+    }
+
+    fn launch(rig: &Rig, service: &Service, program: PathBuf) -> Launch {
+        let mut launch = rig.launch_of(program);
+        let home = rig.stage.path("codex");
+        fs::create_dir(&home).unwrap();
+        let auth = json!({"tokens": {"access_token": TOKEN}});
+        fs::write(home.join("auth.json"), auth.to_string()).unwrap();
+        choose_model(rig);
+        let codex = rig.stage.path("codex.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 'app-server --help') echo 'Usage: codex app-server' ;;\n\
+                 --version) echo 'codex-cli 99.0.0' ;;\n\
+                 *) echo \"$CODEX_HOME $*\" >>'{}'; exit 1 ;;\nesac\n",
+                rig.stage.path("codex.runs").display()
+            );
+            fs::write(&codex, script).unwrap();
+            fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = [
+            // The driver without a pin. Only that one can be sent to another service and program.
+            (stage::FAKE_PI, "1".into()),
+            ("BYOK_TEST_SEARCH_URL", service.url.clone().into()),
+            ("BYOK_TEST_SEARCH_CODEX", codex.into()),
+            ("CODEX_HOME", home.into()),
+        ];
+        launch
+            .env
+            .extend(env.map(|(name, value)| (name.into(), value)));
+        launch.search = Some(WebSearch {
+            route: SearchRoute::Auto {
+                fallback: SearchFallback::Host,
+                engine: None,
+            },
+            max_searches: None,
+        });
+        launch
+    }
+
+    /// How often a Codex began to search.
+    fn runs(rig: &Rig) -> Vec<String> {
+        stage::notes(&rig.stage, "codex.runs")
+    }
+
+    fn heard(rig: &Rig, kind: &str) -> Vec<Value> {
+        let frames = stage::notes(&rig.stage, stage::HEARD).into_iter();
+        let frames = frames.map(|frame| serde_json::from_str::<Value>(&frame).unwrap());
+        frames.filter(|frame| frame["type"] == kind).collect()
+    }
+
+    async fn search(session: &mut Session, arguments: &str) -> String {
+        let (events, end) = ask(session, format!("use web_search {arguments}")).await;
+        assert_eq!(end, TurnEnd::Completed);
+        text(&events)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_filter_reaches_the_service_and_the_answer_names_its_sources() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        service.replies.lock().unwrap().push_back(found(3));
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        let arguments = r#"{"query":"rust","count":2,"allowedDomains":["rust-lang.org"],
+            "blockedDomains":["spam.example"],"recencyDays":7}"#;
+        assert_eq!(search(&mut session, arguments).await, "a language");
+
+        let asked = service.asked();
+        assert_eq!(asked.len(), 1);
+        let (authorization, body) = &asked[0];
+        assert_eq!(*authorization, format!("Bearer {TOKEN}"));
+        assert_eq!(
+            body["commands"],
+            json!({"search_query": [{"q": "rust", "domains": ["rust-lang.org"], "recency": 7}]})
+        );
+        assert_eq!(
+            body["settings"]["filters"],
+            json!({"allowed_domains": ["rust-lang.org"], "blocked_domains": ["spam.example"]})
+        );
+        let answer = &heard(&rig, "external_tool_response")[0]["result"];
+        let source = |at| json!({"url": format!("https://rust-lang.org/{at}"), "title": "Rust"});
+        assert_eq!(
+            answer["structuredContent"],
+            json!({"provider": "codex-delegated", "searches": 1, "sources": [source(0), source(1)]})
+        );
+        let provenance = &answer["details"]["provenance"];
+        assert_eq!(provenance["channel"], "delegated_native");
+        assert_eq!(provenance["extraFeePossible"], false);
+        session.control.close().await.unwrap();
+        assert_eq!(runs(&rig), Vec::<String>::new());
+        assert_eq!(rig.stage.files_with(TOKEN), ["codex/auth.json"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_ends_the_call_and_a_filter_that_would_be_lost_sends_nothing() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        let (before, _) = ask(&mut session, "inspect").await;
+        let mut sent = 0;
+        let refusal = |status| Some((status, "{}".to_owned()));
+        for (reply, why) in [
+            (refusal(401), "fast_path_http_401"),
+            (refusal(403), "fast_path_http_403"),
+            (Some((200, "not json".into())), "fast_path_invalid_json"),
+            (None, "fast_path_network_error"),
+        ] {
+            service.replies.lock().unwrap().push_back(reply);
+            let answer = search(&mut session, QUERY).await;
+            assert!(answer.contains(why), "{answer}");
+            sent += 1;
+            assert_eq!(service.asked().len(), sent, "{why}");
+        }
+
+        // Codex would take the query then, but it has no such filter.
+        fs::remove_file(rig.stage.path("codex/config.toml")).unwrap();
+        for (arguments, why) in [
+            (
+                r#"{"query":"rust","blockedDomains":["spam.example"]}"#,
+                "cli_filters_unsupported",
+            ),
+            (
+                r#"{"query":"rust","recencyDays":7}"#,
+                "cli_filters_unsupported",
+            ),
+            (r#"{"query":"rust","region":"ch"}"#, "unknown field"),
+        ] {
+            let answer = search(&mut session, arguments).await;
+            assert!(answer.contains(why), "{answer}");
+        }
+        assert_eq!(service.asked().len(), sent);
+
+        choose_model(&rig);
+        service.replies.lock().unwrap().push_back(refusal(429));
+        // The second one waits for the time that the service gave.
+        for _ in 0..2 {
+            let answer = search(&mut session, QUERY).await;
+            assert!(answer.contains("rate limited"), "{answer}");
+            assert_eq!(service.asked().len(), sent + 1);
+        }
+
+        let (after, _) = ask(&mut session, "inspect").await;
+        assert_eq!(text(&before), text(&after));
+        assert_eq!(heard(&rig, "configure_external_tools").len(), 1);
+        session.control.close().await.unwrap();
+        assert_eq!(runs(&rig), Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_searches_of_an_account_go_out_one_after_the_other() {
+        // Each session has a process of its own, and both use the login of the first.
+        let (rig, other) = (Rig::new(), Rig::new());
+        let service = Service::start(Duration::from_millis(200));
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        let mut launch = launch(&other, &service, FAKE.into());
+        let home = rig.stage.path("codex");
+        launch.env.insert("CODEX_HOME".into(), home.into());
+        let mut second = other.open(launch).await.unwrap();
+        let call = json!({"tool": "web_search", "args": {"query": "rust"}});
+        let calls = format!("use_many {}", Value::Array(vec![call; 4]));
+        let ends = tokio::join!(
+            ask(&mut session, calls.clone()),
+            ask(&mut second, calls.clone())
+        );
+        assert_eq!(
+            (ends.0.1, ends.1.1),
+            (TurnEnd::Completed, TurnEnd::Completed)
+        );
+        assert_eq!(service.asked().len(), 8);
+        assert_eq!(service.most.load(Ordering::SeqCst), 1);
+        session.control.close().await.unwrap();
+        second.control.close().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_gets_a_query_that_it_can_keep_once_and_with_its_domains() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        fs::remove_file(rig.stage.path("codex/config.toml")).unwrap();
+        let arguments = r#"{"query":"rust","count":2,"allowedDomains":["rust-lang.org"]}"#;
+        let answer = search(&mut session, arguments).await;
+        assert!(answer.contains("codex_cli_start_failed"), "{answer}");
+        session.control.close().await.unwrap();
+
+        let runs = runs(&rig);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let home = rig.stage.path("codex");
+        assert!(runs[0].starts_with(home.to_str().unwrap()), "{runs:?}");
+        for setting in [
+            r#"tools.web_search.allowed_domains=["rust-lang.org"]"#,
+            "features.shell_tool=false",
+            r#"sandbox_mode="read-only""#,
+        ] {
+            assert!(runs[0].contains(setting), "{setting}: {runs:?}");
+        }
+        assert!(service.asked().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn a_real_pi_searches_with_every_filter_and_keeps_its_prefix_after_a_failure() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        let program = std::env::var_os("BYOK_TEST_PI").expect("BYOK_TEST_PI is not set");
+        let mut session = rig
+            .open(launch(&rig, &service, program.into()))
+            .await
+            .unwrap();
+        let arguments = r#"{"query":"rust","count":2,"allowedDomains":["rust-lang.org"],"blockedDomains":["spam.example"],"recencyDays":7}"#;
+        let refusal = Some((403, "{}".to_owned()));
+        for (reply, expected) in [
+            (found(3), "https://rust-lang.org/1"),
+            // Pi keeps the reason of the worker from the model.
+            (refusal, "host search failed"),
+        ] {
+            service.replies.lock().unwrap().push_back(reply);
+            let (events, end) = ask(&mut session, format!("[[use web_search {arguments}]]")).await;
+            assert_eq!(end, TurnEnd::Completed);
+            assert!(text(&events).contains(expected), "{events:?}");
+            assert!(!text(&events).contains("https://rust-lang.org/2"));
+        }
+        let asked = service.asked();
+        assert_eq!(asked.len(), 2);
+        for (_, body) in asked {
+            assert_eq!(
+                body["commands"],
+                json!({"search_query": [{"q": "rust", "domains": ["rust-lang.org"], "recency": 7}]})
+            );
+            assert_eq!(
+                body["settings"]["filters"]["blocked_domains"],
+                json!(["spam.example"])
+            );
+        }
+        go_on(&rig.bodies());
+        session.control.close().await.unwrap();
+        assert_eq!(runs(&rig), Vec::<String>::new());
+    }
+}
