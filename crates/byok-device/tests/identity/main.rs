@@ -11,7 +11,7 @@ mod http;
 mod toolsets;
 mod ts;
 
-use byok_device::home::{DeviceRoot, HomeError};
+use byok_device::home::{Access, DeviceRoot, HomeError};
 use byok_device::http::{Ask, Client, HttpError, Request};
 use byok_device::identity::{
     Identity, IdentityError, Secrets, Settings, Stored, StoredPairing, forget, stored,
@@ -21,7 +21,7 @@ use byok_platform::machine::machine_id;
 use byok_store::SqliteMemberStore;
 use byok_wire::proof::{DeviceAssertionClaims, Valid};
 use byok_wire::v9::http::{DeviceName, SecretText};
-use device::{Device, Fault, until_stopped};
+use device::{Device, Fault, settings, until_stopped};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use host::{Host, Stop, TENANT};
@@ -394,6 +394,27 @@ async fn an_installation_renews_only_at_its_own_host() {
     host.state().devices.clear();
     let revoked = identity.access_token().await;
     assert!(matches!(revoked, Err(IdentityError::Revoked)));
+}
+
+/// The Host chooses the id of a tenant, so another one can use the same.
+#[tokio::test]
+async fn the_homes_go_by_the_host_too() {
+    let (here, elsewhere, device) = (Host::start(), Host::start(), Device::new());
+    let memory = device.root().join("agents/agent/MEMORY.md");
+    let work = async |host: &Host| {
+        let root = device.lock();
+        let identity = Identity::open(&root, settings(&host.url), Box::new(device.secrets()));
+        let identity = identity.unwrap();
+        identity.pair(&host.code()).await.unwrap();
+        assert_eq!(identity.installation().unwrap().tenant_id.as_str(), TENANT);
+        let homes = root.recover().await;
+        homes.acquire("agent", Access::Writer).unwrap().release();
+        fs::read_to_string(&memory).ok()
+    };
+    assert_eq!(work(&here).await, None);
+    fs::write(&memory, "mine").unwrap();
+    assert_eq!(work(&elsewhere).await, None);
+    assert_eq!(work(&here).await.unwrap(), "mine");
 }
 
 #[tokio::test]

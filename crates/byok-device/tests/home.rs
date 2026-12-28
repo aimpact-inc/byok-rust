@@ -1,10 +1,13 @@
 //! The device owns a storage root even while the first Agent is still being admitted.
 #![allow(clippy::unwrap_used)]
 
+mod pairing;
+
 use async_trait::async_trait;
 use byok_device::executions::{Declined, Refusal, Work, Workspaces as _};
 use byok_device::gateway::Tools as _;
 use byok_device::home::{Access, DeviceRoot, HomeError, Homes};
+use byok_device::identity::{Identity, forget};
 use byok_device::memory::MemoryAccess;
 use byok_device::restart::RestartNeeded;
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
@@ -697,4 +700,286 @@ fn opening_files_during_directory_replacement_never_follows_the_link() {
     assert_eq!(fs::read(live.join("sub/output")).unwrap(), b"here");
     assert!(!outside.join("sub/output").exists());
     writer.release();
+}
+
+// --- Whose homes these are ----------------------------------------------------------------------
+
+/// Runs what a test awaits outside of a runtime.
+fn block_on<F: Future>(future: F) -> F::Output {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build();
+    runtime.unwrap().block_on(future)
+}
+
+fn keys(root: &Path) -> PathBuf {
+    root.with_file_name("keys")
+}
+
+/// A start of the device, after it was paired with `tenant` if that is some.
+fn start(root: &Path, tenant: Option<&str>) -> (Identity, Homes) {
+    let device = DeviceRoot::open(root).unwrap();
+    let identity = pairing::identity(&device, &keys(root));
+    let homes = block_on(async {
+        if let Some(tenant) = tenant {
+            identity.pair(tenant).await.unwrap();
+        }
+        device.recover().await
+    });
+    (identity, homes)
+}
+
+/// A start in which an agent has used its home.
+fn work(root: &Path, tenant: Option<&str>) {
+    let (_identity, homes) = start(root, tenant);
+    homes.acquire("agent", Access::Writer).unwrap().release();
+}
+
+/// What belongs to the home of an agent: its memory, the state of a runtime and the session of a
+/// reader.
+const OF_A_HOME: [&str; 3] = [
+    "agents/agent/MEMORY.md",
+    "state/agent/log",
+    "readers/agent/run",
+];
+
+/// Fills the home in `root`, or in a directory below `other-tenants`.
+fn fill(root: &Path, text: &str) {
+    for file in OF_A_HOME {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+}
+
+fn found(root: &Path) -> [Option<String>; 3] {
+    OF_A_HOME.map(|file| fs::read_to_string(root.join(file)).ok())
+}
+
+fn all_of(text: &str) -> [Option<String>; 3] {
+    [(); 3].map(|()| Some(text.to_owned()))
+}
+
+const NOTHING: [Option<String>; 3] = [None, None, None];
+
+/// Homes of older versions have no mark. They stay with the tenant that the device is paired with when
+/// it gets this version, whatever comes first after that.
+#[test]
+fn homes_without_a_mark_belong_to_the_pairing_of_that_time() {
+    let old = || {
+        let (temp, root) = storage();
+        drop(start(&root, Some("a")));
+        assert!(!root.join("homes-tenant").exists());
+        fill(&root, "a");
+        (temp, root)
+    };
+
+    let (_temp, root) = old();
+    work(&root, None);
+    assert_eq!(found(&root), all_of("a"));
+    // The same tenant gives the device another id.
+    work(&root, Some("a"));
+    assert_eq!(found(&root), all_of("a"));
+
+    type End = fn(&Path);
+    let ends: [End; 3] = [
+        |_| {},
+        |root| {
+            let (identity, _homes) = start(root, None);
+            block_on(identity.unpair()).unwrap();
+        },
+        |root| {
+            let device = DeviceRoot::open(root).unwrap();
+            forget(&device, &pairing::Keys(keys(root)))
+                .unwrap()
+                .unwrap();
+        },
+    ];
+    for end in ends {
+        let (_temp, root) = old();
+        end(&root);
+        work(&root, Some("b"));
+        assert_eq!(found(&root), NOTHING);
+        work(&root, Some("a"));
+        assert_eq!(found(&root), all_of("a"));
+    }
+
+    // Nobody can tell any more whose they were.
+    let (_temp, root) = old();
+    fs::remove_dir_all(keys(&root)).unwrap();
+    work(&root, Some("b"));
+    assert_eq!(found(&root), NOTHING);
+    assert_eq!(found(&root.join("other-tenants/unknown")), all_of("a"));
+}
+
+#[test]
+fn the_session_of_a_reader_stays_with_its_tenant() {
+    let (_temp, root) = storage();
+    let started = start(&root, Some("a"));
+    let mut reader = started.1.read("agent", "run", None).unwrap();
+    reader.remember("session").unwrap()().unwrap();
+    reader.release();
+    drop(started);
+
+    let started = start(&root, Some("b"));
+    assert!(!started.1.is_of_reader("agent", "session"));
+    let refused = started.1.read("agent", "new", Some("session"));
+    assert!(matches!(refused, Err(HomeError::NoSession)));
+    drop(started);
+
+    let (_identity, homes) = start(&root, Some("a"));
+    assert!(homes.is_of_reader("agent", "session"));
+    let mut reader = homes.read("agent", "new", Some("session")).unwrap();
+    reader.release();
+}
+
+/// A product with a window can pair again while its agents work.
+#[test]
+fn a_new_pairing_gets_no_home_before_the_next_start() {
+    let (_temp, root) = storage();
+    let is_refused = |homes: &Homes| {
+        let refused = [
+            homes.acquire("agent", Access::Writer),
+            homes.acquire("another", Access::Writer),
+            homes.read("agent", "run", None),
+        ];
+        let mut refused = refused.iter();
+        refused.all(|refused| matches!(refused, Err(HomeError::OtherTenant)))
+    };
+    let (identity, homes) = start(&root, Some("a"));
+    let mut working = homes.acquire("agent", Access::Writer).unwrap();
+    block_on(identity.pair("b")).unwrap();
+    assert!(is_refused(&homes));
+    // What works already goes on in its home.
+    fill(&root, "a");
+    assert_eq!(working.path(), Some(root.join("agents/agent")));
+    working.release();
+    assert!(is_refused(&homes));
+    block_on(identity.unpair()).unwrap();
+    assert!(is_refused(&homes));
+    drop((identity, homes));
+
+    let unpaired = start(&root, None);
+    assert!(is_refused(&unpaired.1));
+    drop(unpaired);
+    work(&root, Some("b"));
+    assert_eq!(found(&root), NOTHING);
+    work(&root, Some("a"));
+    assert_eq!(found(&root), all_of("a"));
+}
+
+/// Both tenants have homes, and those of `a` are in place. Gives also where those of `a` go to and
+/// where those of `b` are.
+fn two_tenants() -> (TempDir, PathBuf, [PathBuf; 2]) {
+    let (temp, root) = storage();
+    let mut names = ["b", "a"].map(|tenant| {
+        work(&root, Some(tenant));
+        fill(&root, tenant);
+        fs::read_to_string(root.join("homes-tenant")).unwrap()
+    });
+    names.reverse();
+    let apart = names.map(|name| root.join("other-tenants").join(name));
+    (temp, root, apart)
+}
+
+/// Each tenant sees all that is its own, and nothing else.
+fn check_both(root: &Path, first: &str, what: &str) {
+    let second = if first == "a" { "b" } else { "a" };
+    for tenant in [first, second, first] {
+        work(root, Some(tenant));
+        assert_eq!(found(root), all_of(tenant), "{what}, then {first}");
+    }
+}
+
+/// The steps are those of `home/tenants.rs`. The process can die after each one, and either tenant can
+/// come next.
+#[test]
+fn a_change_of_the_tenant_can_stop_after_every_step() {
+    let directories = ["agents", "state", "readers"];
+    for done in 0..=7 {
+        for first in ["a", "b"] {
+            let (_temp, root, [of_a, of_b]) = two_tenants();
+            fs::create_dir(&of_a).unwrap();
+            for step in 0..done {
+                if step < 3 {
+                    let name = directories[step];
+                    fs::rename(root.join(name), of_a.join(name)).unwrap();
+                } else if step == 3 {
+                    let name = of_b.file_name().unwrap().to_str().unwrap();
+                    fs::write(root.join("homes-tenant"), name).unwrap();
+                } else {
+                    let name = directories[step - 4];
+                    fs::rename(of_b.join(name), root.join(name)).unwrap();
+                }
+            }
+            check_both(&root, first, &format!("{done} steps"));
+        }
+    }
+}
+
+/// The same with a process that changes the tenant again and again until it gets killed.
+#[test]
+fn a_killed_change_of_the_tenant_mixes_and_loses_nothing() {
+    const CHILD: &str = "HOME_TEST_TENANTS";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        for tenant in ["b", "a"].into_iter().cycle() {
+            work(&root, Some(tenant));
+            fs::write(root.with_file_name("ready"), "").unwrap();
+        }
+    }
+    for round in 0..24 {
+        let (_temp, root, _) = two_tenants();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_killed_change_of_the_tenant_mixes_and_loses_nothing",
+            ])
+            .env(CHILD, &root)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_ready(&mut child, root.parent().unwrap());
+        std::thread::sleep(Duration::from_micros(round * 1_300));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let first = if round % 2 == 0 { "a" } else { "b" };
+        check_both(&root, first, &format!("round {round}"));
+    }
+}
+
+/// Nobody gets them, and nothing moves.
+#[test]
+fn homes_of_an_unclear_tenant_stay_where_they_are() {
+    let refused = |root: &Path, tenant| {
+        let started = start(root, Some(tenant));
+        match started.1.acquire("agent", Access::Writer) {
+            Err(HomeError::Io(error)) => error.to_string(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (_temp, root, [of_a, of_b]) = two_tenants();
+    for spoiled in ["", "A", "../agents", "\u{e9}"] {
+        fs::write(root.join("homes-tenant"), spoiled).unwrap();
+        for tenant in ["a", "b"] {
+            let why = refused(&root, tenant);
+            assert!(why.contains("`homes-tenant`"), "{why}");
+        }
+        assert_eq!(found(&root), all_of("a"));
+        assert_eq!(found(&of_b), all_of("b"));
+    }
+    assert!(!of_a.exists());
+
+    // An older version ran after a kill, and has made a second home for the same tenant.
+    let (_temp, root, [of_a, of_b]) = two_tenants();
+    fs::create_dir(&of_a).unwrap();
+    fs::rename(root.join("agents"), of_a.join("agents")).unwrap();
+    fs::create_dir_all(root.join("agents/agent")).unwrap();
+    for tenant in ["a", "b"] {
+        let why = refused(&root, tenant);
+        assert!(why.contains("Join them by hand"), "{why}");
+        assert!(of_a.join(OF_A_HOME[0]).exists());
+        assert!(root.join("agents/agent").exists());
+        assert_eq!(found(&of_b), all_of("b"));
+    }
 }

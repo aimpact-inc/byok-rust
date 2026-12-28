@@ -9,6 +9,11 @@
 //! 3. [`Executions::open`](crate::executions::Executions::open) takes the [`Homes`], reads the
 //!    journal and recovers every execution. Before that nobody can take an offer, so the Host keeps
 //!    it.
+//!
+//! All homes of one start belong to one tenant, and lie in `agents/<agentId>`. The first use of a home
+//! sets those of another tenant apart.
+
+mod tenants;
 
 use crate::memory::{self, AgentMemory, Fingerprint, MemoryAccess, MemoryIndex};
 use crate::restart::{Restart, RestartNeeded};
@@ -23,8 +28,9 @@ use std::fs::{self, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
+pub(crate) use tenants::Tenant;
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
@@ -45,6 +51,8 @@ const MEMORY_INDEX: &str = ".byok/memory-index";
 /// The session of each of these directories, in a file of the same name. It is not in the home, so
 /// that no agent changes it by accident.
 const READERS: &str = "readers";
+/// Everything in the root that belongs to the home of an agent, and so to one tenant.
+const HOMES: [&str; 3] = [AGENTS, STATE, READERS];
 /// The limits of the TypeScript SDK (`task-runner/constants.ts`, `agent-home-readers.ts:21`).
 const MOST_READERS: usize = 8;
 const MOST_RUNS: usize = 32;
@@ -65,6 +73,13 @@ pub enum HomeError {
     /// Another Agent owns this directory for the lifetime of the device.
     #[error("the home is already bound to another Agent")]
     Collision,
+    /// The device was paired with another tenant after this start had begun to use the homes, or
+    /// they have a tenant and the device has no pairing. Another start helps after a new pairing.
+    #[error(
+        "the homes belong to another tenant than the one that the device is paired with. Start the \
+         device again"
+    )]
+    OtherTenant,
     #[error("the Agent id is not a portable directory name")]
     InvalidAgent,
     #[error("the task id is not a portable directory name")]
@@ -119,11 +134,44 @@ struct Registry {
     written: HashMap<AgentId, u64>,
     /// The directories of the readers.
     readers: HashMap<AgentId, HashSet<String>>,
+    /// The one that the device is paired with now.
+    paired: Option<Tenant>,
+    /// The one of this start. It stays, because the work of a pairing can outlast it.
+    tenant: Option<Tenant>,
+    /// The homes of [`Self::tenant`] are in place.
+    is_settled: bool,
 }
 
 impl Registry {
     fn written(&self, agent: &AgentId) -> u64 {
         self.written.get(agent).copied().unwrap_or_default()
+    }
+
+    /// The only place that decides whose homes this start gives out.
+    fn settle(&mut self, root: &Directory) -> Result<(), HomeError> {
+        if self.tenant.is_none() {
+            self.tenant.clone_from(&self.paired);
+        }
+        if self.tenant != self.paired {
+            return Err(HomeError::OtherTenant);
+        }
+        let Some(tenant) = &self.tenant else {
+            // A root without any pairing has homes of nobody.
+            return if tenants::is_marked(root)? {
+                Err(HomeError::OtherTenant)
+            } else {
+                Ok(())
+            };
+        };
+        if !self.is_settled {
+            // Somebody took a home before the first pairing.
+            if !self.writers.is_empty() || self.readers.values().any(|runs| !runs.is_empty()) {
+                return Err(HomeError::Busy);
+            }
+            tenants::settle(root, tenant)?;
+            self.is_settled = true;
+        }
+        Ok(())
     }
 
     /// Releasing a home never transfers its files to a different Agent, even on case-insensitive
@@ -140,6 +188,17 @@ impl Registry {
 }
 
 impl Root {
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.homes.lock().expect("home registry poisoned")
+    }
+
+    /// The registry for somebody who looks for a home, with the homes of the present tenant in place.
+    fn homes(&self) -> Result<MutexGuard<'_, Registry>, HomeError> {
+        let mut homes = self.registry();
+        homes.settle(&self.directory)?;
+        Ok(homes)
+    }
+
     /// The directory of the reader that had `session` last.
     fn run_of(&self, agent: &AgentId, session: &str) -> Option<String> {
         let runs = Path::new(AGENTS).join(agent.as_str()).join(RUNS);
@@ -181,7 +240,7 @@ impl Root {
                 return;
             };
             {
-                let homes = self.homes.lock().expect("home registry poisoned");
+                let homes = self.registry();
                 let active = homes.readers.get(agent);
                 if !active.is_some_and(|active| active.contains(&*name.to_string_lossy())) {
                     let _ = runs.move_to(&name, &aside, &name);
@@ -222,7 +281,8 @@ impl DeviceRoot {
     ///
     /// `path` can have any spelling. The agents get the one that every program takes.
     ///
-    /// The names `agents`, `state`, `readers`, `processes` and `tmp` in it belong to this module.
+    /// The names `agents`, `state`, `readers`, `processes`, `tmp`, `homes-tenant` and `other-tenants`
+    /// in it belong to this module.
     pub fn open(path: &Path) -> Result<Self, HomeError> {
         let directory = Directory::create(path)?;
         let lock = directory.try_lock().map_err(|error| match error {
@@ -258,6 +318,18 @@ impl DeviceRoot {
     /// Keeps the lock too.
     pub(crate) fn share(&self) -> Self {
         Self(self.0.clone())
+    }
+
+    /// Call it before the pairing with `last` goes, so that the next tenant does not get its homes.
+    pub(crate) fn keep_homes(&self, last: Option<&Tenant>) -> io::Result<()> {
+        // The lock keeps it apart from a start that puts homes in place.
+        let _homes = self.0.registry();
+        tenants::keep(&self.0.directory, last)
+    }
+
+    /// The device is paired with this tenant now, or with none.
+    pub(crate) fn set_tenant(&self, tenant: Option<Tenant>) {
+        self.0.registry().paired = tenant;
     }
 
     /// Why [`Self::recover`] has not returned yet, after its first try. `None` when nothing holds it
@@ -321,14 +393,21 @@ impl Homes {
         Self(self.0.clone())
     }
 
-    /// Only the SDK chooses the location, always `agents/<agentId>` beneath this root.
+    /// Decides for which tenant this start works, and puts its homes in place. Everything that looks
+    /// for a home does it too, so an error here is only a delay.
+    pub(crate) fn settle(&self) -> Result<(), HomeError> {
+        self.0.homes().map(drop)
+    }
+
+    /// Only the SDK chooses the location, always `agents/<agentId>` beneath this root. It holds the
+    /// home that the agent has for the tenant of the present pairing.
     pub fn acquire(&self, agent_id: &str, access: Access) -> Result<HomeLease, HomeError> {
         if access != Access::Writer {
             return Err(HomeError::Unsupported(access));
         }
         let agent = AgentId::new(agent_id).map_err(|_| HomeError::InvalidAgent)?;
         let root = &self.0;
-        let mut homes = root.homes.lock().expect("home registry poisoned");
+        let mut homes = root.homes()?;
         // Even if the home moved, a second writer must not create a replacement.
         if homes.writers.contains(&agent) {
             return Err(HomeError::Busy);
@@ -362,7 +441,7 @@ impl Homes {
             return Err(HomeError::InvalidRun);
         }
         let root = &self.0;
-        let mut homes = root.homes.lock().expect("home registry poisoned");
+        let mut homes = root.homes()?;
         // Under the lock, or the directory could go before it is in use.
         let earlier =
             session.map(|session| root.run_of(&agent, session).ok_or(HomeError::NoSession));
@@ -404,7 +483,7 @@ impl Homes {
     /// Whether a reader had the session. No writer goes on with it, because its files are elsewhere.
     pub fn is_of_reader(&self, agent_id: &str, session: &str) -> bool {
         let agent = AgentId::new(agent_id).ok();
-        agent.is_some_and(|agent| self.0.run_of(&agent, session).is_some())
+        self.settle().is_ok() && agent.is_some_and(|agent| self.0.run_of(&agent, session).is_some())
     }
 
     /// A new directory for the temporary files of one execution. The next start removes it when
@@ -445,7 +524,7 @@ impl Changes {
     /// Reads the files, so this takes a while.
     pub fn now(&self) -> MemoryChange {
         let after = Fingerprint::of(&self.directory, &self.path);
-        let homes = self.root.homes.lock().expect("home registry poisoned");
+        let homes = self.root.registry();
         let had_writer = homes.written(&self.agent) > self.written;
         memory::change(self.before.as_deref(), after.as_ref(), had_writer)
     }
@@ -512,7 +591,7 @@ impl HomeLease {
         let held = self.0.as_ref()?;
         let path = self.path()?;
         // The index lies with the files that it is made from, so it needs no tenant to tell whose they
-        // are, and nothing here knows one.
+        // are.
         let index = MemoryIndex::new(path.join(MEMORY_INDEX), "", held.agent.as_str());
         let home = held.directory.clone();
         Some(AgentMemory::new(home, path, access, index, project))
@@ -544,7 +623,7 @@ impl HomeLease {
     /// for the source of a change.
     pub fn release_unused(&mut self) {
         if let Some(held) = self.0.as_ref().filter(|held| held.reader.is_none()) {
-            let mut homes = held.root.homes.lock().expect("home registry poisoned");
+            let mut homes = held.root.registry();
             if let Some(written) = homes.written.get_mut(&held.agent) {
                 *written -= 1;
             }
@@ -557,7 +636,7 @@ impl HomeLease {
         let Some(held) = self.0.take() else {
             return;
         };
-        let mut homes = held.root.homes.lock().expect("home registry poisoned");
+        let mut homes = held.root.registry();
         match held.reader {
             None => {
                 homes.writers.remove(&held.agent);

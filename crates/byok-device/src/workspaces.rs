@@ -175,7 +175,11 @@ impl Held {
 }
 
 impl AgentWorkspaces {
+    /// The homes are those of the tenant that the device is paired with now, also when it is paired
+    /// again later. [`HomeError::OtherTenant`] then declines what still comes.
     pub fn new(homes: &Homes, admission: Arc<dyn Admission>) -> Self {
+        // A product may look at the files itself. After an error every offer tries again.
+        let _ = homes.settle();
         Self {
             homes: homes.share(),
             admission,
@@ -223,7 +227,7 @@ impl AgentWorkspaces {
                 cause: None,
                 reason: error.to_string(),
                 retryable: match error {
-                    HomeError::Busy | HomeError::Io(_) => true,
+                    HomeError::Busy | HomeError::OtherTenant | HomeError::Io(_) => true,
                     HomeError::Collision
                     | HomeError::InvalidAgent
                     | HomeError::InvalidRun

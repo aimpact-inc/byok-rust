@@ -96,6 +96,10 @@ pub enum IdentityError {
     Http(#[from] HttpError),
     #[error("the file `{SLOT_FILE}` of the device root: {0}")]
     Slot(#[source] io::Error),
+    /// The pairing has not changed, because the homes of the agents could have gone to the wrong
+    /// tenant.
+    #[error("the homes in the device root could not be kept for their tenant: {0}")]
+    Homes(#[source] io::Error),
     #[error(transparent)]
     KeyStore(#[from] KeyStoreError),
     /// Only [`Identity::pair`] and [`Identity::unpair`] help. Both replace the entry.
@@ -234,7 +238,12 @@ pub fn forget(root: &DeviceRoot, secrets: &dyn Secrets) -> Result<Option<Stored>
         return Ok(None);
     };
     let entry = Entry::decode(&bytes).unwrap_or_default();
+    if let Some(tenant) = entry.tenant() {
+        root.keep_homes(Some(&tenant))
+            .map_err(IdentityError::Homes)?;
+    }
     delete(secrets, &slot)?;
+    root.set_tenant(None);
     Ok(Some(Stored::of(entry)))
 }
 
@@ -254,7 +263,7 @@ fn read_entry(secrets: &dyn Secrets, slot: &str) -> Result<Option<Entry>> {
 pub struct Identity(Arc<Inner>);
 
 struct Inner {
-    _root: DeviceRoot,
+    root: DeviceRoot,
     secrets: Box<dyn Secrets>,
     slot: String,
     settings: Settings,
@@ -330,8 +339,9 @@ impl Identity {
         let host = Host::new(client);
         let slot = slot(root.path()).map_err(IdentityError::Slot)?;
         let entry = read_entry(&*secrets, &slot)?;
+        root.set_tenant(entry.as_ref().and_then(Entry::tenant));
         Ok(Self(Arc::new(Inner {
-            _root: root.share(),
+            root: root.share(),
             secrets,
             slot,
             settings,
@@ -703,11 +713,18 @@ impl Inner {
     /// Writes first. What this process believes changes only after that, in the same call, so that
     /// nothing can come between the two.
     fn write(&self, entry: Entry, then: impl FnOnce(&mut State)) -> Result<()> {
+        let last = self.state().entry.as_ref().and_then(Entry::tenant);
+        let tenant = entry.tenant();
+        if last != tenant {
+            let kept = self.root.keep_homes(last.as_ref());
+            kept.map_err(IdentityError::Homes)?;
+        }
         if entry.enrollment.is_none() && entry.attempt.is_none() {
             delete(&*self.secrets, &self.slot)?;
         } else {
             self.secrets.write(&self.slot, &entry.encode())?;
         }
+        self.root.set_tenant(tenant);
         let mut state = self.state();
         state.entry = Some(entry);
         then(&mut state);

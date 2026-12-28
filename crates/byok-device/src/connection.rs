@@ -595,6 +595,7 @@ fn no_token(error: IdentityError) -> Lost {
         IdentityError::Http(_)
         | IdentityError::Answer(_)
         | IdentityError::Slot(_)
+        | IdentityError::Homes(_)
         | IdentityError::KeyStore(_)
         | IdentityError::Random
         | IdentityError::ShutDown
