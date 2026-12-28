@@ -570,7 +570,11 @@ impl World {
             );
         }
         // A thread holds its slots exactly as long as it runs.
-        let holder = Holder::Thread(self.thread.id().clone());
+        let holder = if self.thread.is_main() {
+            Holder::Main(self.thread.id().clone())
+        } else {
+            Holder::Thread(self.thread.id().clone())
+        };
         let holds = |slots: &Slots| slots.holders().contains(&holder);
         let [workers, devices @ ..] = &self.slots;
         for device in devices {
@@ -1516,6 +1520,35 @@ fn a_session_that_its_device_lost_is_not_asked_for_again() {
     let reset = Some(Reset::ResumeFailed);
     let plan = &world.thread.running().unwrap().session;
     assert_eq!(*plan, Plan::Fresh { reset });
+}
+
+#[test]
+fn the_main_reservation_is_consumed_in_any_start_order() {
+    let ids = ["w0", "w1", "w2"];
+    for before in 0..=ids.len() {
+        let (bot, main) = new_bot();
+        let mut world = World::new(bot, main);
+        world.slots = slots(&[], &ids[..before]);
+        for step in [Step::Send(false), Step::Start("1", 1)] {
+            let decision = world.decide(&step, NOW).unwrap();
+            world = world.after(&step, decision);
+        }
+        let [workers, device, _] = &world.slots;
+        let mut device = device.clone();
+        for filled in before + 1..=4 {
+            let room = room(workers, &device, 4);
+            let full = (filled == 4).then_some(Full::Device);
+            assert_eq!(room.full(true), full);
+            assert_eq!(room.full(false), full);
+            let run = RunId::new(format!("product-{filled}")).unwrap();
+            let taken = device.take(run, 4);
+            if filled == 4 {
+                assert!(taken.is_none());
+            } else {
+                device = taken.unwrap();
+            }
+        }
+    }
 }
 
 #[test]

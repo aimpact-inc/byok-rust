@@ -983,6 +983,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Gone	enum	Gone	pub enum by
 byok-bot-collaboration	byok_bot_collaboration::rules::Gone::HostRestarted	variant	HostRestarted	pub byok_bot_collaboration::rules::Gone::HostRestarted	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Gone::StartTimeout	variant	StartTimeout	pub byok_bot_collaboration::rules::Gone::StartTimeout	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Holder	enum	Holder	pub enum byok_bot_collaboration::rules::Holder	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Holder::Main	variant	Main	pub byok_bot_collaboration::rules::Holder::Main(byok_bot_collaboration::ThreadId)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Holder::Run	variant	Run	pub byok_bot_collaboration::rules::Holder::Run(byok_kernel::ids::RunId)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Holder::Thread	variant	Thread	pub byok_bot_collaboration::rules::Holder::Thread(byok_bot_collaboration::ThreadId)	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Idle	enum	Idle	pub enum byok_bot_collaboration::rules::Idle	all	-

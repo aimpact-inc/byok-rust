@@ -1521,14 +1521,15 @@ async fn a_worker_without_a_slot_does_not_hold_up_a_main_thread() {
     stage.say("three").await;
     assert!(stage.offers().await.is_empty());
 
-    // The other worker waits longer, and the free place is not for workers.
+    // A waiting main has priority over the older worker.
     stage.complete(&worker, "done", "s1", None).await;
     let next = stage.offer().await;
     assert!(next.text().ends_with("three"), "{}", next.text());
     stage.complete(&next, "good", "s", None).await;
-    assert!(stage.offers().await.is_empty());
-    stage.complete(&busy, "good", "s3", None).await;
+    // The remaining main already occupies the reserved slot, so the worker can run now.
     assert_ne!(stage.offer().await.text(), worker.text());
+    stage.complete(&busy, "good", "s3", None).await;
+    assert!(stage.offers().await.is_empty());
 }
 
 #[tokio::test]

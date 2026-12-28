@@ -252,6 +252,8 @@ pub(super) fn deadlines(thread: &Thread) -> impl Iterator<Item = u64> {
 /// Threads that wait for a slot, by what they wait for. It stands beside [`Record::places`] until
 /// the thread changes.
 pub(super) const WAITS: &str = "waits";
+/// Device waiters that may use the reserved slots, in the same order as WAITS.
+pub(super) const WAITS_MAIN: &str = "waits.main";
 const PAUSE_MS: u64 = 60 * 1000;
 
 /// Something came free that threads can wait for.
@@ -736,11 +738,18 @@ impl<'a> Rows<'a> {
         if let Some(row) = self.written.last_mut() {
             let later = |at| if at <= now { now + PAUSE_MS } else { at };
             row.wake = deadlines(thread).map(later).chain(until).min();
-            row.places.push(Place {
+            let place = Place {
                 index: WAITS.into(),
                 group: room,
                 at: since,
-            });
+            };
+            if thread.is_main() && is_room_of(&place.group, &Full::Device) {
+                row.places.push(Place {
+                    index: WAITS_MAIN.into(),
+                    ..place.clone()
+                });
+            }
+            row.places.push(place);
         }
         Ok(())
     }

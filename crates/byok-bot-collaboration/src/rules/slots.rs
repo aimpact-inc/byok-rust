@@ -3,7 +3,7 @@
 //! Who holds a slot is a row, and a start and an end write it. Two threads that take the last slot
 //! at the same time therefore write the same row, and the store refuses the second.
 
-use super::{Full, Refusal};
+use super::{Full, Refusal, Thread};
 use crate::{BotId, ThreadId};
 use byok_kernel::{InstallationId, RunId};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,10 @@ pub struct Slots {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "by", content = "id", rename_all = "snake_case")]
 pub enum Holder {
+    /// A worker thread.
     Thread(ThreadId),
+    /// A main thread already occupies one of the slots reserved for main threads.
+    Main(ThreadId),
     /// A run that a product starts beside the Bots. It takes room of its device like any other.
     Run(RunId),
 }
@@ -83,8 +86,16 @@ impl Slots {
     }
 
     fn has_room(&self, main: bool, limit: usize) -> bool {
-        let reserved = if main { 0 } else { SLOTS_FOR_MAIN };
-        self.holders.len() < limit.saturating_sub(reserved)
+        if self.holders.len() >= limit {
+            return false;
+        }
+        // Reserve capacity among non-main runs, regardless of which thread arrived first.
+        main || self
+            .holders
+            .iter()
+            .filter(|holder| !matches!(holder, Holder::Main(_)))
+            .count()
+            < limit.saturating_sub(SLOTS_FOR_MAIN)
     }
 
     pub(super) fn is(&self, of: &SlotsOf) -> Result<(), Refusal> {
@@ -95,15 +106,22 @@ impl Slots {
         }
     }
 
-    pub(super) fn with(&self, thread: &ThreadId) -> Self {
+    pub(super) fn with(&self, thread: &Thread) -> Self {
         let mut next = self.clone();
-        next.holders.insert(Holder::Thread(thread.clone()));
+        next.holders.insert(if thread.is_main() {
+            Holder::Main(thread.id().clone())
+        } else {
+            Holder::Thread(thread.id().clone())
+        });
         next
     }
 
     pub(super) fn without(&self, thread: &ThreadId) -> Self {
         let mut next = self.clone();
-        next.holders.remove(&Holder::Thread(thread.clone()));
+        next.holders.retain(|holder| match holder {
+            Holder::Main(id) | Holder::Thread(id) => id != thread,
+            Holder::Run(_) => true,
+        });
         next
     }
 }
