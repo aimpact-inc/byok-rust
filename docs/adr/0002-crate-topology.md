@@ -13,7 +13,7 @@ TS 版最后按这套边界重新整理成对应的包，见[新旧对照](../mo
 
 其余划分用模块。还没开工的 crate 在清单里标 `planned`，不建空壳。
 
-`byok-kernel`、`byok-wire`、`byok-store` 的端口部分、`byok-host` 和 `byok-bot-collaboration` 必须能编译到 `wasm32-unknown-unknown`，因为现有下游 Salesko 的协调端跑在 Cloudflare Workers 上。
+`byok-kernel`、`byok-wire`、`byok-store` 的端口部分、`byok-host` 和 `byok-bot-collaboration` 必须能编译到 `wasm32-unknown-unknown`。这项可移植性要求独立于具体产品的部署选择。
 
 ## 理由
 

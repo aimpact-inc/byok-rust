@@ -1,6 +1,6 @@
 # ADR-0018 Live 进度快照按 AttemptId 隔离并设全局 LRU 上限
 
-[spec.md](../spec.md) · [architecture.md](../architecture.md) · [ADR-0014](0014-salesko-native-host.md)
+[spec.md](../spec.md) · [architecture.md](../architecture.md)
 
 ## 背景
 
@@ -34,7 +34,7 @@
 
 该缓存纯属单进程内存，**不承诺跨 Host 重启或跨实例切换持久化**：
 
-- Host 重启、滚动发版、或负载均衡将设备与产品端路由到不同 Host 实例时，内存快照会丢失（参见 [ADR-0014](0014-salesko-native-host.md)）。
+- Host 重启、滚动发版、或负载均衡将设备与产品端路由到不同 Host 实例时，内存快照会丢失。
 - 快照缺失、被 `live_snapshot_bytes` LRU 淘汰、或收到 `Seen::Missed` / `event: missed` 时，客户端以 `Seen::Run` 作为持久状态锚点，并通过产品的 `Views` 查询接口重同步权威状态；需要完整历史进度的产品仍应自行持久化。
 
 ## 权衡与不做
