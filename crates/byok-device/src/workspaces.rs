@@ -12,6 +12,7 @@ use byok_wire::v9::terminal::MemoryChange;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -226,8 +227,13 @@ impl AgentWorkspaces {
                 code,
                 cause: None,
                 reason: error.to_string(),
-                retryable: match error {
-                    HomeError::Busy | HomeError::OtherTenant | HomeError::Io(_) => true,
+                retryable: match &error {
+                    HomeError::Busy | HomeError::OtherTenant => true,
+                    // Only the user can say whose homes these are, see `home/tenants.rs`.
+                    HomeError::Io(error) => !matches!(
+                        error.kind(),
+                        ErrorKind::InvalidData | ErrorKind::AlreadyExists
+                    ),
                     HomeError::Collision
                     | HomeError::InvalidAgent
                     | HomeError::InvalidRun

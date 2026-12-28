@@ -396,25 +396,60 @@ async fn an_installation_renews_only_at_its_own_host() {
     assert!(matches!(revoked, Err(IdentityError::Revoked)));
 }
 
+/// What an agent finds in its home, in a start that is paired with `host`.
+async fn memory_at(host: &Host, device: &Device) -> Option<String> {
+    let root = device.lock();
+    let identity = Identity::open(&root, settings(&host.url), Box::new(device.secrets())).unwrap();
+    if identity
+        .pairing()
+        .is_none_or(|pairing| pairing.origin != host.url)
+    {
+        identity.pair(&host.code()).await.unwrap();
+    }
+    let homes = root.recover().await;
+    homes.acquire("agent", Access::Writer).unwrap().release();
+    fs::read_to_string(device.root().join("agents/agent/MEMORY.md")).ok()
+}
+
 /// The Host chooses the id of a tenant, so another one can use the same.
 #[tokio::test]
 async fn the_homes_go_by_the_host_too() {
     let (here, elsewhere, device) = (Host::start(), Host::start(), Device::new());
-    let memory = device.root().join("agents/agent/MEMORY.md");
-    let work = async |host: &Host| {
-        let root = device.lock();
-        let identity = Identity::open(&root, settings(&host.url), Box::new(device.secrets()));
-        let identity = identity.unwrap();
-        identity.pair(&host.code()).await.unwrap();
-        assert_eq!(identity.installation().unwrap().tenant_id.as_str(), TENANT);
-        let homes = root.recover().await;
-        homes.acquire("agent", Access::Writer).unwrap().release();
-        fs::read_to_string(&memory).ok()
-    };
-    assert_eq!(work(&here).await, None);
-    fs::write(&memory, "mine").unwrap();
-    assert_eq!(work(&elsewhere).await, None);
-    assert_eq!(work(&here).await.unwrap(), "mine");
+    assert_eq!(memory_at(&here, &device).await, None);
+    fs::write(device.root().join("agents/agent/MEMORY.md"), "mine").unwrap();
+    assert_eq!(memory_at(&elsewhere, &device).await, None);
+    assert_eq!(memory_at(&here, &device).await.unwrap(), "mine");
+}
+
+/// Homes of an older version have no mark, and the new pairing is the first thing that this version
+/// does. `Fault` counts the writes of the key store: the new pairing begins with 0 and is there at 3.
+#[tokio::test]
+async fn a_killed_pairing_does_not_give_homes_without_a_mark_to_the_new_tenant() {
+    for stop in 0..=3 {
+        let (here, elsewhere, device) = (Host::start(), Host::start(), Device::new());
+        let identity = device.open(&here.url);
+        identity.pair(&here.code()).await.unwrap();
+        drop(identity);
+        let home = device.root().join("agents/agent");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("MEMORY.md"), "mine").unwrap();
+
+        let code = elsewhere.code();
+        let mut process = device.pair_elsewhere(&elsewhere.url, &code, Some(stop));
+        until_stopped(&mut process);
+        process.kill().unwrap();
+        process.wait().unwrap();
+
+        let known = stored(&device.root(), &device.secrets()).unwrap();
+        let is_new = known.paired.unwrap().origin == elsewhere.url;
+        assert_eq!(is_new, stop == 3);
+        if !is_new {
+            assert_eq!(memory_at(&here, &device).await.unwrap(), "mine", "{stop}");
+        }
+        // The unfinished pairing has another code.
+        assert_eq!(memory_at(&elsewhere, &device).await, None, "{stop}");
+        assert_eq!(memory_at(&here, &device).await.unwrap(), "mine", "{stop}");
+    }
 }
 
 #[tokio::test]

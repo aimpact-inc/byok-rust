@@ -953,8 +953,18 @@ fn a_killed_change_of_the_tenant_mixes_and_loses_nothing() {
 fn homes_of_an_unclear_tenant_stay_where_they_are() {
     let refused = |root: &Path, tenant| {
         let started = start(root, Some(tenant));
-        match started.1.acquire("agent", Access::Writer) {
-            Err(HomeError::Io(error)) => error.to_string(),
+        let workspaces = AgentWorkspaces::new(&started.1, Arc::new(Anybody));
+        let offer = Offer {
+            attempt: AttemptId::new("attempt").unwrap(),
+            agent: AgentId::new("agent").unwrap(),
+            seals_input: false,
+            seals_output: false,
+        };
+        match block_on(workspaces.admit(&offer, "writer")) {
+            Err(Declined::Unable(refusal)) => {
+                assert!(!refusal.retryable, "only a person can help");
+                refusal.reason
+            }
             other => panic!("{other:?}"),
         }
     };
