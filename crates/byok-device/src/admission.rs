@@ -198,6 +198,7 @@ impl Admission for TaskAdmission {
             is_reader,
             resume,
             memory,
+            project: None,
         })
     }
 

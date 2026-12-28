@@ -3905,6 +3905,7 @@ byok-device	byok_device::workspaces::AgentWorkspaces::new	method	new	pub fn byok
 byok-device	byok_device::workspaces::HomeUse	struct	HomeUse	pub struct byok_device::workspaces::HomeUse	all	-
 byok-device	byok_device::workspaces::HomeUse::is_reader	field	is_reader	pub byok_device::workspaces::HomeUse::is_reader: bool	all	-
 byok-device	byok_device::workspaces::HomeUse::memory	field	memory	pub byok_device::workspaces::HomeUse::memory: core::option::Option<byok_device::memory::MemoryAccess>	all	-
+byok-device	byok_device::workspaces::HomeUse::project	field	project	pub byok_device::workspaces::HomeUse::project: core::option::Option<alloc::string::String>	all	-
 byok-device	byok_device::workspaces::HomeUse::resume	field	resume	pub byok_device::workspaces::HomeUse::resume: core::option::Option<byok_runtime::SessionRef>	all	-
 byok-device	byok_device::workspaces::Place	struct	Place	pub struct byok_device::workspaces::Place	all	-
 byok-device	byok_device::workspaces::Place::home	field	home	pub byok_device::workspaces::Place::home: std::path::PathBuf	all	-
