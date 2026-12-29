@@ -1099,6 +1099,80 @@ async fn a_main_thread_that_another_writer_outruns_never_waits_as_a_run() {
 }
 
 #[tokio::test]
+async fn a_queued_home_run_that_expires_without_an_attempt_writes_device_slots_and_wakes_main() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(FILE);
+    let (store, bots) = open(&path).await;
+    for what in [create(), Do::Call(None, send("main", "t1"))] {
+        act(&bots, what, 0).await.unwrap();
+    }
+    bots.step(writer("r1"), None, 1).await.unwrap();
+    bots.step(writer("r2"), None, 1).await.unwrap();
+    let r2_before = store
+        .load_run(&tenant(), &run_id("r2"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r2_before.attempts().next().is_none());
+
+    // r2 expires without an attempt while main waits on the home; hold must still write
+    // SlotsOf::Device so concurrent waiters conflict and existing waiters wake.
+    let expire_at = 1 + WAIT;
+    let first = start("main", "t1", "main-run");
+    assert_eq!(
+        begin(&bots, &first, 2).await.unwrap(),
+        Started::Waits(Full::Home)
+    );
+    let before_rev = store
+        .load_row(&tenant(), "bot.slots", "device/device")
+        .await
+        .unwrap()
+        .map(|row| row.revision);
+    let wake = Step::Execute(run_id("r2"), run::Command::Wake);
+    bots.step(wake, None, expire_at).await.unwrap();
+    let r2 = store
+        .load_run(&tenant(), &run_id("r2"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r2.attempts().next().is_none());
+    assert_eq!(r2.conclusion(), Some(&run::Conclusion::Expired));
+    let after_rev = store
+        .load_row(&tenant(), "bot.slots", "device/device")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    assert!(
+        before_rev.is_none_or(|before| after_rev > before),
+        "expected SlotsOf::Device write: before={before_rev:?} after={after_rev}"
+    );
+    let rooms = bots.rooms(None, 9).await.unwrap();
+    assert!(!rooms.is_empty(), "expected waiting main thread wake room");
+    for room in &rooms {
+        bots.used(room).await.unwrap();
+    }
+
+    bots.step(cancelled("r1"), None, expire_at).await.unwrap();
+    let mut started = None;
+    for _ in 0..16 {
+        let rooms = bots.rooms(None, 9).await.unwrap();
+        if rooms.is_empty() {
+            break;
+        }
+        for room in &rooms {
+            bots.used(room).await.unwrap();
+        }
+        let outcome = begin(&bots, &first, expire_at).await.unwrap();
+        if outcome == Started::Run {
+            started = Some(outcome);
+            break;
+        }
+    }
+    assert_eq!(started, Some(Started::Run));
+}
+
+#[tokio::test]
 async fn two_hosts_that_make_the_same_start_both_find_their_run() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(FILE);

@@ -302,6 +302,7 @@ impl World {
             bot: &self.bot,
             thread: &self.thread,
             card: &self.cards[card],
+            root: None,
             new: turn(&format!("t{}", self.turns.len())),
             step,
         };
@@ -1207,6 +1208,7 @@ fn a_repeated_start_does_not_act_again() {
             bot: &world.bot,
             thread: &world.thread,
             card: &world.cards[&card],
+            root: None,
             new: turn("new"),
             step,
         };
@@ -1275,4 +1277,98 @@ fn an_open_ask_keeps_a_place_for_its_answer() {
         world = world.after(&step, decision);
     }
     assert_eq!(world.thread.queue().len(), QUEUE_MAX);
+}
+
+#[test]
+fn silent_card_end_reports_post_stop_untold_root_and_requires_root_row() {
+    let card_a = CardId::new("c0").unwrap();
+    let card_b = CardId::new("c1").unwrap();
+    let world = World::new(Authority::Bot);
+    let decision = world
+        .end_turn(vec![action("c0"), action("c1")], NOW)
+        .unwrap();
+    let world = world.after(&Move::Ask("a"), decision);
+    let world = world
+        .step(&Move::Decide(card_a.clone(), Verdict::Approve))
+        .step(&Move::Start(card_a.clone(), Some("1"), NOW));
+
+    // Stop and resume Bot after Card A was approved.
+    let stop = Command::SetStanding {
+        bot: &world.bot,
+        standing: Standing::Suspended,
+    };
+    let Decision::Commit { rows, .. } = decide(stop, NOW + 10).unwrap() else {
+        panic!()
+    };
+    let bot = rows
+        .into_iter()
+        .find_map(|row| match row {
+            Row::Bot(bot) => Some(bot),
+            _ => None,
+        })
+        .unwrap();
+    let resume = Command::SetStanding {
+        bot: &bot,
+        standing: Standing::Active,
+    };
+    let Decision::Commit { rows, .. } = decide(resume, NOW + 20).unwrap() else {
+        panic!()
+    };
+    let mut world = world;
+    world.bot = rows
+        .into_iter()
+        .find_map(|row| match row {
+            Row::Bot(bot) => Some(bot),
+            _ => None,
+        })
+        .unwrap();
+
+    // Reject Card B after resume, then finish its follow-up turn while Card A still acts.
+    let world = world
+        .step(&Move::Decide(card_b, Verdict::Reject))
+        .step(&Move::Run);
+    let Decision::Commit { rows, .. } = world.end_turn(vec![], NOW + 40).unwrap() else {
+        panic!()
+    };
+    let mut thread = world.thread.clone();
+    let mut root_t0 = root(&turn("t0"));
+    for row in rows {
+        match row {
+            Row::Thread(next) => thread = next,
+            Row::Root(next) => root_t0 = next,
+            _ => {}
+        }
+    }
+    assert!(thread.untold_roots().contains(&turn("t0")));
+    assert!(root_t0.reports().is_none());
+
+    let end_card = |root| {
+        decide(
+            Command::Card {
+                bot: &world.bot,
+                thread: &thread,
+                card: &world.cards[&card_a],
+                root,
+                new: turn("unused"),
+                step: OnCard::End {
+                    report: ActionReport::Done { result: None },
+                    end: None,
+                },
+            },
+            NOW + 50,
+        )
+    };
+    assert_eq!(end_card(None), Err(Refusal::WrongRow));
+    let Decision::Commit { rows, .. } = end_card(Some(&root_t0)).unwrap() else {
+        panic!()
+    };
+    let told = rows
+        .into_iter()
+        .find_map(|row| match row {
+            Row::Root(root) => Some(root),
+            _ => None,
+        })
+        .expect("silent card end must report post-stop untold root");
+    let reports = told.reports().expect("root must carry reports");
+    assert_eq!(reports.turns, [turn("t1")]);
 }

@@ -583,6 +583,7 @@ fn work_class_inheritance_matrix_keeps_lane_background_and_caps_escalation() {
             bot: &b,
             thread: &w_card,
             card: &card,
+            root: None,
             new: turn_id("t-act-end"),
             step: OnCard::Decide {
                 by: owner(),

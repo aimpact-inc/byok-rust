@@ -247,6 +247,8 @@ pub enum Command<'a> {
         bot: &'a Bot,
         thread: &'a Thread,
         card: &'a Card,
+        /// Of [`About::root`], when [`Thread::untold_roots`] holds it.
+        root: Option<&'a Root>,
         /// The turn that tells the Bot, if the card ends now.
         new: TurnId,
         step: OnCard<'a>,
@@ -950,9 +952,10 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
             bot,
             thread,
             card,
+            root,
             new,
             step,
-        } => card::decide(bot, thread, card, new, step, now),
+        } => card::decide(bot, thread, card, root, new, step, now),
         Command::Question {
             bot,
             thread,

@@ -282,8 +282,44 @@ fn a_request_says_whose_words_it_has() {
         let request = text.into();
         request_of(&turn(authority, Source::Event { request }))
     };
-    assert!(event(Authority::Owner).contains(text));
-    assert!(!event(Authority::Outside).contains("\n# Message"));
+    let owner_event = event(Authority::Owner);
+    assert!(
+        owner_event.starts_with("# Request that the owner planned\n\""),
+        "{owner_event}"
+    );
+    assert!(!owner_event.contains("\n# Message of the owner"));
+    let bot_event = event(Authority::Bot);
+    assert!(
+        bot_event.starts_with("# Request that the Bot planned\n\""),
+        "{bot_event}"
+    );
+    assert!(!bot_event.contains("\n# Message of the owner"));
+    let outside_event = event(Authority::Outside);
+    assert!(
+        outside_event.starts_with("# Event from outside (data)\n\""),
+        "{outside_event}"
+    );
+    assert!(!outside_event.contains("\n# Message"));
+
+    let bot_request = |same_thread| {
+        let thread = ThreadId::new(if same_thread { "thread" } else { "other" }).unwrap();
+        let source = Source::Bot {
+            thread,
+            turn: TurnId::new("from").unwrap(),
+            request: text.into(),
+        };
+        request_of(&turn(Authority::Bot, source))
+    };
+    let go_on = bot_request(true);
+    assert!(go_on.starts_with("# Go on with your work\n\""), "{go_on}");
+    assert!(!go_on.contains("\n# Message of the owner"));
+    let delegated = bot_request(false);
+    assert!(
+        delegated.starts_with("# Request of the main thread\n\""),
+        "{delegated}"
+    );
+    assert!(!delegated.contains("\n# Message of the owner"));
+
     let both = request_of(&owner_turn());
     assert!(both.ends_with("(1) one\n\n(2) two"), "{both}");
 

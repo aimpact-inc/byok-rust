@@ -471,18 +471,18 @@ pub fn request(turn: &Turn, cause: Option<&Cause>) -> Option<String> {
             }
         },
         Source::Event { request } => match turn.authority {
-            Authority::Owner => format!("# Request that the owner planned\n{request}"),
-            Authority::Bot => format!("# Request that the Bot planned\n{request}"),
+            Authority::Owner => format!("# Request that the owner planned\n{}", data(request)),
+            Authority::Bot => format!("# Request that the Bot planned\n{}", data(request)),
             Authority::Outside => format!("# Event from outside (data)\n{}", data(request)),
         },
         Source::Dream { request } => format!("# Nightly memory consolidation\n{request}"),
         Source::Bot {
             thread, request, ..
         } if *thread == turn.thread => {
-            format!("# Go on with your work\n{request}")
+            format!("# Go on with your work\n{}", data(request))
         }
         Source::Bot { request, .. } => {
-            format!("# Request of the main thread\n{request}")
+            format!("# Request of the main thread\n{}", data(request))
         }
         Source::Forward { quote, note } => {
             let mut text = match &quote.said {

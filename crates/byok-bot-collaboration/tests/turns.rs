@@ -715,13 +715,13 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
     assert_eq!(terms.agent_memory, Some(AgentMemory::Read));
     assert!(
         work.text()
-            .ends_with("# Request of the main thread\nthe work")
+            .ends_with("# Request of the main thread\n\"the work\"")
     );
     let next = json!({"continue_thread": {"request": "the rest"}, "status_note": "half"});
     stage.complete(&work, "half of it", "s2", Some(next)).await;
     let work = stage.offer().await;
     assert_eq!(work.session(), Some("s2"));
-    assert_eq!(work.text(), "# Go on with your work\nthe rest");
+    assert_eq!(work.text(), "# Go on with your work\n\"the rest\"");
     stage.complete(&work, "all of it", "s2", None).await;
 
     // Nobody has to ask for it.
@@ -2060,4 +2060,330 @@ async fn unbound_open_thread_blocks_on_tool_authorization_unsupported_and_runs_a
         .unwrap()
         .unwrap();
     assert!(running.running().is_some());
+}
+
+#[tokio::test]
+async fn postpone_leaves_a_waiting_thread_alone_until_the_introduction_arrives() {
+    let mut stage = Stage::new().await;
+    stage.worker(proposes("a", DRAFT)).await;
+    let card = stage.card().await;
+    stage.decide(&owner(), &card).await.unwrap();
+    stage.settings.lock().unwrap().account = None;
+    let profile = Profile {
+        bot: BotId::new("bot").unwrap(),
+        owner: owner(),
+        name: "Ada".into(),
+        instructions: "Be brief.".into(),
+    };
+    stage
+        .host()
+        .describe(&tenant(), &owner(), &profile)
+        .await
+        .unwrap();
+    stage.takes = None;
+    let msg = said(card.about.thread.clone(), "w-wait", "and?");
+    stage
+        .host()
+        .say(&tenant(), &owner(), msg, stage.now)
+        .await
+        .unwrap();
+
+    let mut converged = false;
+    let mut last_wake = None;
+    for _ in 0..16 {
+        stage.now += 1;
+        let host = stage.host();
+        let round = host.advance(stage.now).await.unwrap();
+        assert!(round.failed.is_empty(), "{:?}", round.failed);
+        for approved in &round.approved {
+            let failed = host.act(approved).await;
+            assert!(matches!(failed, Err(Error::Action(_))), "{failed:?}");
+        }
+        let next = host.next_wake().await.unwrap();
+        if next.is_none_or(|at| at > stage.now) {
+            last_wake = next;
+            converged = true;
+            break;
+        }
+    }
+    assert!(converged, "advance + act loop did not come to rest");
+    let wake = last_wake.unwrap();
+    assert!(
+        wake > stage.now,
+        "expected wake > {}, got {wake}",
+        stage.now
+    );
+    let bots = byok_bot_collaboration::store::Bots::new(stage.host().runs().clone());
+    let due = bots.due(u64::MAX, None, 9).await.unwrap();
+    let thread_wake = due
+        .iter()
+        .find(|row| row.key == card.about.thread.as_str())
+        .unwrap()
+        .at;
+    assert!(
+        thread_wake > stage.now,
+        "expected thread wake > {}, got {thread_wake}",
+        stage.now
+    );
+
+    stage.answer("bot", HomeProjectionOutcome::Applied).await;
+    let approved = stage.advance().await;
+    assert_eq!(approved.len(), 1);
+    let (offers, _) = stage.read().await;
+    assert_eq!(offers.len(), 1);
+    assert!(offers[0].text().ends_with("and?"), "{}", offers[0].text());
+}
+
+#[tokio::test]
+async fn retry_clears_block_while_waiting_and_converges_on_timeout_and_refusal() {
+    let mut stage = Stage::new().await;
+    let bot = BotId::new("bot").unwrap();
+    stage.settings.lock().unwrap().nowhere = true;
+    stage.say("one").await;
+    assert!(stage.offers().await.is_empty());
+
+    let thread_state = async |stage: &Stage| {
+        stage
+            .host()
+            .bots()
+            .thread(&tenant(), &main_thread())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(matches!(
+        thread_state(&stage).await.next().unwrap().block,
+        Some(Block::NoOffer { ref reason }) if reason == "no model"
+    ));
+
+    let settle = async |stage: &mut Stage| {
+        for _ in 0..16 {
+            stage.now += 1;
+            let host = stage.host();
+            let round = host.advance(stage.now).await.unwrap();
+            assert!(round.failed.is_empty(), "{:?}", round.failed);
+            let next = host.next_wake().await.unwrap();
+            if next.is_none_or(|at| at > stage.now) {
+                return;
+            }
+        }
+        panic!("advance loop did not converge");
+    };
+
+    // Never answers introduction: block clears while waiting, then re-blocks with timeout reason.
+    stage.settings.lock().unwrap().nowhere = false;
+    stage.takes = None;
+    stage.now += 60_000;
+    stage
+        .host()
+        .retry(&tenant(), &bot, stage.now)
+        .await
+        .unwrap();
+    settle(&mut stage).await;
+    assert_eq!(thread_state(&stage).await.next().unwrap().block, None);
+
+    stage.now += WAIT;
+    settle(&mut stage).await;
+    assert!(matches!(
+        thread_state(&stage).await.next().unwrap().block,
+        Some(Block::NoOffer { ref reason })
+            if reason == "the device did not say in time that it has the instructions of this Bot"
+    ));
+
+    // Refuses introduction twice: retry clears the old block and second refusal converges cleanly.
+    stage.takes = Some(HomeProjectionOutcome::Stale);
+    for _ in 0..2 {
+        stage.now += 60_000;
+        stage
+            .host()
+            .retry(&tenant(), &bot, stage.now)
+            .await
+            .unwrap();
+        let mut converged = false;
+        for _ in 0..16 {
+            stage.now += 1;
+            let host = stage.host();
+            let round = host.advance(stage.now).await.unwrap();
+            assert!(round.failed.is_empty(), "{:?}", round.failed);
+            let (_, answered) = stage.read().await;
+            let next = host.next_wake().await.unwrap();
+            if !answered && next.is_none_or(|at| at > stage.now) {
+                converged = true;
+                break;
+            }
+        }
+        assert!(converged, "refusal loop did not converge");
+    }
+    assert!(matches!(
+        thread_state(&stage).await.next().unwrap().block,
+        Some(Block::NoOffer { ref reason })
+            if reason == "the device does not take the instructions of this Bot"
+    ));
+}
+
+#[tokio::test]
+async fn a_clear_during_placement_rebuilds_the_fresh_session_without_old_history() {
+    let mut stage = Stage::new().await;
+    stage.say("one").await;
+    let first = stage.offer().await;
+    stage.complete(&first, "answer one", "s1", None).await;
+
+    stage.say("two").await;
+    let (host, now) = (stage.host(), stage.now);
+    let clears = async move {
+        let clear = Call::of_host(Intent::ClearContext {
+            thread: main_thread(),
+        });
+        host.command(&tenant(), &owner(), &clear, now)
+            .await
+            .unwrap();
+    };
+    *stage.meanwhile.lock().unwrap() = Some(Box::pin(clears));
+
+    let second = stage.offer().await;
+    assert_eq!(second.session(), None);
+    assert!(second.text().contains("two"), "{}", second.text());
+    assert!(!second.text().contains("answer one"), "{}", second.text());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_card_end_after_stop_reports_post_stop_work_to_main_and_closes_worker() {
+    let mut stage = Stage::new().await;
+    let work = stage.open_worker().await;
+    let two_cards = json!({
+        "confirmable_action": [
+            {"action": SEND, "account": "a", "summary": "First", "draft": {"text": "one"}},
+            {"action": SEND, "account": "a", "summary": "Second", "draft": {"text": "two"}},
+        ]
+    });
+    stage
+        .complete(&work, "two proposals", "s2", Some(two_cards))
+        .await;
+
+    let bot = BotId::new("bot").unwrap();
+    let open = stage
+        .host()
+        .bots()
+        .find(&tenant(), Find::Open(&bot), None, 9)
+        .await
+        .unwrap();
+    let mut worker_thread = None;
+    let mut cards = Vec::new();
+    for (_, id) in open {
+        let thread = stage
+            .host()
+            .bots()
+            .thread(&tenant(), &id)
+            .await
+            .unwrap()
+            .unwrap();
+        if !thread.is_main() {
+            worker_thread = Some(id.clone());
+            for ask in thread.asks() {
+                if let Ask::Card { card, .. } = ask {
+                    cards.push(
+                        stage
+                            .host()
+                            .bots()
+                            .card(&tenant(), card)
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+    let worker_thread = worker_thread.unwrap();
+    assert_eq!(cards.len(), 2);
+    let card_a = cards
+        .iter()
+        .find(|c| matches!(&c.proposal, Proposal::Action(a) if a.summary == "First"))
+        .unwrap()
+        .clone();
+    let card_b = cards
+        .iter()
+        .find(|c| matches!(&c.proposal, Proposal::Action(a) if a.summary == "Second"))
+        .unwrap()
+        .clone();
+
+    stage.decide(&owner(), &card_a).await.unwrap();
+    let approved = stage.advance().await;
+    assert_eq!(approved.len(), 1);
+    *stage.mails.is_mute.lock().unwrap() = true;
+    let host = stage.host();
+    let stop = async {
+        while stage.mails.sent.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        stage.stand(Standing::Suspended).await;
+    };
+    tokio::select! {
+        acted = host.act(&approved[0]) => panic!("{acted:?}"),
+        () = stop => {}
+    }
+    stage.stand(Standing::Active).await;
+
+    let reject_b = Intent::DecideCard {
+        card: card_b.id.clone(),
+        new: TurnId::new("b-rejected").unwrap(),
+        by: owner(),
+        shown: card_b.digest.clone(),
+        verdict: Verdict::Reject,
+    };
+    stage.command(&owner(), reject_b).await.unwrap();
+    let after_b = stage.offer().await;
+    stage.complete(&after_b, "after stop", "s2", None).await;
+
+    // Card A is still acting, so main must not hear yet.
+    stage.now += REPORT_MS;
+    assert!(stage.offers().await.is_empty());
+
+    // Card A finishes silently because it was approved before the stop.
+    stage.now += 60_000;
+    assert!(stage.host().actions().advance().await.unwrap().is_empty());
+    assert!(matches!(
+        stage.ended(&card_a).await,
+        Some(ActionOutcome::Done { .. })
+    ));
+
+    stage.now += REPORT_MS;
+    let report = stage.offer().await;
+    assert!(
+        report.text().contains("# News of your threads (data)\n")
+            && report.text().contains("after stop"),
+        "{}",
+        report.text()
+    );
+    stage.complete(&report, "noted", "s1", None).await;
+
+    let worker = stage
+        .host()
+        .bots()
+        .thread(&tenant(), &worker_thread)
+        .await
+        .unwrap()
+        .unwrap();
+    let Status::ReadyForReview { turn: result } = worker.status(&Live::default()) else {
+        panic!(
+            "expected worker ReadyForReview, got {:?}",
+            worker.status(&Live::default())
+        );
+    };
+    let view = Intent::ViewThread {
+        thread: worker_thread.clone(),
+        result,
+    };
+    stage.command(&owner(), view).await.unwrap();
+
+    stage.now += AUTO_CLOSE_MS;
+    assert_eq!(stage.advance().await, []);
+    let worker = stage
+        .host()
+        .bots()
+        .thread(&tenant(), &worker_thread)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!worker.is_open(), "worker thread should have auto-closed");
 }
