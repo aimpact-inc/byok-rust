@@ -462,6 +462,9 @@ pub(crate) enum State {
     /// After this time nobody sends it any more, and nobody knows whether it arrived.
     Sending {
         until: u64,
+        /// Per-call token so only the Host call that started this attempt marks it unclear.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim: Option<String>,
     },
     Arrived {
         message: Option<String>,
@@ -633,10 +636,18 @@ impl Delivery {
         }
     }
 
-    /// The message is not lost with the time for an answer, when the owner allowed others.
-    pub fn instead(&self, id: String, push: (Route, String), now: u64) -> Option<Self> {
-        let is_too_late = self.state == State::Refused(Refused::TooLate);
-        is_too_late.then(|| self.anew(id, push, now))
+    /// The message is not lost with the time for an answer, when the owner allowed others: the
+    /// old one and the new one. `None` when it is not waiting on a closed reply or was replaced
+    /// before.
+    pub fn instead(&self, id: String, push: (Route, String), now: u64) -> Option<(Self, Self)> {
+        if self.state != State::Refused(Refused::TooLate) || self.is_replaced {
+            return None;
+        }
+        let old = Self {
+            is_replaced: true,
+            ..self.clone()
+        };
+        Some((old, self.anew(id, push, now)))
     }
 
     /// The owner sends it again: the old one and the new one. `None` when it arrived, is on its
@@ -659,7 +670,7 @@ impl Delivery {
     pub fn shown(&self, now: u64) -> Shown<'_> {
         match &self.state {
             State::Waiting { .. } => Shown::OnItsWay,
-            State::Sending { until } if now < *until => Shown::OnItsWay,
+            State::Sending { until, .. } if now < *until => Shown::OnItsWay,
             State::Sending { .. } => Shown::Unknown,
             State::Arrived { .. } => Shown::Arrived,
             State::Refused(why) => Shown::Refused(why),
@@ -702,15 +713,49 @@ impl Delivery {
     pub fn sending(&self, until: u64) -> Self {
         Self {
             attempts: self.attempts + 1,
-            ..self.with(State::Sending { until })
+            ..self.with(State::Sending { until, claim: None })
+        }
+    }
+
+    /// The next attempt, tagged so only this caller can mark its remaining window unclear.
+    pub(crate) fn sending_claimed(&self, until: u64, claim: String) -> Self {
+        Self {
+            attempts: self.attempts + 1,
+            ..self.with(State::Sending {
+                until,
+                claim: Some(claim),
+            })
         }
     }
 
     /// Nobody sends this attempt any more. `None` when that is no news.
     pub fn unclear(&self, attempt: u32, now: u64) -> Option<Self> {
-        let is_sending = matches!(self.state, State::Sending { until } if until > now);
+        let is_sending = matches!(self.state, State::Sending { until, .. } if until > now);
         let is_it = is_sending && self.attempts == attempt;
-        is_it.then(|| self.with(State::Sending { until: now }))
+        is_it.then(|| {
+            self.with(State::Sending {
+                until: now,
+                claim: None,
+            })
+        })
+    }
+
+    /// Marks this attempt unclear only if `claim` matches the caller that started it.
+    pub(crate) fn unclear_claimed(&self, attempt: u32, claim: &str, now: u64) -> Option<Self> {
+        let is_it = self.attempts == attempt
+            && matches!(
+                &self.state,
+                State::Sending {
+                    until,
+                    claim: Some(held),
+                } if *until > now && held == claim
+            );
+        is_it.then(|| {
+            self.with(State::Sending {
+                until: now,
+                claim: None,
+            })
+        })
     }
 
     /// An attempt has ended. `None` when it does not count any more: an echo was faster, or
@@ -782,7 +827,7 @@ impl Delivery {
         match self.state {
             _ if self.is_replaced || self.superseded_at.is_some() => None,
             State::Refused(_) => Some(self.created_at),
-            State::Sending { until } => Some(until),
+            State::Sending { until, .. } => Some(until),
             State::Waiting { .. } | State::Arrived { .. } | State::Superseded { .. } => None,
         }
     }
@@ -829,11 +874,14 @@ mod tests {
 
     #[test]
     fn exhaustive_retraction_and_cancellation_transitions() {
-        // State::Sending { until } carries no platform message ID by construction; message() is
+        // State::Sending carries no platform message ID by construction; message() is
         // Some(_) exclusively on State::Arrived { message: Some(_) }.
         let states = [
             State::Waiting { at: 500 },
-            State::Sending { until: 5_000 },
+            State::Sending {
+                until: 5_000,
+                claim: None,
+            },
             State::Arrived { message: None },
             State::Arrived {
                 message: Some("msg-1".into()),
@@ -962,5 +1010,89 @@ mod tests {
         assert_eq!(saw_waiting_cancel, 12);
         assert_eq!(saw_in_flight_cancel, 6);
         assert_eq!(saw_arrived_cancel, 24);
+    }
+
+    #[test]
+    fn exhaustive_claimed_unclear_transitions() {
+        let unclaimed = base_delivery(State::Waiting { at: 500 }).sending(5_000);
+        assert_eq!(unclaimed.attempts, 1);
+        assert_eq!(
+            unclaimed.state,
+            State::Sending {
+                until: 5_000,
+                claim: None,
+            }
+        );
+        let unclaimed_json = serde_json::to_value(&unclaimed.state).unwrap();
+        assert!(unclaimed_json.get("claim").is_none());
+        assert_eq!(
+            serde_json::from_value::<State>(unclaimed_json).unwrap(),
+            unclaimed.state
+        );
+
+        let claimed = base_delivery(State::Waiting { at: 500 }).sending_claimed(5_000, "a".into());
+        assert_eq!(claimed.attempts, 1);
+        assert_eq!(
+            claimed.state,
+            State::Sending {
+                until: 5_000,
+                claim: Some("a".into()),
+            }
+        );
+        let claimed_json = serde_json::to_value(&claimed.state).unwrap();
+        assert_eq!(claimed_json["claim"], "a");
+        assert_eq!(
+            serde_json::from_value::<State>(claimed_json).unwrap(),
+            claimed.state
+        );
+
+        let states = [
+            State::Waiting { at: 500 },
+            State::Sending {
+                until: 5_000,
+                claim: None,
+            },
+            State::Sending {
+                until: 5_000,
+                claim: Some("a".into()),
+            },
+            State::Sending {
+                until: 5_000,
+                claim: Some("b".into()),
+            },
+            State::Arrived { message: None },
+            State::Refused(Refused::TooLate),
+            State::Superseded { at: 1_000 },
+        ];
+        let mut matched = 0usize;
+        for state in &states {
+            for attempts in 0..=2 {
+                for ask in 0..=2 {
+                    for now in [4_999, 5_000, 5_001] {
+                        let mut delivery = base_delivery(state.clone());
+                        delivery.attempts = attempts;
+                        let expected = attempts == ask
+                            && now < 5_000
+                            && matches!(state, State::Sending { claim: Some(held), .. } if held == "a");
+                        let next = delivery.unclear_claimed(ask, "a", now);
+                        assert_eq!(next.is_some(), expected);
+                        if let Some(next) = next {
+                            matched += 1;
+                            assert_eq!(
+                                next.state,
+                                State::Sending {
+                                    until: now,
+                                    claim: None,
+                                }
+                            );
+                            assert_eq!(next.shown(now), Shown::Unknown);
+                            assert_eq!(next.unclear_claimed(ask, "a", now), None);
+                        }
+                    }
+                }
+            }
+        }
+        // 1 matching state (`claim: Some("a")`) * 3 matching (attempts == ask) * 1 now (< 5_000).
+        assert_eq!(matched, 3);
     }
 }
