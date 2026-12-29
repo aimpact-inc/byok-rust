@@ -134,7 +134,7 @@ struct Agent {
     tells_start: bool,
     /// See [`Turns`].
     counts_cache_apart: bool,
-    /// `None` when it does not tell in which way it is signed in.
+    /// The agent can verify a subscription, in addition to sign-in.
     account: Option<Account>,
     /// Multi-account configuration directory isolation and login metadata (`ADR-0066`).
     accounts: Option<AccountSpec>,
@@ -146,6 +146,8 @@ struct Agent {
 /// What not every agent can do.
 #[derive(Debug)]
 struct Can {
+    /// The native status tells us about login but does not attest to a paid plan.
+    login_only: bool,
     steer: bool,
     effort: bool,
     images: bool,
@@ -156,6 +158,7 @@ struct Can {
 }
 
 const EVERYTHING: Can = Can {
+    login_only: false,
     steer: true,
     effort: true,
     images: true,
@@ -365,6 +368,7 @@ const GROK: Agent = Agent {
     id: "grok",
     oar: "grok",
     can: Can {
+        login_only: true,
         steer: false,
         effort: false,
         images: false,
@@ -422,6 +426,7 @@ const OF_ACP: Agent = Agent {
     id: "",
     oar: "",
     can: Can {
+        login_only: false,
         steer: false,
         effort: false,
         images: false,
@@ -727,6 +732,9 @@ impl Runtime for Cli {
 
     async fn account_status(&self, launch: Launch) -> Result<AccountStatus, OpenError> {
         let found = self.agent.installation(&launch).await?;
+        if self.agent.can.login_only {
+            return subscription::login_status(self.agent.oar, &found, &launch, ASKED_WITHIN).await;
+        }
         let account = self.agent.account()?;
         let asked = account.status(self.agent.question(&found, &launch)?);
         match timeout(ASKED_WITHIN, asked).await {
