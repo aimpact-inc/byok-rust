@@ -768,8 +768,6 @@ impl Runtime for Cli {
         }
         let installation = self.agent.installation(&launch).await?;
         self.agent.refuse_programs(&launch.cwd)?;
-        let workspace = Workspace::new(&launch.cwd);
-        let workspace = workspace.map_err(|error| OpenError::Failed(error.to_string()))?;
         let key = launch.provider_key.clone();
         let servers = launch.mcp_servers.iter().map(|server| server.name.clone());
         let servers = servers.filter(|_| self.agent.reports_mcp).collect();
@@ -809,7 +807,12 @@ impl Runtime for Cli {
         let names = launch.mcp_servers.iter().map(|server| server.name.clone());
         let names = names.collect();
         let options = self.agent.options(launch, dead, more_args)?;
-        let approvals = options.approvals;
+        let workspace = match options.approvals {
+            Some(ApprovalPolicy::Host) => Some(Workspace::new(&options.cwd).map_err(|error| {
+                OpenError::Failed(format!("the working directory cannot be opened: {error}"))
+            })?),
+            Some(ApprovalPolicy::Decline) | None => None,
+        };
         let runtime = oar::runtime(self.agent.oar).map_err(failed)?;
         let session = runtime
             .session(&installation, options)
@@ -837,12 +840,9 @@ impl Runtime for Cli {
                 })
                 .map_err(failed)?
         };
-        let answers = match approvals {
-            Some(ApprovalPolicy::Host) => {
-                Some(approvals::answer(&session, turns.clone(), names, workspace).map_err(failed)?)
-            }
-            Some(ApprovalPolicy::Decline) | None => None,
-        };
+        let answers =
+            workspace.map(|workspace| approvals::answer(&session, turns.clone(), names, workspace));
+        let answers = answers.transpose().map_err(failed)?;
         let control = Arc::new(CliControl {
             session,
             turns,
@@ -978,6 +978,7 @@ impl CliControl {
             let Some(turn) = self.turns.active(prompt, until, None).await? else {
                 return Ok(None);
             };
+            self.turns.stop();
             if accepted(self.session.abort().await).is_ok() {
                 return Ok(Some(turn));
             }
@@ -1000,11 +1001,11 @@ impl Control for CliControl {
     async fn prompt(&self, prompt: UserInput) -> Result<(), ControlError> {
         let input = oar::new_id();
         self.turns.begin(&input)?;
+        if !self.tells_start {
+            self.turns.start(&input);
+        }
         let prompt = native(&prompt).id(&input);
         let Err(refusal) = accepted(self.session.prompt(prompt).await) else {
-            if !self.tells_start {
-                self.turns.start(&input);
-            }
             return Ok(());
         };
         let (end, error) = match refusal.code {

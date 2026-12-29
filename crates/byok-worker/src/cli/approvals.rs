@@ -3,8 +3,8 @@
 use super::turns::Turns;
 use crate::tools::Workspace;
 use oar::{
-    ApprovalDecision, RawEvent, Record, RequestBody, RequestDirection, Session, Subscription,
-    approval_of,
+    AnswerApprovalOutcome, ApprovalDecision, RawEvent, Record, RequestBody, RequestDirection,
+    Session, Subscription, approval_of,
 };
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -39,7 +39,11 @@ pub(super) fn answer(
                 turns.refuse(&tool);
                 ApprovalDecision::Reject { reason: None }
             };
-            session.answer_approval(&id, decision).await;
+            let answered = session.answer_approval(&id, decision).await;
+            if matches!(answered, AnswerApprovalOutcome::Rejected { .. }) {
+                // Without an answer the turn would wait for ever.
+                session.answer_approval(&id, ApprovalDecision::Cancel).await;
+            }
         }
     });
     Ok(subscription)
@@ -67,9 +71,11 @@ fn question(record: &RawEvent) -> Option<Question> {
     // The model writes only the input, so it cannot pass one tool off as another.
     let tool = call["_meta"]["x.ai/tool"]["name"].as_str();
     let tool = tool.unwrap_or("a tool").to_owned();
-    let input = &call["rawInput"];
-    let about = input["tool_name"].as_str().or(input["file_path"].as_str());
-    let about = about.map(Into::into);
+    let field = match &*tool {
+        "use_tool" => "tool_name",
+        _ => "file_path",
+    };
+    let about = call["rawInput"][field].as_str().map(Into::into);
     Some(Question {
         id: id.clone(),
         tool,

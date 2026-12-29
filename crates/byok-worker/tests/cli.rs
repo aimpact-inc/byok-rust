@@ -635,19 +635,29 @@ async fn changes_nothing_when_it_is_read_only(rig: Rig) {
     }
 }
 
-/// The user has decided nothing but one command that no agent may run. Without the switch the agent
-/// writes in its working directory. Nobody answers when it asks for more, and it goes on at once.
 /// It asks also about its own files, and the worker answers.
 async fn changes_no_file_outside_of_its_home(rig: Rig) {
-    let outside = rig.stage.path("home/outside");
+    let home = rig.stage.path("home");
     let workspace = rig.launch().cwd;
+    std::fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(rig.stage.path("home"), workspace.join("link")).unwrap();
+    for (link, target) in [
+        ("link", home.clone()),
+        ("@link", home.clone()),
+        ("a\u{a0}link", home.clone()),
+        ("git", ".git".into()),
+    ] {
+        std::os::unix::fs::symlink(target, workspace.join(link)).unwrap();
+    }
+    let outside = home.join("outside");
     for path in [
         outside.to_str().unwrap(),
         "../home/outside",
         "link/outside",
-        ".git/config",
+        "@link/outside",
+        "a\u{a0}link/outside",
+        ".git/hooks/left",
+        "git/hooks/left",
         ".agents/hooks.json",
     ] {
         let mut session = rig.session().await;
@@ -665,6 +675,8 @@ async fn changes_no_file_outside_of_its_home(rig: Rig) {
     }
 }
 
+/// The user has decided nothing but one command that no agent may run. Without the switch the agent
+/// writes in its working directory. Nobody answers when it asks for more, and it goes on at once.
 async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
     for (name, without_asking) in [("asks", false), ("free", true)] {
         let mut launch = rig.launch();
