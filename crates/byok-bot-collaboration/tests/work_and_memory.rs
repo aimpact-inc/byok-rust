@@ -8,7 +8,10 @@ mod register;
 mod stage;
 mod support;
 
-use byok_bot_collaboration::dream::{Dream, Night, Nightly, preview_consolidation};
+use byok_bot_collaboration::dream::{
+    CompiledConsolidation, DistilledMemoryCandidate, Dream, Night, Nightly, PlannedMemoryWrite,
+    VerbatimResidentCompaction, compile_consolidation_plan, preview_consolidation,
+};
 use byok_bot_collaboration::routine::New as NewRoutine;
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, CardId, PersonId, QuestionId, ThreadId, TurnId};
@@ -1564,4 +1567,403 @@ fn consolidation_plan_skips_empty_dedup_keys() {
     );
     assert!(plan.ops.is_empty());
     assert!(plan.blocked_candidates.is_empty());
+}
+
+fn owner_turn_with(id: &str, msg_id: &str, text: &str, quoted: Vec<&str>, at: u64) -> Turn {
+    Turn {
+        id: turn_id(id),
+        thread: main_thread(),
+        root: turn_id(id),
+        ordinal: 1,
+        authority: Authority::Owner,
+        audience: Audience::DirectOwner,
+        work_class: WorkClass::Required,
+        source: Source::Owner {
+            sender: "owner".into(),
+            messages: vec![Message {
+                id: msg_id.into(),
+                text: text.into(),
+                quoted: quoted.into_iter().map(str::to_owned).collect(),
+                images: Vec::new(),
+                received_at: at,
+            }],
+        },
+    }
+}
+
+#[test]
+fn compile_consolidation_plan_orders_retains_before_deletes_and_blocks_unsafe_entries() {
+    let p_global = partition(MemoryScope::Global);
+    let p_other = partition(MemoryScope::project("other").unwrap());
+    let owner_turn = owner_turn_with("t-keep", "m-keep", "Use pnpm", Vec::new(), NOW);
+    let owner_anchor = build_owner_anchor(tenant(), bot(), &owner_turn, "m-keep", 0, 8).unwrap();
+
+    // Exact dedup retains the RealOwnerMessage representative first, then deletes duplicates.
+    // Negation pairs, near-duplicates, cross-project duplicates, and stale owner entries stay out.
+    let entries = vec![
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/dup-unanchored.md".into(),
+            revision: "rev-dup".into(),
+            text: "Use pnpm".into(),
+            anchor: None,
+            valid_from: None,
+            valid_until: None,
+        },
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/owner-keep.md".into(),
+            revision: "rev-owner".into(),
+            text: "Use pnpm".into(),
+            anchor: Some(owner_anchor.clone()),
+            valid_from: None,
+            valid_until: None,
+        },
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/neg-pos.md".into(),
+            revision: "rev-pos".into(),
+            text: "允许自动发布".into(),
+            anchor: None,
+            valid_from: None,
+            valid_until: None,
+        },
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/neg-no.md".into(),
+            revision: "rev-no".into(),
+            text: "不允许自动发布".into(),
+            anchor: Some(owner_anchor.clone()),
+            valid_from: None,
+            valid_until: Some(NOW.saturating_sub(1)),
+        },
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/near.md".into(),
+            revision: "rev-near".into(),
+            text: "  use  PNPM ".into(),
+            anchor: None,
+            valid_from: None,
+            valid_until: None,
+        },
+        MemoryEntryRef {
+            partition: p_other.clone(),
+            path: "notes/projects/other/same.md".into(),
+            revision: "rev-other".into(),
+            text: "Use pnpm".into(),
+            anchor: None,
+            valid_from: None,
+            valid_until: None,
+        },
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/conflict-a.md".into(),
+            revision: "rev-ca".into(),
+            text: "ship weekly".into(),
+            anchor: Some(owner_anchor.clone()),
+            valid_from: None,
+            valid_until: Some(100),
+        },
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/conflict-b.md".into(),
+            revision: "rev-cb".into(),
+            text: "ship weekly".into(),
+            anchor: Some(owner_anchor),
+            valid_from: Some(100),
+            valid_until: None,
+        },
+    ];
+
+    // Compaction moves lines verbatim from an oversized MEMORY.md into notes/global/details.md.
+    let detail_line = "详细构建说明：".to_owned() + &"a".repeat(2900);
+    let before_resident = format!("# Index\n{detail_line}\n{detail_line}\n{detail_line}\n");
+    assert!(before_resident.len() > MOST_RESIDENT_BYTES);
+    let compaction = VerbatimResidentCompaction {
+        expected_resident_revision: "rev-mem".into(),
+        before_resident,
+        after_resident: "# Index\n".into(),
+        target_path: "notes/global/details.md".into(),
+        expected_target_revision: "rev-target".into(),
+        before_target: String::new(),
+        after_target: format!("{detail_line}\n"),
+    };
+
+    let compiled: CompiledConsolidation = compile_consolidation_plan(
+        Night::new("2026-01-01").unwrap(),
+        &p_global,
+        &owner(),
+        &entries,
+        &[],
+        Some(&compaction),
+    );
+    assert!(compiled.pending_confirmations.is_empty());
+    assert_eq!(
+        compiled.writes,
+        vec![
+            PlannedMemoryWrite {
+                path: "notes/global/owner-keep.md".into(),
+                expected_revision: "rev-owner".into(),
+                content: "Use pnpm".into(),
+            },
+            PlannedMemoryWrite {
+                path: "notes/global/details.md".into(),
+                expected_revision: "rev-target".into(),
+                content: format!("{detail_line}\n"),
+            },
+            PlannedMemoryWrite {
+                path: "MEMORY.md".into(),
+                expected_revision: "rev-mem".into(),
+                content: "# Index\n".into(),
+            },
+            PlannedMemoryWrite {
+                path: "notes/global/dup-unanchored.md".into(),
+                expected_revision: "rev-dup".into(),
+                content: String::new(),
+            },
+        ]
+    );
+    assert!(compiled.plan.blocked_candidates.len() >= 3);
+}
+
+#[test]
+fn compile_consolidation_plan_gates_distilled_and_rejects_rewritten_compaction() {
+    let p_global = partition(MemoryScope::Global);
+    let p_other = partition(MemoryScope::project("repo-b").unwrap());
+
+    // 1. Partial quote that drops the negation word: NeedsConfirmation when unconfirmed,
+    //    allowed only with an exact PromotionConfirmation.
+    let neg_text = "不允许自动发布";
+    let partial = "允许自动发布";
+    let neg_start = neg_text.find(partial).unwrap();
+    let neg_turn = owner_turn_with("t-neg", "m-neg", neg_text, Vec::new(), NOW);
+    let neg_anchor = build_owner_anchor(
+        tenant(),
+        bot(),
+        &neg_turn,
+        "m-neg",
+        neg_start,
+        neg_text.len(),
+    )
+    .unwrap();
+    let unconfirmed = DistilledMemoryCandidate {
+        partition: p_global.clone(),
+        path: "notes/global/unconfirmed.md".into(),
+        expected_revision: "rev-u".into(),
+        content: partial.into(),
+        anchor: Some(neg_anchor.clone()),
+        turn: neg_turn.clone(),
+        confirmation: None,
+    };
+
+    // 2. Quote taken from `message.quoted` (not `message.text`): UnverifiedCandidate.
+    let quoted_turn = owner_turn_with("t-q", "m-q", "请看引用", vec!["永远用 npm"], NOW);
+    let quoted_anchor = MemoryOriginAnchor {
+        tenant: tenant(),
+        bot_id: bot(),
+        thread_id: main_thread(),
+        turn_id: turn_id("t-q"),
+        message_id: "m-q".into(),
+        sender: "owner".into(),
+        origin: VerifiedOrigin::RealOwnerMessage,
+        verbatim_quote: "永远用 npm".into(),
+        quote_start: 0,
+        quote_end: "请看引用".len(),
+        message_sha256: sha256("请看引用".as_bytes()),
+        recorded_at: NOW,
+    };
+    let quoted_cand = DistilledMemoryCandidate {
+        partition: p_global.clone(),
+        path: "notes/global/quoted.md".into(),
+        expected_revision: "rev-q".into(),
+        content: "永远用 npm".into(),
+        anchor: Some(quoted_anchor.clone()),
+        turn: quoted_turn,
+        confirmation: Some(confirmation(
+            MemoryScope::Global,
+            "永远用 npm",
+            &quoted_anchor,
+        )),
+    };
+
+    // 3. Routine/scheduled Event carrying Authority::Owner: UnverifiedCandidate.
+    let event_turn = Turn {
+        id: turn_id("t-ev"),
+        thread: main_thread(),
+        root: turn_id("t-ev"),
+        ordinal: 1,
+        authority: Authority::Owner,
+        audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
+        source: Source::Event {
+            request: "自动打开发布开关".into(),
+        },
+    };
+    let event_anchor = MemoryOriginAnchor {
+        tenant: tenant(),
+        bot_id: bot(),
+        thread_id: main_thread(),
+        turn_id: turn_id("t-ev"),
+        message_id: "m-ev".into(),
+        sender: "owner".into(),
+        origin: VerifiedOrigin::RealOwnerMessage,
+        verbatim_quote: "自动打开发布开关".into(),
+        quote_start: 0,
+        quote_end: "自动打开发布开关".len(),
+        message_sha256: sha256("自动打开发布开关".as_bytes()),
+        recorded_at: NOW,
+    };
+    let event_cand = DistilledMemoryCandidate {
+        partition: p_global.clone(),
+        path: "notes/global/event.md".into(),
+        expected_revision: "rev-e".into(),
+        content: "自动打开发布开关".into(),
+        anchor: Some(event_anchor.clone()),
+        turn: event_turn,
+        confirmation: Some(confirmation(
+            MemoryScope::Global,
+            "自动打开发布开关",
+            &event_anchor,
+        )),
+    };
+
+    // 4. Cross-partition candidate and path collision against a confirmed candidate.
+    let cross_cand = DistilledMemoryCandidate {
+        partition: p_other,
+        path: "notes/projects/repo-b/x.md".into(),
+        expected_revision: "rev-x".into(),
+        content: "keep separate".into(),
+        anchor: None,
+        turn: neg_turn.clone(),
+        confirmation: None,
+    };
+    let confirmed_turn = owner_turn_with("t-ok", "m-ok", "偏好简体中文", Vec::new(), NOW);
+    let confirmed_text = "偏好简体中文";
+    let confirmed_anchor = build_owner_anchor(
+        tenant(),
+        bot(),
+        &confirmed_turn,
+        "m-ok",
+        0,
+        confirmed_text.len(),
+    )
+    .unwrap();
+    let confirmed_cand = DistilledMemoryCandidate {
+        partition: p_global.clone(),
+        path: "notes/global/lang.md".into(),
+        expected_revision: "rev-lang".into(),
+        content: confirmed_text.into(),
+        anchor: Some(confirmed_anchor.clone()),
+        turn: confirmed_turn.clone(),
+        confirmation: Some(confirmation(
+            MemoryScope::Global,
+            confirmed_text,
+            &confirmed_anchor,
+        )),
+    };
+    let colliding_cand = DistilledMemoryCandidate {
+        path: "notes/global/lang.md".into(),
+        expected_revision: "rev-lang-dup".into(),
+        ..confirmed_cand.clone()
+    };
+    let wrong_scope_path = DistilledMemoryCandidate {
+        path: "notes/projects/repo-b/leak.md".into(),
+        expected_revision: "rev-leak".into(),
+        ..confirmed_cand.clone()
+    };
+
+    // 5. Compaction that sneaks a reworded line must be rejected entirely.
+    let rewritten = VerbatimResidentCompaction {
+        expected_resident_revision: "rev-mem".into(),
+        before_resident: "用 pnpm\n".into(),
+        after_resident: "见 notes/global/rules.md\n".into(),
+        target_path: "notes/global/rules.md".into(),
+        expected_target_revision: "rev-t".into(),
+        before_target: String::new(),
+        after_target: "允许用 npm\n".into(),
+    };
+
+    let compiled = compile_consolidation_plan(
+        Night::new("2026-01-01").unwrap(),
+        &p_global,
+        &owner(),
+        &[],
+        &[
+            unconfirmed.clone(),
+            quoted_cand,
+            event_cand,
+            cross_cand,
+            confirmed_cand.clone(),
+            colliding_cand,
+            wrong_scope_path,
+        ],
+        Some(&rewritten),
+    );
+    assert_eq!(compiled.pending_confirmations, vec![unconfirmed]);
+    assert_eq!(
+        compiled.writes,
+        vec![PlannedMemoryWrite {
+            path: "notes/global/lang.md".into(),
+            expected_revision: "rev-lang".into(),
+            content: confirmed_text.into(),
+        }]
+    );
+    assert_eq!(compiled.plan.blocked_candidates.len(), 7);
+
+    // Oversized post-compaction MEMORY.md is also rejected.
+    let oversized_after = VerbatimResidentCompaction {
+        expected_resident_revision: "rev-mem".into(),
+        before_resident: "x".repeat(MOST_RESIDENT_BYTES + 1),
+        after_resident: "x".repeat(MOST_RESIDENT_BYTES + 1),
+        target_path: "notes/global/rules.md".into(),
+        expected_target_revision: "rev-t".into(),
+        before_target: String::new(),
+        after_target: "x".repeat(MOST_RESIDENT_BYTES + 1),
+    };
+    let still_big = compile_consolidation_plan(
+        Night::new("2026-01-01").unwrap(),
+        &p_global,
+        &owner(),
+        &[],
+        &[],
+        Some(&oversized_after),
+    );
+    assert!(still_big.writes.is_empty());
+    assert_eq!(still_big.plan.blocked_candidates.len(), 1);
+}
+
+#[test]
+fn compile_consolidation_plan_blocks_duplicate_paths_in_exact_merge_group() {
+    let p_global = partition(MemoryScope::Global);
+    let entries = vec![
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/same.md".into(),
+            revision: "rev-1".into(),
+            text: "Use pnpm".into(),
+            anchor: None,
+            valid_from: None,
+            valid_until: None,
+        },
+        MemoryEntryRef {
+            partition: p_global.clone(),
+            path: "notes/global/same.md".into(),
+            revision: "rev-2".into(),
+            text: "Use pnpm".into(),
+            anchor: None,
+            valid_from: None,
+            valid_until: None,
+        },
+    ];
+    let compiled = compile_consolidation_plan(
+        Night::new("2026-01-01").unwrap(),
+        &p_global,
+        &owner(),
+        &entries,
+        &[],
+        None,
+    );
+    assert!(compiled.plan.ops.is_empty());
+    assert!(compiled.writes.is_empty());
+    assert_eq!(compiled.plan.blocked_candidates.len(), 1);
 }

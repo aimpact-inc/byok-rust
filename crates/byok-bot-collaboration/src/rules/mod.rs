@@ -42,9 +42,11 @@ pub use deed::{
     Reactions,
 };
 pub use dream::{
-    ConsolidationAction, ConsolidationOp, ConsolidationPlan, ConsolidationSnapshot,
-    ConsolidationSnapshotFile, PlanConflict, RollbackConflict, RollbackEntry, RollbackOutcome,
-    build_consolidation_plan, plan_rollback,
+    CompiledConsolidation, ConsolidationAction, ConsolidationOp, ConsolidationPlan,
+    ConsolidationSnapshot, ConsolidationSnapshotFile, DistilledMemoryCandidate, PlanConflict,
+    PlannedMemoryWrite, RollbackConflict, RollbackEntry, RollbackOutcome,
+    VerbatimResidentCompaction, build_consolidation_plan, compile_consolidation_plan,
+    plan_rollback,
 };
 pub use memory::{
     AnchorError, DedupDecision, MOST_RESIDENT_BYTES, MemoryEntryRef, MemoryOriginAnchor,
