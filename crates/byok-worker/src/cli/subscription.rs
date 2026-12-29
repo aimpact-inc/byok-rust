@@ -93,7 +93,7 @@ pub(super) async fn login_status(
     })
 }
 
-fn query_options(launch: &Launch, timeout: Duration) -> QueryOptions {
+pub(super) fn query_options(launch: &Launch, timeout: Duration) -> QueryOptions {
     let mut query = QueryOptions::new(&launch.cwd).timeout(timeout);
     for (name, value) in &launch.env {
         if let (Some(name), Some(value)) = (name.to_str(), value.to_str()) {

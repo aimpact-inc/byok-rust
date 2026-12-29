@@ -205,18 +205,7 @@ async fn session(
         }) => {
             let redactor = Redactor::new(None, &[]);
             let listing = pi::list_providers(records.into(), executable.into());
-            let answer = tokio::select! {
-                answer = listing => answer,
-                frame = frames.recv() => return match frame.transpose()? {
-                    None => Ok(()),
-                    Some(_) => Err(PipeError::Unexpected("no session is open")),
-                },
-            };
-            match answer {
-                Ok(presets) => send(out, ToDevice::Providers(presets)).await,
-                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
-            }
-            return Ok(());
+            return answer(out, frames, listing, ToDevice::Providers, &redactor).await;
         }
         Some(ToWorker::ListModels {
             records,
@@ -242,18 +231,7 @@ async fn session(
                 *provider,
                 key,
             );
-            let answer = tokio::select! {
-                answer = listing => answer,
-                frame = frames.recv() => return match frame.transpose()? {
-                    None => Ok(()),
-                    Some(_) => Err(PipeError::Unexpected("no session is open")),
-                },
-            };
-            match answer {
-                Ok(models) => send(out, ToDevice::Models(models)).await,
-                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
-            }
-            return Ok(());
+            return answer(out, frames, listing, ToDevice::Models, &redactor).await;
         }
         Some(ToWorker::AccountStatus {
             runtime,
@@ -267,18 +245,7 @@ async fn session(
                 let driver = find_driver(&drivers, &runtime, &records)?;
                 driver.account_status(launch).await
             };
-            let answer = tokio::select! {
-                answer = query => answer,
-                frame = frames.recv() => return match frame.transpose()? {
-                    None => Ok(()),
-                    Some(_) => Err(PipeError::Unexpected("no session is open")),
-                },
-            };
-            match answer {
-                Ok(status) => send(out, ToDevice::AccountStatus(status)).await,
-                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
-            }
-            return Ok(());
+            return answer(out, frames, query, ToDevice::AccountStatus, &redactor).await;
         }
         Some(ToWorker::AccountUsage {
             runtime,
@@ -292,18 +259,21 @@ async fn session(
                 let driver = find_driver(&drivers, &runtime, &records)?;
                 driver.account_usage(launch).await
             };
-            let answer = tokio::select! {
-                answer = query => answer,
-                frame = frames.recv() => return match frame.transpose()? {
-                    None => Ok(()),
-                    Some(_) => Err(PipeError::Unexpected("no session is open")),
-                },
+            return answer(out, frames, query, ToDevice::AccountUsage, &redactor).await;
+        }
+        Some(ToWorker::AgentModels {
+            runtime,
+            records,
+            cwd,
+            executable,
+        }) => {
+            let redactor = Redactor::new(None, &[]);
+            let launch = probe_launch(cwd, executable);
+            let query = async {
+                let driver = find_driver(&drivers, &runtime, &records)?;
+                driver.models(launch).await
             };
-            match answer {
-                Ok(usage) => send(out, ToDevice::AccountUsage(usage)).await,
-                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
-            }
-            return Ok(());
+            return answer(out, frames, query, ToDevice::Models, &redactor).await;
         }
         Some(ToWorker::Prepare(mut input)) => {
             input.env = std::env::vars_os().collect();
@@ -318,18 +288,7 @@ async fn session(
                 let runtime = (driver.runtime)(Arc::new(trees));
                 runtime.prepare(*input).await
             };
-            let answer = tokio::select! {
-                answer = query => answer,
-                frame = frames.recv() => return match frame.transpose()? {
-                    None => Ok(()),
-                    Some(_) => Err(PipeError::Unexpected("no session is open")),
-                },
-            };
-            match answer {
-                Ok(prepared) => send(out, ToDevice::Prepared(prepared)).await,
-                Err(error) => send(out, ToDevice::Refused(refusal(error, &redactor))).await,
-            }
-            return Ok(());
+            return answer(out, frames, query, ToDevice::Prepared, &redactor).await;
         }
         Some(_) => return Err(PipeError::Unexpected("the launch comes first")),
     };
@@ -467,6 +426,7 @@ async fn session(
                 | ToWorker::ListModels { .. }
                 | ToWorker::AccountStatus { .. }
                 | ToWorker::AccountUsage { .. }
+                | ToWorker::AgentModels { .. }
                 | ToWorker::Prepare(_)
                 | ToWorker::Key(_)
                 | ToWorker::SearchKeys(_),
@@ -475,6 +435,27 @@ async fn session(
             }
         }
     }
+}
+
+/// Answers the only question of a worker that opens no session. The device takes it back by closing
+/// the pipe.
+async fn answer<T>(
+    out: &mpsc::Sender<ToDevice>,
+    frames: &mut Frames,
+    query: impl Future<Output = Result<T, OpenError>>,
+    frame: impl FnOnce(T) -> ToDevice,
+    redactor: &Redactor,
+) -> Result<(), PipeError> {
+    let answer = tokio::select! {
+        answer = query => answer,
+        frame = frames.recv() => return match frame.transpose()? {
+            None => Ok(()),
+            Some(_) => Err(PipeError::Unexpected("no session is open")),
+        },
+    };
+    let answer = answer.map_or_else(|error| ToDevice::Refused(refusal(error, redactor)), frame);
+    send(out, answer).await;
+    Ok(())
 }
 
 fn find(drivers: &[Driver], launch: &pipe::Launch) -> Result<Box<dyn Runtime>, OpenError> {

@@ -323,6 +323,41 @@ async fn grok_build_reports_login_separately_from_subscription_and_model_availab
     ));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_lists_the_models_that_a_launch_can_name() {
+    use std::os::unix::fs::symlink;
+    let (_directory, stage) = stage();
+    let bin = stage.path("bin");
+    fs::create_dir(&bin).unwrap();
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stage/agent.sh");
+    symlink(agent, bin.join("codex")).unwrap();
+    fs::write(bin.join("version"), "codex-cli 0.180.0").unwrap();
+    fs::write(
+        bin.join("models"),
+        r#"{"data":[{"model":"m-large","displayName":"M Large"},{"model":"m-old","hidden":true},{"model":"m-small"}]}"#,
+    )
+    .unwrap();
+    let mut launch = stage.launch();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    launch.env.insert("PATH".into(), path.into());
+    let home = stage.path("workspace");
+    launch.env.insert("HOME".into(), home.into());
+    launch.executable = Some(bin.join("codex"));
+    let program = env!("CARGO_BIN_EXE_byok-worker").into();
+    let workers = Workers::open(program, &stage.path("records")).unwrap();
+    let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
+    let mut runtimes = runtimes.into_iter();
+    let codex = runtimes.find(|r| r.descriptor().id.as_str() == "codex");
+    let models = codex.unwrap().models(launch).await.unwrap();
+    let models: Vec<_> = models.into_iter().map(|m| (m.id, m.name)).collect();
+    let expected = [
+        ("m-large".to_owned(), Some("M Large".to_owned())),
+        ("m-small".to_owned(), None),
+    ];
+    assert_eq!(models, expected);
+}
+
 // --- The key ------------------------------------------------------------------------------------
 
 /// The agent writes the key down backwards, so that the search does not find it.

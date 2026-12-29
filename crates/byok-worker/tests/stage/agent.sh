@@ -8,6 +8,16 @@ case "$*" in
 "models") cat "$here/account" ;;
 "app-server --help") echo "Usage: codex app-server" ;;
 "--setting-sources=user auth status --json") cat "$here/account" ;;
+*"app-server --listen stdio://")
+    while read -r line; do
+        id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+        case "$line" in
+        *'"method":"model/list"'*) result=$(cat "$here/models") ;;
+        *) result='{}' ;;
+        esac
+        [ -z "$id" ] || printf '{"id":%s,"result":%s}\n' "$id" "$result"
+    done
+    ;;
 *app-server)
     read -r _
     echo '{"id":0,"result":{}}'
