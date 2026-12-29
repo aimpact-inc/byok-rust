@@ -450,13 +450,13 @@ pub(crate) async fn execute_delegated_search_observed(
     if calls_used >= cfg.max_calls {
         return fail(SearchDelegateError::CallLimitReached, calls_used);
     }
-    calls_used += 1;
-    sent.store(calls_used, Ordering::SeqCst);
     let cli_result = {
         let _lock = match lock_home(&cfg.codex_home).await {
             Ok(lock) => lock,
-            Err(error) => return fail(error, calls_used - 1),
+            Err(error) => return fail(error, calls_used),
         };
+        calls_used += 1;
+        sent.store(calls_used, Ordering::SeqCst);
         cli.search(
             &cfg.codex_home,
             &cfg.cwd,
@@ -1687,5 +1687,37 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(cli.calls.load(Ordering::SeqCst), 0);
         assert_eq!(metered.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_waiting_for_cli_lock_reports_zero_sent_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.path().join(LOCK_FILE))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let mut cfg = DelegatedSearchConfig::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+            false,
+        );
+        cfg.fast_path_enabled = false;
+        let cli = StubCli {
+            calls: AtomicUsize::new(0),
+            result: Err(SearchDelegateError::Unavailable("unused")),
+        };
+        let sent = AtomicUsize::new(0);
+        let timed_out = timeout(
+            Duration::from_millis(120),
+            execute_delegated_search_observed(&cfg, &cli_query(), &cli, None, &sent),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert_eq!(cli.calls.load(Ordering::SeqCst), 0);
     }
 }
