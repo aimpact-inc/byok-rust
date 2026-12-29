@@ -6,14 +6,15 @@ mod register;
 mod support;
 
 use async_trait::async_trait;
-use byok_host::runs::{Added, Followed, Follower, Runs, Work};
+use byok_host::runs::{Added, Followed, Follower, Join, Refused, Runs, Step as HostStep, Work};
 use byok_kernel::attempt::{self, Message, Refusal, Report};
-use byok_kernel::run::{self, Conclusion, Home, Phase, Retry};
+use byok_kernel::run::{self, Change, Conclusion, Home, Phase, Retry};
 use byok_kernel::{AttemptId, Executor, InstallationId, RunId, TenantId};
 use byok_store::blobs::BlobId;
-use byok_store::runs::{RowChange, RunError, RunStore as _, Step};
+use byok_store::runs::{JoinError, RowChange, RunError, RunStore as _, Step};
 use byok_store::{AttemptStore, FileBlobs, Mail, SqliteStore, StoreError};
 use serde_json::json;
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
@@ -387,4 +388,213 @@ async fn work_that_a_follower_adds_passes_the_check_of_its_blobs() {
     let key = format!("{device}/{}", id.hex());
     let row = host.store.load_row(&owner, "blob-readers", &key).await;
     assert_eq!(row.unwrap().unwrap().value, "text/plain");
+}
+
+fn sealed_input_envelope() -> serde_json::Value {
+    json!({
+        "v": 2,
+        "suite": "byok-sealed-v1.hkdf-sha256.aes-256-gcm",
+        "category": "task-input",
+        "scope": { "id": "scope-1", "epoch": 3, "keyId": "kkkkkkkkkkkkkkkkkkkkkk" },
+        "chainHead": {
+            "seq": 1,
+            "hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        "sender": "sssssssssssssssssssssssssssssssssssssssssss",
+        "salt": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "nonce": "AAAAAAAAAAAAAAAA",
+        "paddedLength": 256,
+        "contentMac": "hmac-sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sig": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "ciphertext": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    })
+}
+
+fn sealed_input_offer(agent: &str, routine: bool) -> serde_json::Value {
+    let mut offer = support::offer_payload(agent);
+    offer.as_object_mut().unwrap().remove("instruction");
+    offer["sealing"] = json!({
+        "scopeId": "scope-1",
+        "epoch": 3,
+        "categories": ["task-input", "task-output"],
+    });
+    offer["sealed"] = sealed_input_envelope();
+    if routine {
+        offer["routineRef"] = json!({
+            "routineId": "r",
+            "definitionVersion": 0,
+            "notAfter": "2026-02-28T23:59:59.999Z",
+        });
+    }
+    offer
+}
+
+fn sealed_output_offer(agent: &str) -> serde_json::Value {
+    let mut offer = support::offer_payload(agent);
+    offer["sealing"] = json!({
+        "scopeId": "scope-1",
+        "epoch": 3,
+        "categories": ["task-output"],
+    });
+    offer
+}
+
+struct AddWork(Mutex<Option<Work>>);
+
+#[async_trait]
+impl Join for AddWork {
+    type Refusal = Infallible;
+
+    async fn join(&self, _: &Change) -> Result<Added, JoinError<Infallible>> {
+        Ok(Added {
+            work: self.0.lock().unwrap().take().into_iter().collect(),
+            ..Added::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn task_bound_sealed_offer_rejects_retries_and_writes_nothing() {
+    let host = Host::open();
+    let owner = tenant("a");
+    let device = installation();
+    register::register(&host.store, &owner, &device).await;
+    let no_retry = Retry {
+        delays: Vec::new(),
+        failures: false,
+    };
+    let custom_retry = Retry {
+        delays: vec![10],
+        failures: false,
+    };
+
+    let bound = sealed_input_offer("agent-1", false);
+    for (run, retry) in [
+        ("default-retry", Retry::default()),
+        ("custom-retry", custom_retry.clone()),
+    ] {
+        let candidate = support::work(run, device.as_str(), &bound, Home::Writer, retry);
+        let refused = host.runs.submit(&owner, candidate, 0).await;
+        assert!(
+            matches!(refused, Err(RunError::JoinRefused(Refused::SealedRetry))),
+            "{refused:?}"
+        );
+        assert!(host.runs.get(&owner, &run_id(run)).await.unwrap().is_none());
+    }
+    assert!(host.mail("a").await.is_empty());
+
+    // `Added::work` from `Join::join` refuses the same combination without committing either run.
+    let joined_work = support::work(
+        "joined-sealed",
+        device.as_str(),
+        &bound,
+        Home::Writer,
+        Retry::default(),
+    );
+    let join = AddWork(Mutex::new(Some(joined_work)));
+    let step = HostStep::Submit(Box::new(work("parent-join", "agent-1", 100)));
+    let refused = host.runs.apply(&owner, step, 0, &join).await;
+    assert!(
+        matches!(refused, Err(RunError::JoinRefused(Refused::SealedRetry))),
+        "{refused:?}"
+    );
+    assert!(
+        host.runs
+            .get(&owner, &run_id("parent-join"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        host.runs
+            .get(&owner, &run_id("joined-sealed"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(host.mail("a").await.is_empty());
+
+    // `Added::work` from `Follower::follow` becomes a backend store error and commits nothing.
+    let counter = Arc::new(Counter {
+        steps: Mutex::default(),
+        more: Mutex::new(Some(support::work(
+            "followed-sealed",
+            device.as_str(),
+            &bound,
+            Home::Writer,
+            Retry::default(),
+        ))),
+    });
+    let followed_runs = Runs::new(Arc::new(host.store.clone()), host.blobs.clone(), counter);
+    let failed = followed_runs
+        .submit(&owner, work("parent-follow", "agent-1", 100), 0)
+        .await;
+    assert!(matches!(failed, Err(RunError::Store(_))), "{failed:?}");
+    assert!(
+        host.runs
+            .get(&owner, &run_id("parent-follow"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        host.runs
+            .get(&owner, &run_id("followed-sealed"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(host.mail("a").await.is_empty());
+
+    // Without retries, the same task-bound sealed offer is accepted.
+    let ok_bound = support::work(
+        "bound-once",
+        device.as_str(),
+        &bound,
+        Home::Writer,
+        no_retry,
+    );
+    host.runs.submit(&owner, ok_bound, 0).await.unwrap();
+    assert!(
+        host.runs
+            .get(&owner, &run_id("bound-once"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Routine templates and output-only sealed offers may still carry retries.
+    let routine = sealed_input_offer("agent-2", true);
+    let ok_routine = support::work(
+        "routine-retry",
+        device.as_str(),
+        &routine,
+        Home::Writer,
+        Retry::default(),
+    );
+    host.runs.submit(&owner, ok_routine, 0).await.unwrap();
+    assert!(
+        host.runs
+            .get(&owner, &run_id("routine-retry"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let output_only = sealed_output_offer("agent-3");
+    let ok_output = support::work(
+        "output-retry",
+        device.as_str(),
+        &output_only,
+        Home::Writer,
+        custom_retry,
+    );
+    host.runs.submit(&owner, ok_output, 0).await.unwrap();
+    assert!(
+        host.runs
+            .get(&owner, &run_id("output-retry"))
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

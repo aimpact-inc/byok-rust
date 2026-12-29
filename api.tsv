@@ -4204,6 +4204,7 @@ byok-host	byok_host::runs::PreparationNotTaken::ReceiptMismatch	variant	ReceiptM
 byok-host	byok_host::runs::Refused	enum	Refused	pub enum byok_host::runs::Refused<R>	all	-
 byok-host	byok_host::runs::Refused::Blob	variant	Blob	pub byok_host::runs::Refused::Blob(byok_host::runs::UnknownBlob)	all	-
 byok-host	byok_host::runs::Refused::Join	variant	Join	pub byok_host::runs::Refused::Join(R)	all	-
+byok-host	byok_host::runs::Refused::SealedRetry	variant	SealedRetry	pub byok_host::runs::Refused::SealedRetry	all	-
 byok-host	byok_host::runs::Runs	struct	Runs	pub struct byok_host::runs::Runs	all	-
 byok-host	byok_host::runs::Runs::advance	method	advance	pub async fn byok_host::runs::Runs::advance(&self, u64) -> core::result::Result<alloc::vec::Vec<(byok_store::runs::Due, byok_store::runs::RunError)>, byok_store::StoreError>	all	-
 byok-host	byok_host::runs::Runs::agent_message	method	agent_message	pub async fn byok_host::runs::Runs::agent_message(&self, &byok_kernel::ids::TenantId, &byok_kernel::ids::InstallationId, &byok_kernel::ids::AttemptId, &byok_wire::v9::common::AgentRef) -> core::result::Result<core::option::Option<byok_host::runs::TaskAgentMessage>, byok_store::StoreError>	all	-

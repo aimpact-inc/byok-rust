@@ -52,7 +52,9 @@ use readers::Readers;
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
-use work::Ready;
+use work::{Ready, ReadyError};
+
+const SEALED_RETRY: &str = "a task-bound sealed offer cannot be retried";
 
 fn backend(error: impl std::error::Error + Send + Sync + 'static) -> StoreError {
     StoreError::Backend(error.into())
@@ -209,6 +211,8 @@ impl Follower for Alone {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused<R = Infallible> {
     Blob(UnknownBlob),
+    /// A task-bound sealed offer has non-empty retry delays.
+    SealedRetry,
     Join(R),
 }
 
@@ -285,7 +289,11 @@ impl<J: Join> runs::Join for Together<'_, J> {
             joined.checks.extend(added.checks);
             joined.rows.extend(added.rows);
             for work in added.work {
-                let ready = work.ready()?;
+                let ready = work.ready().map_err(|error| match error {
+                    ReadyError::SealedRetry if asked => JoinError::Refused(Refused::SealedRetry),
+                    ReadyError::SealedRetry => StoreError::Backend(SEALED_RETRY.into()).into(),
+                    ReadyError::Store(error) => JoinError::Store(error),
+                })?;
                 let submission = &ready.submission;
                 let admitted = readers.admit(self.runs, self.tenant, submission, &ready.offer);
                 admitted.await.map_err(blob(asked))?;
@@ -558,6 +566,9 @@ fn unrefused(error: RunError<Refused>) -> RunError {
         RunError::IdReused => RunError::IdReused,
         RunError::Refused(refusal) => RunError::Refused(refusal),
         RunError::JoinRefused(Refused::Blob(unknown)) => StoreError::Backend(unknown.into()).into(),
+        RunError::JoinRefused(Refused::SealedRetry) => {
+            StoreError::Backend(SEALED_RETRY.into()).into()
+        }
         RunError::JoinRefused(Refused::Join(never)) => match never {},
         RunError::Store(error) => RunError::Store(error),
     }
@@ -630,7 +641,10 @@ impl Runs {
                     submission,
                     request,
                     offer,
-                } = work.ready()?;
+                } = work.ready().map_err(|error| match error {
+                    ReadyError::SealedRetry => RunError::JoinRefused(Refused::SealedRetry),
+                    ReadyError::Store(error) => RunError::Store(error),
+                })?;
                 let step = runs::Step::Submit(submission, request);
                 self.take(tenant, &step, Some(&offer), None, now, join)
                     .await
