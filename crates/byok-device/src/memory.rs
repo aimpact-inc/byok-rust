@@ -18,10 +18,11 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind, Read as _};
+use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 use unicode_normalization::UnicodeNormalization;
@@ -210,6 +211,40 @@ fn read(home: &Directory, name: &str, most: usize) -> Result<Option<Found>, Unus
 /// Of the text of a file. A missing file has that of an empty one.
 fn revision(text: &str) -> String {
     crate::blobs::digest(text.as_bytes())
+}
+
+/// Returns the SHA-256 content revision used for optimistic concurrency on memory files.
+pub fn memory_revision(content: &str) -> String {
+    revision(content)
+}
+
+/// A single readable memory file with its content revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryFile {
+    pub path: String,
+    pub revision: String,
+    pub content: String,
+}
+
+/// Reads `MEMORY.md` and every eligible file under `notes/*`, sorted by path.
+///
+/// Fails closed on hard links, symlinks, non-regular files, invalid UTF-8, or oversized files.
+pub fn list_memory_files(home: &Directory, home_path: &Path) -> io::Result<Vec<MemoryFile>> {
+    let mut files = Vec::new();
+    for (path, _) in entries(home_path)? {
+        if !is_memory(&path) {
+            continue;
+        }
+        let Some(found) = read(home, &path, MOST_NOTE_BYTES).map_err(io::Error::other)? else {
+            continue;
+        };
+        files.push(MemoryFile {
+            path,
+            revision: revision(&found.text),
+            content: found.text,
+        });
+    }
+    Ok(files)
 }
 
 /// Stands for the revision of a file that is too long to read. Whoever names it replaces what nobody
@@ -1102,6 +1137,85 @@ pub struct RollbackReport {
     pub conflicts: Vec<RollbackConflict>,
 }
 
+/// Single planned memory write; an empty `content` deletes the target file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsolidationWrite {
+    pub path: String,
+    pub expected_revision: String,
+    pub content: String,
+}
+
+/// Revision mismatch detected before any snapshot is created or any file is modified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsolidationPrecheckConflict {
+    pub path: String,
+    pub expected_revision: String,
+    pub actual_revision: String,
+}
+
+/// Errors returned before any file in a consolidation plan is written.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConsolidationApplyError {
+    #[error("consolidation precheck failed for {} path(s)", .0.len())]
+    PrecheckFailed(Vec<ConsolidationPrecheckConflict>),
+    #[error("invalid consolidation plan: {0}")]
+    InvalidPlan(String),
+    #[error("consolidation I/O error: {0}")]
+    Io(String),
+}
+
+/// Execution outcome once the plan snapshot has been persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsolidationApplyReport {
+    pub snapshot_id: String,
+    pub applied: Vec<String>,
+    pub pending: Vec<String>,
+    pub conflict: Option<(String, String)>,
+}
+
+fn sanitize_night(night: &str) -> io::Result<String> {
+    let safe_night: String = night
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .collect();
+    if safe_night.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "invalid night key"));
+    }
+    Ok(safe_night)
+}
+
+fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let (mut tmp_file, tmp_path) = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".snapshot-{pid}-{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (file, candidate),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let written = (|| {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, target)?;
+        // Sync the directory entry on Unix so the renamed manifest survives abrupt termination.
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    written
+}
+
 /// Local backup and CAS rollback store kept outside `MEMORY.md` and `notes/`.
 #[derive(Clone, Debug)]
 pub struct MemoryBackupStore {
@@ -1132,6 +1246,152 @@ impl MemoryBackupStore {
     ) -> io::Result<SnapshotManifest> {
         let paths: Vec<String> = planned_after.keys().cloned().collect();
         self.save_snapshot_inner(home, night, &paths, Some(planned_after))
+    }
+
+    /// Validates, snapshots, and applies a batch of consolidation writes in two phases:
+    /// non-empty writes/updates first, then empty-content deletions. Stops immediately on the
+    /// first CAS conflict or write error and reports applied, pending, and conflicting paths.
+    pub fn apply_consolidation(
+        &self,
+        home: &Directory,
+        home_path: &Path,
+        night: &str,
+        writes: &[ConsolidationWrite],
+    ) -> Result<ConsolidationApplyReport, ConsolidationApplyError> {
+        self.apply_consolidation_inner(home, home_path, night, writes, |_, _| {})
+    }
+
+    fn apply_consolidation_inner(
+        &self,
+        home: &Directory,
+        home_path: &Path,
+        night: &str,
+        writes: &[ConsolidationWrite],
+        mut before_write: impl FnMut(usize, &str),
+    ) -> Result<ConsolidationApplyReport, ConsolidationApplyError> {
+        sanitize_night(night)
+            .map_err(|err| ConsolidationApplyError::InvalidPlan(err.to_string()))?;
+        if writes.is_empty() {
+            return Err(ConsolidationApplyError::InvalidPlan(
+                "writes must not be empty".into(),
+            ));
+        }
+        let mut seen_paths = BTreeSet::new();
+        for write in writes {
+            if !is_memory(&write.path) {
+                return Err(ConsolidationApplyError::InvalidPlan(format!(
+                    "not a memory path: {}",
+                    write.path
+                )));
+            }
+            if !seen_paths.insert(write.path.as_str()) {
+                return Err(ConsolidationApplyError::InvalidPlan(format!(
+                    "duplicate path: {}",
+                    write.path
+                )));
+            }
+            let most = if write.path == FILE {
+                MOST_RESIDENT_BYTES
+            } else {
+                MOST_NOTE_BYTES
+            };
+            if write.content.len() > most {
+                return Err(ConsolidationApplyError::InvalidPlan(format!(
+                    "{} would have {} bytes, and at most {most} are allowed",
+                    write.path,
+                    write.content.len()
+                )));
+            }
+        }
+        let mut after_sizes: BTreeMap<String, u64> = entries(home_path)
+            .map_err(|err| ConsolidationApplyError::Io(err.to_string()))?
+            .into_iter()
+            .map(|(path, meta)| (path, meta.len()))
+            .collect();
+        for write in writes {
+            if write.content.is_empty() {
+                after_sizes.remove(&write.path);
+            } else {
+                after_sizes.insert(write.path.clone(), write.content.len() as u64);
+            }
+        }
+        if after_sizes.len() > MOST_FILES {
+            return Err(ConsolidationApplyError::InvalidPlan(format!(
+                "memory would have {} files, and at most {MOST_FILES} are allowed",
+                after_sizes.len()
+            )));
+        }
+        let total_bytes = after_sizes
+            .values()
+            .try_fold(0u64, |acc, &len| acc.checked_add(len))
+            .unwrap_or(u64::MAX);
+        if total_bytes > MOST_SAVED_BYTES {
+            return Err(ConsolidationApplyError::InvalidPlan(format!(
+                "all files together would have {total_bytes} bytes, and at most {MOST_SAVED_BYTES} are allowed"
+            )));
+        }
+
+        let mut conflicts = Vec::new();
+        for write in writes {
+            let found = read(home, &write.path, MOST_NOTE_BYTES)
+                .map_err(|err| ConsolidationApplyError::Io(format!("{}: {err}", write.path)))?;
+            let actual_revision = found.map_or_else(|| revision(""), |f| revision(&f.text));
+            if actual_revision != write.expected_revision {
+                conflicts.push(ConsolidationPrecheckConflict {
+                    path: write.path.clone(),
+                    expected_revision: write.expected_revision.clone(),
+                    actual_revision,
+                });
+            }
+        }
+        if !conflicts.is_empty() {
+            return Err(ConsolidationApplyError::PrecheckFailed(conflicts));
+        }
+
+        // Phase 1 writes/updates retained content; phase 2 removes duplicates.
+        let ordered: Vec<&ConsolidationWrite> = writes
+            .iter()
+            .filter(|w| !w.content.is_empty())
+            .chain(writes.iter().filter(|w| w.content.is_empty()))
+            .collect();
+        let planned_after: BTreeMap<String, String> = ordered
+            .iter()
+            .map(|w| (w.path.clone(), revision(&w.content)))
+            .collect();
+        let manifest = self
+            .save_plan_snapshot(home, night, &planned_after)
+            .map_err(|err| ConsolidationApplyError::Io(err.to_string()))?;
+
+        let mut applied = Vec::new();
+        for (index, write) in ordered.iter().enumerate() {
+            before_write(index, &write.path);
+            let req = Save {
+                path: write.path.clone(),
+                revision: Some(write.expected_revision.clone()),
+                content: write.content.clone(),
+            };
+            match save(home, home_path, &req) {
+                Ok(_) => applied.push(write.path.clone()),
+                Err(err) => {
+                    let pending = ordered[index + 1..]
+                        .iter()
+                        .map(|w| w.path.clone())
+                        .collect();
+                    return Ok(ConsolidationApplyReport {
+                        snapshot_id: manifest.id,
+                        applied,
+                        pending,
+                        conflict: Some((write.path.clone(), err)),
+                    });
+                }
+            }
+        }
+        Ok(ConsolidationApplyReport {
+            snapshot_id: manifest.id,
+            applied,
+            pending: Vec::new(),
+            conflict: None,
+        })
     }
 
     fn save_snapshot_inner(
@@ -1173,13 +1433,7 @@ impl MemoryBackupStore {
         let payload = serde_json::to_vec(&entries).map_err(io::Error::other)?;
         let digest = Sha256::digest(&payload);
         let manifest_sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let safe_night: String = night
-            .chars()
-            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-            .collect();
-        if safe_night.is_empty() {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "invalid night key"));
-        }
+        let safe_night = sanitize_night(night)?;
         let id = format!("{safe_night}-{manifest_sha256}");
         let manifest = SnapshotManifest {
             id: id.clone(),
@@ -1190,7 +1444,7 @@ impl MemoryBackupStore {
         fs::create_dir_all(&self.backup_dir)?;
         let file = self.backup_dir.join(format!("{id}.json"));
         let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-        fs::write(&file, bytes)?;
+        write_atomic(&self.backup_dir, &file, &bytes)?;
         self.prune()?;
         Ok(manifest)
     }
@@ -1316,5 +1570,100 @@ impl MemoryBackupStore {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_consolidation_stops_on_mid_apply_cas_conflict_after_keep_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let home_dir = temp.path().canonicalize().unwrap().join("home");
+        let backup_dir = temp.path().canonicalize().unwrap().join("backups");
+        fs::create_dir_all(home_dir.join("notes/global")).unwrap();
+        fs::write(home_dir.join("notes/global/keep.md"), "before-keep").unwrap();
+        fs::write(home_dir.join("notes/global/dup1.md"), "dup-content").unwrap();
+        fs::write(home_dir.join("notes/global/dup2.md"), "dup-content").unwrap();
+
+        let dir = Directory::open(&home_dir).unwrap();
+        let backups = MemoryBackupStore::new(backup_dir);
+        // Intentionally place deletions before the keep write.
+        let writes = vec![
+            ConsolidationWrite {
+                path: "notes/global/dup1.md".into(),
+                expected_revision: memory_revision("dup-content"),
+                content: String::new(),
+            },
+            ConsolidationWrite {
+                path: "notes/global/dup2.md".into(),
+                expected_revision: memory_revision("dup-content"),
+                content: String::new(),
+            },
+            ConsolidationWrite {
+                path: "notes/global/keep.md".into(),
+                expected_revision: memory_revision("before-keep"),
+                content: "after-keep".into(),
+            },
+        ];
+
+        let mut seen_order = Vec::new();
+        let report = backups
+            .apply_consolidation_inner(&dir, &home_dir, "2026-12-29", &writes, |index, path| {
+                seen_order.push(path.to_owned());
+                if index == 1 {
+                    fs::write(home_dir.join("notes/global/dup1.md"), "external-edit").unwrap();
+                }
+            })
+            .unwrap();
+
+        assert_eq!(
+            seen_order,
+            vec!["notes/global/keep.md", "notes/global/dup1.md"]
+        );
+        assert_eq!(report.applied, vec!["notes/global/keep.md"]);
+        assert_eq!(report.pending, vec!["notes/global/dup2.md"]);
+        let (conflict_path, err) = report.conflict.unwrap();
+        assert_eq!(conflict_path, "notes/global/dup1.md");
+        assert!(err.contains("another content"), "{err}");
+
+        assert_eq!(
+            fs::read_to_string(home_dir.join("notes/global/keep.md")).unwrap(),
+            "after-keep"
+        );
+        assert_eq!(
+            fs::read_to_string(home_dir.join("notes/global/dup1.md")).unwrap(),
+            "external-edit"
+        );
+        assert_eq!(
+            fs::read_to_string(home_dir.join("notes/global/dup2.md")).unwrap(),
+            "dup-content"
+        );
+
+        let progress = backups.inspect_progress(&dir, &report.snapshot_id).unwrap();
+        assert_eq!(progress.applied, vec!["notes/global/keep.md"]);
+        assert_eq!(progress.pending, vec!["notes/global/dup2.md"]);
+        assert_eq!(progress.diverged, vec!["notes/global/dup1.md"]);
+
+        let rollback = backups
+            .rollback_snapshot(&dir, &report.snapshot_id, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(rollback.restored, vec!["notes/global/keep.md"]);
+        assert_eq!(rollback.conflicts.len(), 1);
+        assert_eq!(rollback.conflicts[0].path, "notes/global/dup1.md");
+        assert_eq!(
+            fs::read_to_string(home_dir.join("notes/global/keep.md")).unwrap(),
+            "before-keep"
+        );
+        assert_eq!(
+            fs::read_to_string(home_dir.join("notes/global/dup1.md")).unwrap(),
+            "external-edit"
+        );
+        assert_eq!(
+            fs::read_to_string(home_dir.join("notes/global/dup2.md")).unwrap(),
+            "dup-content"
+        );
     }
 }

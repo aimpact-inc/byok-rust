@@ -15,7 +15,7 @@
 
 mod tenants;
 
-use crate::memory::{self, AgentMemory, Fingerprint, MemoryAccess, MemoryIndex};
+use crate::memory::{self, AgentMemory, Fingerprint, MemoryAccess, MemoryBackupStore, MemoryIndex};
 use crate::restart::{Restart, RestartNeeded};
 use crate::worker::Workers;
 use byok_platform::directory::{Directory, DirectoryId, DirectoryLock, FileVersion};
@@ -48,6 +48,8 @@ const LONGEST_ROOT: usize = 160;
 const RUNS: &str = ".byok/runs";
 /// In a home too, so that it goes with the files that it is made from. It is no part of the memory.
 const MEMORY_INDEX: &str = ".byok/memory-index";
+/// Under `state/<agentId>`, outside the agent home so snapshots never affect `MemoryChange` or recall.
+const MEMORY_BACKUPS: &str = "memory-backups";
 /// The session of each of these directories, in a file of the same name. It is not in the home, so
 /// that no agent changes it by accident.
 const READERS: &str = "readers";
@@ -544,6 +546,17 @@ impl HomeLease {
         let name = Path::new(STATE).join(held.agent.as_str());
         let made = held.root.directory.create_dir_all(&name);
         Some(made.map(|_| held.root.path.join(name)))
+    }
+
+    /// Local consolidation backup store under `state/<agentId>/memory-backups`, outside
+    /// `agents/<agentId>`. Returns `None` for reader leases or after release.
+    pub fn memory_backups(&self) -> Option<io::Result<MemoryBackupStore>> {
+        let held = self.0.as_ref().filter(|held| held.reader.is_none())?;
+        let name = Path::new(STATE)
+            .join(held.agent.as_str())
+            .join(MEMORY_BACKUPS);
+        let made = held.root.directory.create_dir_all(&name);
+        Some(made.map(|_| MemoryBackupStore::new(held.root.path.join(name))))
     }
 
     /// The pinned directory, available only until release.
