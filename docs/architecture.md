@@ -11,6 +11,7 @@ flowchart TB
     worker[byok-worker<br/>唯一认识 oar 和 pi-runtime RPC 的 crate]
   end
   subgraph apps[组合]
+    channels[byok-channels]
     bots[byok-bot-collaboration]
     host[byok-host]
     device[byok-device]
@@ -27,6 +28,7 @@ flowchart TB
     relay[byok-relay-wire]
   end
   cli --> host & device
+  channels --> bots & host & store
   bots --> host & store
   host --> store & wire
   device --> store & wire & runtime & platform
@@ -560,7 +562,7 @@ sequenceDiagram
 
 ### 渠道
 
-`byok_bot_collaboration::messaging` 让主人在聊天平台上和 Bot 说话。产品为平台实现 `Platform`，它只验证和翻译，Host 作决定，规则在 `rules/messaging.rs`。
+`byok_bot_collaboration::messaging` 让主人在聊天平台上和 Bot 说话。平台实现 `Platform`，它只验证和翻译，Host 作决定，规则在 `rules/messaging.rs`。Telegram 和 Discord 由 `byok-channels` 实现，别的平台由产品实现。
 
 ```mermaid
 stateDiagram-v2
@@ -581,6 +583,13 @@ stateDiagram-v2
 - **转发和引用。** 主人转发或引用的别人的话，适配器放进 `Incoming::quoted`，不能放进 `text`。Bot 收到的是标明“别人的话”的数据。主人只转发、自己一个字没写，这个回合的权限是 `Outside`：可以回答和提问，不能要求动作和规则。
 
 `Messaging::due` 列出该发的，产品给每条开一个任务去调用 `Messaging::send`，因为它要等平台。
+
+**Telegram 和 Discord。** 产品用 token 换来一个 `Bot`，按租户加进 `Channels`，再给 `Bot::listen` 开一个任务。产品另外实现两个接口：`Desk` 说一个平台账号是谁、和哪个 Bot 说话，`Words` 写发出去的文案。
+
+- **收。** 只收真人的私聊文字，没绑定的账号由产品决定要不要配对。Telegram 的更新等 Host 存好才确认，进程中途退出不丢。Discord 短暂断线会补上，进程重启或离线几分钟以上的那段收不到。
+- **发。** 平台明确说没收才算没收，超时、断线和 5xx 都算不知道。长文分段发；只要到了一段，后面失败就算不知道，这样 Host 不会整篇重发。两个平台都不能按投递 id 查，所以 `find` 总是答不知道。
+- **停。** `Bot::listen` 自己重连，只有要人处理时才返回：token 失效，Telegram 的消息被别的程序或 webhook 读走，或 Discord 永久关闭连接。
+- **网络。** 两个平台都从产品的机器往外连，不需要公网地址，共用 `Http` 里的一个代理设置。
 
 ## 界面读什么
 

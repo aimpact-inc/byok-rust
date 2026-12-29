@@ -141,7 +141,7 @@
 | `byok-bot-collaboration` | `true` | `Audience / Attention / DeliveryPolicy`、`Unified Outbox`、`WorkingState`、`WorkClass`、`Dream`（不引入 `Group / Topic` 概念） |
 | `byok-device` | — | `M4-13` 多账号管理与周配速策略、`search.rs` HTTP Search API 池、本地文件记忆（8 KiB 常驻上限）与可选检索索引 |
 | `byok-worker` | — | `oar` 驱动全部 OAuth/原生 CLI 订阅；内置 `pi-runtime` 维持 `subscription = false` 与 `Access::{Api, Gateway, Local}` |
-| 产品 Host | — | `Chief Role`、`Topic Lead`、BBS 共享黑板与有界差量投影、具体 IM 适配器、用户授权与前端通知呈现 |
+| 产品 Host | — | `Chief Role`、`Topic Lead`、BBS 共享黑板与有界差量投影、Telegram 和 Discord 以外的 IM 适配器（[ADR-0028](0028-telegram-and-discord.md)）、用户授权与前端通知呈现 |
 
 ---
 

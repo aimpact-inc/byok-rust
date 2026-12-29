@@ -21,6 +21,8 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | `@byok-sdk/bot-collaboration` | `byok-bot-collaboration` | Bot、线程和回合的规则，卡片确认 | 就是现在的同名包，包名不变 |
 | `@byok-sdk/cli` | `byok-cli` | 可执行程序，只做组合 | `client/bin`、`client/lifecycle`、`client/diagnostics` |
 
+`byok-channels` 没有对应的 TS 包，见 [ADR-0028](adr/0028-telegram-and-discord.md)。
+
 `byok-remote` 和 `byok-relay-wire` 没有对应的 TS 包。TS 版的那一部分是示例 `examples/desktop-bot-app/src/host/connect/`，不是公开的包，也没有中继和直连。要不要在 TS 版设这样的包，由 [byok-sdk#3499](https://github.com/aimpact-inc/byok-sdk/issues/3499) 定。
 
 搬完后，TS 公开的包是上面 10 个加 `market-data` 和 `watch-worker`。`protocol`、`core`、`client`、`cloud`、`server`、`cloud-dataplane` 和 `keys` 这七个包不再存在。
