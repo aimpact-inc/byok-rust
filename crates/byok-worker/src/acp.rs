@@ -26,6 +26,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout};
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ERROR_CHARS: usize = 240;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
@@ -37,6 +38,7 @@ struct Profile {
     agent: Agent,
     args: &'static [&'static str],
     env: &'static [(&'static str, &'static str)],
+    auth_method: Option<&'static str>,
     /// Accepts ACP HTTP MCP servers even when `initialize` omits `mcpCapabilities.http`.
     implicit_http: bool,
 }
@@ -46,6 +48,7 @@ const CURSOR: Profile = Profile {
     agent: Agent::Cursor,
     args: &["--disable-auto-update", "acp"],
     env: &[],
+    auth_method: Some("cursor_login"),
     implicit_http: false,
 };
 const DEEPSEEK: Profile = Profile {
@@ -53,6 +56,7 @@ const DEEPSEEK: Profile = Profile {
     agent: Agent::Dsh,
     args: &["--profile", "acp"],
     env: &[],
+    auth_method: None,
     implicit_http: false,
 };
 const HERMES: Profile = Profile {
@@ -60,6 +64,7 @@ const HERMES: Profile = Profile {
     agent: Agent::Hermes,
     args: &["acp"],
     env: &[],
+    auth_method: None,
     implicit_http: true,
 };
 const OMP: Profile = Profile {
@@ -67,6 +72,7 @@ const OMP: Profile = Profile {
     agent: Agent::Omp,
     args: &["acp"],
     env: &[("PI_NO_PTY", "1")],
+    auth_method: None,
     implicit_http: false,
 };
 
@@ -516,18 +522,21 @@ impl Wire {
         .await
     }
 
-    async fn setup(&mut self, method: &str, params: Value) -> Result<Value, ()> {
-        let id = self.send(method, params).await?;
+    async fn setup(&mut self, method: &str, params: Value) -> Result<Value, Option<String>> {
+        let id = self.send(method, params).await.map_err(|()| None)?;
         loop {
-            let msg = self.next().await?;
+            let msg = self.next().await.map_err(|()| None)?;
             if msg.get("method").is_some() {
-                self.reject(&msg).await?;
+                self.reject(&msg).await.map_err(|()| None)?;
                 continue;
             }
-            if msg["id"] != id || msg.get("error").is_some() {
-                return Err(());
+            if msg["id"] != id {
+                return Err(None);
             }
-            return msg.get("result").cloned().ok_or(());
+            if msg.get("error").is_some() {
+                return Err(rpc_error(&msg));
+            }
+            return msg.get("result").cloned().ok_or(None);
         }
     }
 
@@ -569,6 +578,9 @@ impl Peer {
             }
             value.push("127.0.0.1,localhost,::1");
         }
+        let executable = found.executable.clone();
+        let spawn_env = env.clone();
+        let check_cwd = launch.cwd.clone();
         let root = Root {
             program: found.executable,
             args: profile.args.iter().map(Into::into).collect(),
@@ -616,14 +628,45 @@ impl Peer {
         let mcp_servers = launch.mcp_servers;
         let cwd = launch.cwd;
         let started = async {
-            let init = wire.setup("initialize", init_params).await.map_err(|_| {
-                OpenError::Failed(format!(
-                    "{} did not complete ACP initialization",
-                    profile.id
-                ))
-            })?;
+            let init = wire
+                .setup("initialize", init_params)
+                .await
+                .map_err(|detail| {
+                    OpenError::Failed(with_detail(
+                        format!("{} did not complete ACP initialization", profile.id),
+                        detail,
+                    ))
+                })?;
             if init["protocolVersion"] != 1 {
                 return Err(OpenError::Unsupported("acp_version".into()));
+            }
+            if let Some(method) = profile.auth_method
+                && init["authMethods"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|m| m["id"].as_str() == Some(method)))
+            {
+                let has_api_key = ["CURSOR_API_KEY", "GROK_BUILD_API_KEY"].iter().any(|key| {
+                    spawn_env
+                        .get(&OsString::from(key))
+                        .is_some_and(|val| !val.is_empty())
+                });
+                if profile.id == "cursor"
+                    && !has_api_key
+                    && check_cursor_logged_in(&executable, &check_cwd, &spawn_env).await
+                        == Some(false)
+                {
+                    return Err(OpenError::Failed(
+                        "cursor is not logged in; run `cursor-agent login` first".into(),
+                    ));
+                }
+                wire.setup("authenticate", json!({ "methodId": method }))
+                    .await
+                    .map_err(|detail| {
+                        OpenError::Failed(with_detail(
+                            format!("{} could not authenticate", profile.id),
+                            detail,
+                        ))
+                    })?;
             }
             if !mcp_servers.is_empty()
                 && !profile.implicit_http
@@ -658,8 +701,11 @@ impl Peer {
             let reply = wire
                 .setup("session/new", json!({ "cwd": cwd, "mcpServers": servers }))
                 .await
-                .map_err(|_| {
-                    OpenError::Failed(format!("{} refused to open a session", profile.id))
+                .map_err(|detail| {
+                    OpenError::Failed(with_detail(
+                        format!("{} refused to open a session", profile.id),
+                        detail,
+                    ))
                 })?;
             let id = reply["sessionId"]
                 .as_str()
@@ -768,7 +814,10 @@ impl Peer {
                     return Err(());
                 }
                 if msg.get("error").is_some() {
-                    return Ok(Some(failed("the local agent rejected the prompt")));
+                    return Ok(Some(failed(&with_detail(
+                        "the local agent rejected the prompt".into(),
+                        rpc_error(&msg),
+                    ))));
                 }
                 return Ok(Some(match msg["result"]["stopReason"].as_str() {
                     Some("end_turn") => TurnEnd::Completed,
@@ -846,6 +895,40 @@ async fn emit(update: &Value, events: &mpsc::Sender<Event>) -> Result<(), ()> {
             .map_err(|_| ())?;
     }
     Ok(())
+}
+
+async fn check_cursor_logged_in(
+    executable: &Path,
+    cwd: &Path,
+    env: &BTreeMap<OsString, OsString>,
+) -> Option<bool> {
+    let mut cmd = Command::new(executable);
+    cmd.args(["status", "--format", "json"])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(VERSION_TIMEOUT, cmd.output()).await.ok()?.ok()?;
+    let value: Value = serde_json::from_slice(&output.stdout).ok()?;
+    value["isAuthenticated"].as_bool()
+}
+
+fn rpc_error(msg: &Value) -> Option<String> {
+    let raw = msg["error"]["data"]["message"]
+        .as_str()
+        .or_else(|| msg["error"]["message"].as_str())?;
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!compact.is_empty()).then(|| compact.chars().take(MAX_ERROR_CHARS).collect())
+}
+
+fn with_detail(prefix: String, detail: Option<String>) -> String {
+    match detail {
+        Some(detail) if !detail.is_empty() => format!("{prefix}: {detail}"),
+        _ => prefix,
+    }
 }
 
 fn failed(message: &str) -> TurnEnd {
