@@ -465,6 +465,7 @@ impl Workspaces for World {
             },
             prompt: prompt.into(),
             host_approves: prompt == TOOL,
+            own_rules: false,
             time_limit: None,
             result: None,
             tools: None,

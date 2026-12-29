@@ -314,6 +314,7 @@ impl Agent {
             }),
             accounts: Some(self.accounts.to_config()),
             prepare_input: false,
+            only_without_asking: false,
         }
     }
 

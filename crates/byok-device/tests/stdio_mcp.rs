@@ -1238,23 +1238,21 @@ fn test_execution_with_stdio_toolset() {
         )
         .unwrap();
 
+        let runtime = |id, tool_gate| Candidate {
+            runtime: Arc::new(McpCallingRuntime {
+                descriptor: Descriptor {
+                    id,
+                    mcp_servers: true,
+                    resume: true,
+                    tool_gate,
+                    ..ScriptedRuntime::plain().descriptor().clone()
+                },
+                session_ref: "sess-stdio-1".into(),
+            }),
+            executable: None,
+        };
         let make_runtimes = |providers: Arc<Providers>| {
-            Runtimes::new(
-                vec![Candidate {
-                    runtime: Arc::new(McpCallingRuntime {
-                        descriptor: Descriptor {
-                            id: Executor::new("pi").unwrap(),
-                            mcp_servers: true,
-                            resume: true,
-                            tool_gate: true,
-                            ..ScriptedRuntime::plain().descriptor().clone()
-                        },
-                        session_ref: "sess-stdio-1".into(),
-                    }),
-                    executable: None,
-                }],
-                providers,
-            )
+            Runtimes::new(vec![runtime(Executor::new("pi").unwrap(), true)], providers)
         };
 
         // Introduction advertises configuredToolsets without claiming host-mcp-task-context.
@@ -1420,9 +1418,10 @@ fn test_execution_with_stdio_toolset() {
 
         // Task 3: host_approves = true (Host-driven ToolGate via Executions) denies one call and
         // allows one call; denied call never executes on stdio MCP server.
-        let stage_host = stage.join("host_gate");
-        fs::create_dir_all(&stage_host).unwrap();
-        {
+        // A runtime without a gate that decides by its own rules gets the same answers for this server.
+        for own_rules in [false, true] {
+            let stage_host = stage.join(format!("host_gate_{own_rules}"));
+            fs::create_dir_all(&stage_host).unwrap();
             let opened3 = DeviceRoot::open(&root).unwrap();
             let providers3 = Arc::new(Providers::open(&opened3, Box::new(NoSecrets)).unwrap());
             let homes3 = opened3.recover().await;
@@ -1439,12 +1438,19 @@ fn test_execution_with_stdio_toolset() {
                 }],
             )
             .unwrap();
+            let runtimes_host = if own_rules {
+                let id = Executor::new("cli").unwrap();
+                let runtime = runtime(id.clone(), false);
+                Runtimes::new(vec![runtime], providers3).with_own_rules([id].into())
+            } else {
+                make_runtimes(providers3)
+            };
             let admission_host = TaskAdmission::new(
-                make_runtimes(providers3),
-                agent_env,
+                runtimes_host,
+                agent_env.clone(),
                 true,
                 Arc::new(NoBlobs),
-                task_outbox,
+                task_outbox.clone(),
             )
             .with_toolsets(toolsets_host);
             let workspaces_host = Arc::new(AgentWorkspaces::new(&homes3, Arc::new(admission_host)));
@@ -1452,7 +1458,7 @@ fn test_execution_with_stdio_toolset() {
             let (ap_tx3, mut ap_rx3) = mpsc::unbounded_channel();
             let executions_host = Executions::open(
                 homes3,
-                journal,
+                journal.clone(),
                 workspaces_host,
                 Arc::new(RecordingOutbox {
                     events: ev_tx3,
@@ -1467,7 +1473,14 @@ fn test_execution_with_stdio_toolset() {
                 { "tool": "a_echo", "arguments": { "msg": "waiting" } }
             ])
             .to_string();
-            let (offer3, content3) = offer_json("task-3", "fresh", &prompt3);
+            let (offer3, mut content3) =
+                offer_json(&format!("task-3-{own_rules}"), "fresh", &prompt3);
+            if own_rules {
+                let named = json!({
+                    "lane": "harness", "harnessId": "cli", "selection": { "mode": "device-default" },
+                });
+                content3 = content3.replace(r#"{"lane":"auto"}"#, &named.to_string());
+            }
             executions_host
                 .offer(offer3.clone(), content3)
                 .await
@@ -1541,7 +1554,12 @@ fn test_execution_with_stdio_toolset() {
                 }
             };
             let results3: Vec<Value> = serde_json::from_str(&report3).unwrap();
-            assert_eq!(results3[0]["text"], "gate_denied:host said no");
+            let denied = if own_rules {
+                "not permitted: host said no"
+            } else {
+                "gate_denied:host said no"
+            };
+            assert_eq!(results3[0]["text"], denied);
             assert_eq!(results3[1]["text"], r#"{"msg":"allowed-by-host"}"#);
             assert_eq!(results3[1]["isError"], false);
             assert_eq!(results3[1]["structured"], json!({"rows":[42]}));
@@ -1557,11 +1575,11 @@ fn test_execution_with_stdio_toolset() {
 
             executions_host.report_answered(&offer3.attempt);
             timeout(SOON, executions_host.stop()).await.unwrap();
+            assert!(
+                is_dead(&stage_host, "server"),
+                "task-3 stdio server survived"
+            );
         }
-        assert!(
-            is_dead(&stage_host, "server"),
-            "task-3 stdio server survived"
-        );
         sleep(Duration::from_millis(20)).await;
     });
 }

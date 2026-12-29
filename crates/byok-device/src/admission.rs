@@ -22,7 +22,6 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 
 /// A worker takes no longer prompt.
@@ -36,15 +35,15 @@ pub struct TaskAdmission {
     blobs: Arc<dyn Download>,
     outbox: Arc<TaskOutbox>,
     toolsets: Option<Toolsets>,
-    consent: watch::Receiver<bool>,
     skills: Option<Skills>,
     preparations: Option<Arc<Preparations>>,
 }
 
 impl TaskAdmission {
     /// `env` is the environment of every agent. With `host_approves` the Host decides about each
-    /// use of a tool, and a runtime that cannot wait for it takes no task. `outbox` is the one of the
-    /// executions: what opens a sealed offer also seals the report.
+    /// use of a tool, and a runtime that cannot wait for it takes no task, except for those of
+    /// [`Runtimes::with_own_rules`]. `outbox` is the one of the executions: what opens a sealed offer
+    /// also seals the report.
     pub fn new(
         runtimes: Runtimes,
         env: BTreeMap<OsString, OsString>,
@@ -59,7 +58,6 @@ impl TaskAdmission {
             blobs,
             outbox,
             toolsets: None,
-            consent: watch::channel(false).1,
             skills: None,
             preparations: None,
         }
@@ -68,15 +66,6 @@ impl TaskAdmission {
     /// Enables pre-claim verification and atomic pinning of prepared offers (`ADR-0015`).
     pub fn with_preparations(mut self, preparations: Arc<Preparations>) -> Self {
         self.preparations = Some(preparations);
-        self
-    }
-
-    /// While it is `true`, the user of this device lets the agents work without asking, see
-    /// [`Launch::without_asking`](byok_runtime::Launch::without_asking). Only the user may change it, so
-    /// nothing that comes from the Host may reach it. Every offer reads it again, and a task that runs
-    /// keeps what it began with. Without this the agents follow the configuration of their user.
-    pub fn with_consent(mut self, consent: watch::Receiver<bool>) -> Self {
-        self.consent = consent;
         self
     }
 
@@ -239,7 +228,6 @@ impl Admission for TaskAdmission {
             };
             check_prepared_target(&target)?;
             launch.read_only = coordinator;
-            launch.without_asking = !coordinator && *self.consent.borrow();
             launch.images = false;
             launch.skills = projected_skills;
             let (chosen_runtime, mut chosen_launch, chosen_provider, requested_model_id) =
@@ -258,6 +246,9 @@ impl Admission for TaskAdmission {
                                 }));
                             };
                             launch.executable.clone_from(&candidate.executable);
+                            launch.without_asking = self
+                                .runtimes
+                                .consents(&launch, candidate.runtime.descriptor());
                             launch.effort = harness.effort.as_ref().map(|e| e.as_str().to_owned());
                             (
                                 candidate.runtime.clone(),
@@ -355,6 +346,8 @@ impl Admission for TaskAdmission {
                 runtime,
                 prompt: pinned.prompt,
                 host_approves: self.host_approves,
+                // Only a runtime with a gate prepares input.
+                own_rules: false,
                 time_limit,
                 images: None,
                 launch: chosen_launch,
@@ -368,7 +361,6 @@ impl Admission for TaskAdmission {
         launch.instructions = brief.instructions.take();
         launch.resume = resume;
         launch.read_only = coordinator;
-        launch.without_asking = !coordinator && *self.consent.borrow();
         launch.images = images.is_some();
         launch.skills = projected_skills;
         if !toolsets.is_empty() || result.is_some() || message.is_some() || needs_memory {
@@ -429,6 +421,7 @@ impl Admission for TaskAdmission {
             runtime,
             prompt,
             host_approves: self.host_approves,
+            own_rules: chosen.own_rules,
             time_limit,
             images: chosen
                 .launch
