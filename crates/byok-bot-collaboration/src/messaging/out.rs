@@ -358,23 +358,32 @@ pub(super) async fn after(
     revision: u64,
     now: u64,
 ) -> Result<Vec<RowChange>, StoreError> {
-    let mut rows = vec![change(next, Some(revision))?];
+    let mut rows = Vec::new();
+    let mut fallback = None;
+    if let Some((allowed, _)) = allowed(store, tenant, &next.bot).await? {
+        let push = pushed(allowed);
+        let id = name(&next.id, &push.0.to_string(), 0);
+        if let Some((replaced, instead)) = next.instead(id, push, now) {
+            rows.push(change(&replaced, Some(revision))?);
+            if load::<Delivery>(store, tenant, &instead.id)
+                .await?
+                .is_none()
+            {
+                fallback = Some(instead);
+            }
+        }
+    }
+    if rows.is_empty() {
+        rows.push(change(next, Some(revision))?);
+    }
     if let Route::Reply(key) = &next.route
         && next.is_settled()
         && let Some((received, revision)) = load(store, tenant, key).await?
     {
         rows.extend(looked_at(received, revision, now)?);
     }
-    if let Some((allowed, _)) = allowed(store, tenant, &next.bot).await? {
-        let push = pushed(allowed);
-        let id = name(&next.id, &push.0.to_string(), 0);
-        if let Some(instead) = next.instead(id, push, now)
-            && load::<Delivery>(store, tenant, &instead.id)
-                .await?
-                .is_none()
-        {
-            rows.push(change(&instead, None)?);
-        }
+    if let Some(instead) = fallback {
+        rows.push(change(&instead, None)?);
     }
     Ok(rows)
 }

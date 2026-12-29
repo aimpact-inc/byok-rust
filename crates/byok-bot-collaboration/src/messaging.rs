@@ -38,6 +38,7 @@ use out::{Attempt, after, allowed, pushed, way};
 use route::{Kept, Push};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The name of the action that sends. No Bot can propose it.
 pub const SEND: &str = "channel/send";
@@ -46,6 +47,8 @@ pub const SEND_MS: u64 = 15_000;
 
 const PAGE: u32 = 64;
 const MAX_CONFLICTS: usize = 32;
+// Ensures per-call uniqueness within one process even when `Environment::fill_random` is constant.
+static NEXT_CLAIM: AtomicU64 = AtomicU64::new(0);
 
 /// The adapter of the chat platforms. It verifies and translates; the Host decides.
 #[async_trait]
@@ -514,7 +517,11 @@ impl Messaging {
             self.of_owner(tenant, &old.bot, by).await?;
             let id = name(&old.id, "again", 0);
             if old.is_replaced {
-                return Ok(id);
+                return if self.load::<Delivery>(tenant, &id).await?.is_some() {
+                    Ok(id)
+                } else {
+                    Err(Error::NotAgain)
+                };
             }
             let now = self.now();
             if !old.can_be_replaced(now) {
@@ -569,8 +576,9 @@ impl Messaging {
             let Some((row, revision)) = found else {
                 return Ok(());
             };
-            let (next, key, retract, checks) = if let Some(next) = row.start_retraction(now) {
-                (next, format!("retract/{delivery}"), true, Vec::new())
+            let (next, key, retract, claim, checks) = if let Some(next) = row.start_retraction(now)
+            {
+                (next, format!("retract/{delivery}"), true, None, Vec::new())
             } else if row.is_due(now) {
                 let check = match way(&*self.store, tenant, &row, now).await? {
                     Ok(way) => way.check(),
@@ -583,9 +591,13 @@ impl Messaging {
                         continue;
                     }
                 };
-                let next = row.sending(now.saturating_add(SEND_MS));
+                let mut random = [0; 16];
+                self.actions.environment.fill_random(&mut random);
+                let seq = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
+                let claim = name(&format!("{random:?}"), &format!("send/{seq}"), 0);
+                let next = row.sending_claimed(now.saturating_add(SEND_MS), claim.clone());
                 let key = format!("send/{delivery}/{}", next.attempts);
-                (next, key, false, vec![check])
+                (next, key, false, Some(claim), vec![check])
             } else {
                 return Ok(());
             };
@@ -606,8 +618,12 @@ impl Messaging {
             let started = self.actions.start(tenant, request, rows, checks);
             match started.await {
                 Ok(Progress::Ended(_)) => return Ok(()),
-                Ok(Progress::Open) if retract => return Ok(()),
-                Ok(Progress::Open) => return Ok(self.unclear(tenant, &attempt).await?),
+                Ok(Progress::Open) => {
+                    if let Some(claim) = claim {
+                        self.unclear(tenant, &attempt, &claim).await?;
+                    }
+                    return Ok(());
+                }
                 // Also when it started and the store said so too late. Then it is not due.
                 Err(StartError::Store(StoreError::Conflict)) => {}
                 Err(error) => return Err(error.into()),
@@ -617,12 +633,17 @@ impl Messaging {
     }
 
     /// The owner need not wait for the end of the time to see it.
-    async fn unclear(&self, tenant: &TenantId, attempt: &Attempt) -> Result<(), StoreError> {
+    async fn unclear(
+        &self,
+        tenant: &TenantId,
+        attempt: &Attempt,
+        claim: &str,
+    ) -> Result<(), StoreError> {
         let found = self.load::<Delivery>(tenant, &attempt.delivery).await?;
         let Some((row, revision)) = found else {
             return Ok(());
         };
-        if let Some(next) = row.unclear(attempt.attempt, self.now()) {
+        if let Some(next) = row.unclear_claimed(attempt.attempt, claim, self.now()) {
             let row = change(&next, Some(revision))?;
             // Whoever was faster knows more.
             self.write(tenant, Vec::new(), vec![row]).await?;

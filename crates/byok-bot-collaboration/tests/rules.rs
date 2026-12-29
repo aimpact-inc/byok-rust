@@ -1022,7 +1022,15 @@ fn every_state_of_a_delivery_keeps_the_rules() {
         }
         let instead = row.instead("push".into(), push.clone(), now);
         let is_too_late = row.shown(now) == Shown::Refused(&Refused::TooLate);
-        assert_eq!(instead.is_some(), is_too_late);
+        assert_eq!(instead.is_some(), is_too_late && !is_replaced);
+        if let Some((old, new)) = instead {
+            assert!(new.is_due(now) && new.again.is_none());
+            assert_eq!(old.shown(now), row.shown(now));
+            assert!(!old.is_open() && !old.can_be_replaced(now));
+            assert!(old.instead("push".into(), push.clone(), now).is_none());
+            then(old, now, tries, true);
+            met.insert("replaced by push");
+        }
         if row.is_settled() {
             assert!(!row.is_open());
             met.insert("settled");
@@ -1031,7 +1039,7 @@ fn every_state_of_a_delivery_keeps_the_rules() {
     }
     assert_eq!(
         met,
-        BTreeSet::from(["sent again", "settled", "tried again"])
+        BTreeSet::from(["replaced by push", "sent again", "settled", "tried again"])
     );
 }
 

@@ -15,8 +15,9 @@ use byok_bot_collaboration::rules::{Authority, Coalesce, Prompt, REPORT_MS, Sour
 use byok_bot_collaboration::views::Views;
 use byok_bot_collaboration::{PersonId, ThreadId, TurnId};
 use byok_kernel::TenantId;
-use byok_store::actions::ActionStore;
+use byok_store::actions::{ActionChange, ActionStore, DueAction};
 use byok_store::runs::RunStore;
+use byok_store::{StoreError, Versioned};
 use byok_wire::v9::offer::{AgentMemory, SessionSelection};
 use serde_json::json;
 use stage::{Stage, Work, bot, main_thread, owner, tenant};
@@ -26,8 +27,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, yield_now};
 
 /// 1 January 2026, 0:00 in UTC.
@@ -622,6 +625,118 @@ async fn a_host_that_is_killed_while_it_sends_does_not_send_twice() {
     }
 }
 
+struct PauseBeforeStart {
+    inner: Arc<dyn ActionStore>,
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+    paused: AtomicBool,
+    saw_open_action: AtomicBool,
+}
+
+#[async_trait]
+impl ActionStore for PauseBeforeStart {
+    async fn load_action(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+    ) -> Result<Option<Versioned<String>>, StoreError> {
+        if !self.paused.swap(true, SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        let found = self.inner.load_action(tenant, key).await?;
+        if found.is_some() {
+            self.saw_open_action.store(true, SeqCst);
+        }
+        Ok(found)
+    }
+
+    async fn commit_action(
+        &self,
+        tenant: &TenantId,
+        change: ActionChange,
+    ) -> Result<(), StoreError> {
+        self.inner.commit_action(tenant, change).await
+    }
+
+    async fn due_actions(
+        &self,
+        now: u64,
+        after: Option<&DueAction>,
+        limit: u32,
+    ) -> Result<Vec<DueAction>, StoreError> {
+        self.inner.due_actions(now, after, limit).await
+    }
+
+    async fn next_action(&self) -> Result<Option<u64>, StoreError> {
+        self.inner.next_action().await
+    }
+}
+
+#[tokio::test]
+async fn a_second_host_hitting_an_in_flight_send_leaves_it_on_its_way() {
+    let fake = Fake::new([Then::Hold(Sent::Taken {
+        message: "p1".into(),
+    })]);
+    let mut stage = stage(&fake).await;
+    stage.answered("in1", Some(HOUR)).await;
+    let due = stage.messaging().due().await.unwrap().remove(0);
+
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let paused_store = Arc::new(PauseBeforeStart {
+        inner: stage.store(),
+        reached: reached.clone(),
+        release: release.clone(),
+        paused: AtomicBool::new(false),
+        saw_open_action: AtomicBool::new(false),
+    });
+    let mut actions_b = stage.host().actions().clone();
+    actions_b.store = paused_store.clone();
+    let messaging_b = Messaging::new(stage.store(), actions_b);
+    let due_b = due.clone();
+    let host_b = tokio::spawn(async move { messaging_b.send(&due_b).await.unwrap() });
+
+    reached.notified().await;
+    let host_a = stage.hold(&fake).await;
+    release.notify_one();
+    host_b.await.unwrap();
+
+    assert!(paused_store.saw_open_action.load(SeqCst));
+    assert_eq!(fake.calls().len(), 1);
+    assert_eq!(stage.all_shown().await, ["on its way"]);
+    let views = Views::new(stage.store());
+    let undelivered = views
+        .undelivered(&tenant(), &owner(), &bot(), stage.now(), None, 9)
+        .await
+        .unwrap();
+    let bots = views
+        .bots(&tenant(), &owner(), stage.now(), None, 9)
+        .await
+        .unwrap();
+    assert!(undelivered.items.is_empty(), "{:?}", undelivered.items);
+    assert!(!bots.items[0].needs_you);
+
+    fake.release();
+    host_a.await.unwrap();
+    assert_eq!(stage.all_shown().await, ["arrived p1"]);
+
+    // Single-host Sent::Unknown + Found::Unknown still marks the delivery unknown immediately.
+    let fake = Fake::new([lost()]);
+    let mut stage = self::stage(&fake).await;
+    stage.answered("in1", Some(HOUR)).await;
+    let due = stage.messaging().due().await.unwrap().remove(0);
+    stage.messaging().send(&due).await.unwrap();
+    assert_eq!(stage.now(), NOW);
+    assert_eq!(stage.all_shown().await, ["unknown"]);
+    let views = Views::new(stage.store());
+    let undelivered = views
+        .undelivered(&tenant(), &owner(), &bot(), stage.now(), None, 9)
+        .await
+        .unwrap();
+    assert_eq!(undelivered.items.len(), 1);
+}
+
 #[tokio::test]
 async fn an_answer_that_comes_after_another_host_took_over_changes_nothing() {
     let late = Then::Hold(Sent::Taken {
@@ -660,6 +775,20 @@ async fn after_the_time_for_an_answer_it_goes_where_the_owner_allowed_it() {
     assert_eq!(to, ["in1 secret-in1", "direct"]);
     assert_eq!(calls[0].content, calls[1].content);
     assert_ne!(calls[0].delivery, calls[1].delivery);
+    let views = Views::new(stage.store());
+    let old = stage.sent().await.remove(0);
+    let later = stage.now() + 400 * 24 * HOUR;
+    for now in [stage.now(), later] {
+        let page = views
+            .undelivered(&tenant(), &owner(), &bot(), now, None, 9)
+            .await
+            .unwrap();
+        let bots = views.bots(&tenant(), &owner(), now, None, 9).await.unwrap();
+        assert!(page.items.is_empty(), "{:?}", page.items);
+        assert!(!bots.items[0].needs_you);
+    }
+    let not_again = stage.messaging().again(&tenant(), &owner(), &old.id).await;
+    assert!(matches!(not_again, Err(Error::NotAgain)));
 
     // Nobody allowed anything, and the token is gone in time.
     let fake = Fake::new([refused("503", Some(20_000))]);
