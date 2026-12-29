@@ -59,6 +59,7 @@ fn main_thread() -> ThreadId {
 /// What the owner has set.
 #[derive(Clone, Debug)]
 struct Settings {
+    main_tools: bool,
     needs_message: bool,
     outcome: Option<content::OutcomeOffer>,
     nowhere: bool,
@@ -88,6 +89,10 @@ struct Fixed(Arc<Mutex<Settings>>, Meanwhile);
 
 #[async_trait]
 impl Product for Fixed {
+    fn main_uses_task_tools(&self, _: &Place) -> bool {
+        self.0.lock().unwrap().main_tools
+    }
+
     async fn message_egress(
         &self,
         _: &TenantId,
@@ -342,6 +347,7 @@ struct Stage {
 impl Stage {
     async fn new() -> Self {
         let settings = Settings {
+            main_tools: false,
             needs_message: false,
             outcome: None,
             nowhere: false,
@@ -652,6 +658,39 @@ async fn three_turns_of_a_thread_share_one_session_and_send_only_what_is_new() {
     let answers = ["answer three", "answer two", "answer one"];
     assert_eq!(stage.texts().await, answers);
     assert!(stage.offers().await.is_empty());
+}
+
+#[tokio::test]
+async fn main_task_tools_keep_delegation_and_change_the_session_boundary() {
+    let mut stage = Stage::new().await;
+    stage.say("read").await;
+    let first = stage.offer().await;
+    assert!(matches!(&first.offer, Offer::Plain(o) if o.coordinator.is_some()));
+    stage.complete(&first, "read it", "read-only", None).await;
+
+    stage.settings.lock().unwrap().main_tools = true;
+    stage.say("use tools and delegate").await;
+    let main = stage.offer().await;
+    assert!(matches!(&main.offer, Offer::Plain(o) if o.coordinator.is_none()));
+    assert!(main.session().is_none());
+    let open = json!({"open_thread": [{
+        "localId": "a", "title": "Work", "request": "the work", "provider": "fast", "reason": "x",
+    }]});
+    stage
+        .complete(&main, "Handed out", "with-tools", Some(open))
+        .await;
+    let task = stage.offer().await;
+    assert_eq!(
+        task.offer.terms().home_access,
+        Some(HomeAccess::MemoryReader)
+    );
+    stage.complete(&task, "done", "task", None).await;
+
+    stage.settings.lock().unwrap().main_tools = false;
+    stage.now += REPORT_MS;
+    let next = stage.offer().await;
+    assert!(matches!(&next.offer, Offer::Plain(o) if o.coordinator.is_some()));
+    assert!(next.session().is_none());
 }
 
 #[tokio::test]
