@@ -63,6 +63,13 @@ const LATER_MS: u64 = 60 * 60 * 1000;
 /// What a product decides about its Bots.
 #[async_trait]
 pub trait Product: Send + Sync {
+    /// Whether this particular main-thread placement may use the same tools as a task.
+    /// Opt in only after the owner authorizes the selected executor for this role.
+    /// Device consent and tool approvals still apply. Dreams and outside input stay read-only.
+    fn main_uses_task_tools(&self, _place: &Place) -> bool {
+        false
+    }
+
     /// Require one message in addition to the result document. The product must
     /// install its consumer when constructing Turns. Dreams never publish messages.
     async fn message_egress(
@@ -1102,6 +1109,10 @@ impl Turns {
             Placed::At(place) => *place,
             Placed::Nowhere { reason, basis } => return block(reason, basis).await,
         };
+        let main_tools = thread.is_main()
+            && !turn.is_dream()
+            && turn.authority != crate::rules::Authority::Outside
+            && self.product.main_uses_task_tools(&place);
         let mut basis = place.basis;
         let replaces = if thread.is_main() || thread.provider().is_some() {
             None
@@ -1147,6 +1158,7 @@ impl Turns {
             Ok(opening) => opening,
             Err(error) => return block(error.to_string(), basis).await,
         };
+        opening.main_tools = main_tools;
         if !turn.is_dream() {
             opening.message_egress = self.product.message_egress(tenant, &thread, &turn).await?;
         }

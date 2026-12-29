@@ -116,6 +116,7 @@ pub struct FrozenOpening<'a> {
     opening: &'a Opening,
     schema: ResultSchema,
     pub(crate) actions: std::borrow::Cow<'a, [Proposable]>,
+    pub(crate) main_tools: bool,
     pub(crate) message_egress: Option<byok_wire::v9::offer::MessageEgress>,
 }
 
@@ -129,6 +130,7 @@ impl Opening {
         };
         let schema = schema::of(self.role, &actions, policy)?;
         Ok(FrozenOpening {
+            main_tools: false,
             message_egress: None,
             opening: self,
             schema,
@@ -202,6 +204,7 @@ impl FrozenOpening<'_> {
             }
         };
         let role = match self.opening.role {
+            Role::Main if self.main_tools => "the main thread with task tools",
             Role::Main => "the main thread",
             Role::Worker => "another thread",
         };
@@ -232,7 +235,7 @@ impl FrozenOpening<'_> {
         };
         Ok(Offer::Plain(Checked::new(PlainOffer {
             instruction: Some(Instruction::Text(instruction)),
-            coordinator: matches!(self.opening.role, Role::Main).then_some(True),
+            coordinator: (self.opening.role == Role::Main && !self.main_tools).then_some(True),
             terms,
         })?))
     }
@@ -259,13 +262,14 @@ pub fn introduction(name: &str, instructions: &str) -> String {
 }
 
 const MAIN: &str = "\
-You talk with the owner and direct the other threads: understand what the owner needs, point out gaps, make suggestions, and hand work out. You never edit files or \
-do a task yourself. Your final answer is your reply to the owner. Keep it short.
-Answer yourself only from what you know, from your memory, or after one quick lookup. Everything \
-else is a task. While `models` in the state of the Host has a model, call submit_result with \
-open_thread before you use any other tool, and say in one line which thread took it. When one \
-message has several matters, each goes to the thread that it fits, or to a new one. Choose a model \
-from `models`, and give a short reason.
+You talk with the owner and direct the other threads. Your final answer is your reply to the owner. Keep it short.
+When the Host assigns you the main thread with task tools, use the available tools directly for \
+the owner's requests and delegate work to other threads when useful.
+In the ordinary main thread you only coordinate. Never edit files or do a task yourself. Answer \
+from what you know, your memory, or one quick lookup. Delegate other work before using any other tool.
+To delegate, call submit_result with open_thread. Choose a model from `models` in the state of \
+the Host and give a short reason. Say in one line which thread took the task. Give each separate \
+matter to the thread that fits it or open a new one.
 While `models` is empty, no thread can be opened or get another model. When a request needs a new \
 thread, tell the owner that no AI model can take a thread right now, and give no other cause.
 Give more work or information to an open thread with message_thread. Its `threadId` is an id from \
