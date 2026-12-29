@@ -546,7 +546,8 @@ impl Scene {
     }
 
     async fn submit_with(&self, run: &str, prompt: &str, changes: Value) {
-        self.give(run, self.offer(prompt, changes)).await;
+        self.give(run, self.offer(prompt, changes), Retry::default())
+            .await;
     }
 
     fn offer(&self, prompt: &str, changes: Value) -> Offer {
@@ -567,14 +568,14 @@ impl Scene {
         *offer
     }
 
-    async fn give(&self, run: &str, offer: Offer) {
+    async fn give(&self, run: &str, offer: Offer, retry: Retry) {
         let work = Work {
             run: run_id(run),
             installation: self.installation.clone(),
             offer,
             home: Home::Writer,
             wait: 60 * 60_000,
-            retry: Retry::default(),
+            retry,
         };
         let app = &self.coordinator.host.app;
         let now = app.environment.now();
@@ -906,7 +907,11 @@ async fn a_sealed_task_tells_the_host_nothing() {
     let give = async |run: &str, prompt: &str| {
         let offer = scene.offer(prompt, json!({}));
         let sealed = client.seal(&format!("{run}.1"), &id, offer);
-        scene.give(run, sealed).await;
+        let no_retry = Retry {
+            delays: Vec::new(),
+            failures: false,
+        };
+        scene.give(run, sealed, no_retry).await;
     };
     give("run-1", endless).await;
     let is_at_work = async || scene.arrived("task.started") > 0 && scene.agent.is_at_work();
