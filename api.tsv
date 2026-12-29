@@ -3090,6 +3090,7 @@ byok-device	byok_device::home::HomeError::OtherTenant	variant	OtherTenant	pub by
 byok-device	byok_device::home::HomeError::Unsupported	variant	Unsupported	pub byok_device::home::HomeError::Unsupported(byok_device::home::Access)	all	-
 byok-device	byok_device::home::HomeLease	struct	HomeLease	pub struct byok_device::home::HomeLease(_)	all	-
 byok-device	byok_device::home::HomeLease::directory	method	directory	pub fn byok_device::home::HomeLease::directory(&self) -> core::option::Option<&byok_platform::directory::Directory>	all	-
+byok-device	byok_device::home::HomeLease::memory_backups	method	memory_backups	pub fn byok_device::home::HomeLease::memory_backups(&self) -> core::option::Option<core::io::error::Result<byok_device::memory::MemoryBackupStore>>	all	-
 byok-device	byok_device::home::HomeLease::path	method	path	pub fn byok_device::home::HomeLease::path(&self) -> core::option::Option<std::path::PathBuf>	all	-
 byok-device	byok_device::home::HomeLease::release	method	release	pub fn byok_device::home::HomeLease::release(&mut self)	all	-
 byok-device	byok_device::home::HomeLease::release_unused	method	release_unused	pub fn byok_device::home::HomeLease::release_unused(&mut self)	all	-
@@ -3241,6 +3242,23 @@ byok-device	byok_device::memory::AgentMemory	struct	AgentMemory	pub struct byok_
 byok-device	byok_device::memory::AgentMemory::RECALL	assoc_const	RECALL	pub const byok_device::memory::AgentMemory::RECALL: &str	all	-
 byok-device	byok_device::memory::AgentMemory::SAVE	assoc_const	SAVE	pub const byok_device::memory::AgentMemory::SAVE: &str	all	-
 byok-device	byok_device::memory::AgentMemory::access	method	access	pub fn byok_device::memory::AgentMemory::access(&self) -> byok_device::memory::MemoryAccess	all	-
+byok-device	byok_device::memory::ConsolidationApplyError	enum	ConsolidationApplyError	pub enum byok_device::memory::ConsolidationApplyError	all	-
+byok-device	byok_device::memory::ConsolidationApplyError::InvalidPlan	variant	InvalidPlan	pub byok_device::memory::ConsolidationApplyError::InvalidPlan(alloc::string::String)	all	-
+byok-device	byok_device::memory::ConsolidationApplyError::Io	variant	Io	pub byok_device::memory::ConsolidationApplyError::Io(alloc::string::String)	all	-
+byok-device	byok_device::memory::ConsolidationApplyError::PrecheckFailed	variant	PrecheckFailed	pub byok_device::memory::ConsolidationApplyError::PrecheckFailed(alloc::vec::Vec<byok_device::memory::ConsolidationPrecheckConflict>)	all	-
+byok-device	byok_device::memory::ConsolidationApplyReport	struct	ConsolidationApplyReport	pub struct byok_device::memory::ConsolidationApplyReport	all	-
+byok-device	byok_device::memory::ConsolidationApplyReport::applied	field	applied	pub byok_device::memory::ConsolidationApplyReport::applied: alloc::vec::Vec<alloc::string::String>	all	-
+byok-device	byok_device::memory::ConsolidationApplyReport::conflict	field	conflict	pub byok_device::memory::ConsolidationApplyReport::conflict: core::option::Option<(alloc::string::String, alloc::string::String)>	all	-
+byok-device	byok_device::memory::ConsolidationApplyReport::pending	field	pending	pub byok_device::memory::ConsolidationApplyReport::pending: alloc::vec::Vec<alloc::string::String>	all	-
+byok-device	byok_device::memory::ConsolidationApplyReport::snapshot_id	field	snapshot_id	pub byok_device::memory::ConsolidationApplyReport::snapshot_id: alloc::string::String	all	-
+byok-device	byok_device::memory::ConsolidationPrecheckConflict	struct	ConsolidationPrecheckConflict	pub struct byok_device::memory::ConsolidationPrecheckConflict	all	-
+byok-device	byok_device::memory::ConsolidationPrecheckConflict::actual_revision	field	actual_revision	pub byok_device::memory::ConsolidationPrecheckConflict::actual_revision: alloc::string::String	all	-
+byok-device	byok_device::memory::ConsolidationPrecheckConflict::expected_revision	field	expected_revision	pub byok_device::memory::ConsolidationPrecheckConflict::expected_revision: alloc::string::String	all	-
+byok-device	byok_device::memory::ConsolidationPrecheckConflict::path	field	path	pub byok_device::memory::ConsolidationPrecheckConflict::path: alloc::string::String	all	-
+byok-device	byok_device::memory::ConsolidationWrite	struct	ConsolidationWrite	pub struct byok_device::memory::ConsolidationWrite	all	-
+byok-device	byok_device::memory::ConsolidationWrite::content	field	content	pub byok_device::memory::ConsolidationWrite::content: alloc::string::String	all	-
+byok-device	byok_device::memory::ConsolidationWrite::expected_revision	field	expected_revision	pub byok_device::memory::ConsolidationWrite::expected_revision: alloc::string::String	all	-
+byok-device	byok_device::memory::ConsolidationWrite::path	field	path	pub byok_device::memory::ConsolidationWrite::path: alloc::string::String	all	-
 byok-device	byok_device::memory::MAX_BACKUPS	constant	MAX_BACKUPS	pub const byok_device::memory::MAX_BACKUPS: usize	all	-
 byok-device	byok_device::memory::MAX_BACKUP_BYTES	constant	MAX_BACKUP_BYTES	pub const byok_device::memory::MAX_BACKUP_BYTES: u64	all	-
 byok-device	byok_device::memory::MOST_RESIDENT_BYTES	constant	MOST_RESIDENT_BYTES	pub const byok_device::memory::MOST_RESIDENT_BYTES: usize	all	-
@@ -3248,11 +3266,16 @@ byok-device	byok_device::memory::MemoryAccess	enum	MemoryAccess	pub enum byok_de
 byok-device	byok_device::memory::MemoryAccess::Read	variant	Read	pub byok_device::memory::MemoryAccess::Read	all	-
 byok-device	byok_device::memory::MemoryAccess::ReadWrite	variant	ReadWrite	pub byok_device::memory::MemoryAccess::ReadWrite	all	-
 byok-device	byok_device::memory::MemoryBackupStore	struct	MemoryBackupStore	pub struct byok_device::memory::MemoryBackupStore	all	-
+byok-device	byok_device::memory::MemoryBackupStore::apply_consolidation	method	apply_consolidation	pub fn byok_device::memory::MemoryBackupStore::apply_consolidation(&self, &byok_platform::directory::Directory, &std::path::Path, &str, &[byok_device::memory::ConsolidationWrite]) -> core::result::Result<byok_device::memory::ConsolidationApplyReport, byok_device::memory::ConsolidationApplyError>	all	-
 byok-device	byok_device::memory::MemoryBackupStore::inspect_progress	method	inspect_progress	pub fn byok_device::memory::MemoryBackupStore::inspect_progress(&self, &byok_platform::directory::Directory, &str) -> core::io::error::Result<byok_device::memory::PlanProgress>	all	-
 byok-device	byok_device::memory::MemoryBackupStore::new	method	new	pub fn byok_device::memory::MemoryBackupStore::new(std::path::PathBuf) -> Self	all	-
 byok-device	byok_device::memory::MemoryBackupStore::rollback_snapshot	method	rollback_snapshot	pub fn byok_device::memory::MemoryBackupStore::rollback_snapshot(&self, &byok_platform::directory::Directory, &str, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> core::io::error::Result<byok_device::memory::RollbackReport>	all	-
 byok-device	byok_device::memory::MemoryBackupStore::save_plan_snapshot	method	save_plan_snapshot	pub fn byok_device::memory::MemoryBackupStore::save_plan_snapshot(&self, &byok_platform::directory::Directory, &str, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> core::io::error::Result<byok_device::memory::SnapshotManifest>	all	-
 byok-device	byok_device::memory::MemoryBackupStore::save_snapshot	method	save_snapshot	pub fn byok_device::memory::MemoryBackupStore::save_snapshot(&self, &byok_platform::directory::Directory, &str, &[alloc::string::String]) -> core::io::error::Result<byok_device::memory::SnapshotManifest>	all	-
+byok-device	byok_device::memory::MemoryFile	struct	MemoryFile	pub struct byok_device::memory::MemoryFile	all	-
+byok-device	byok_device::memory::MemoryFile::content	field	content	pub byok_device::memory::MemoryFile::content: alloc::string::String	all	-
+byok-device	byok_device::memory::MemoryFile::path	field	path	pub byok_device::memory::MemoryFile::path: alloc::string::String	all	-
+byok-device	byok_device::memory::MemoryFile::revision	field	revision	pub byok_device::memory::MemoryFile::revision: alloc::string::String	all	-
 byok-device	byok_device::memory::MemoryIndex	struct	MemoryIndex	pub struct byok_device::memory::MemoryIndex	all	-
 byok-device	byok_device::memory::MemoryIndex::cache_path	method	cache_path	pub fn byok_device::memory::MemoryIndex::cache_path(&self) -> std::path::PathBuf	all	-
 byok-device	byok_device::memory::MemoryIndex::new	method	new	pub fn byok_device::memory::MemoryIndex::new(std::path::PathBuf, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self	all	-
@@ -3297,6 +3320,8 @@ byok-device	byok_device::memory::SnapshotManifest::manifest_sha256	field	manifes
 byok-device	byok_device::memory::SnapshotManifest::night	field	night	pub byok_device::memory::SnapshotManifest::night: alloc::string::String	all	-
 byok-device	byok_device::memory::exact_dedup_key	function	exact_dedup_key	pub fn byok_device::memory::exact_dedup_key(&str) -> alloc::string::String	all	-
 byok-device	byok_device::memory::exact_duplicates	function	exact_duplicates	pub fn byok_device::memory::exact_duplicates(&[byok_device::memory::ScopedMemoryEntry]) -> alloc::vec::Vec<alloc::vec::Vec<usize>>	all	-
+byok-device	byok_device::memory::list_memory_files	function	list_memory_files	pub fn byok_device::memory::list_memory_files(&byok_platform::directory::Directory, &std::path::Path) -> core::io::error::Result<alloc::vec::Vec<byok_device::memory::MemoryFile>>	all	-
+byok-device	byok_device::memory::memory_revision	function	memory_revision	pub fn byok_device::memory::memory_revision(&str) -> alloc::string::String	all	-
 byok-device	byok_device::pace	module	pace	pub mod byok_device::pace	all	-
 byok-device	byok_device::pace::AccountCapacitySnapshot	struct	AccountCapacitySnapshot	pub struct byok_device::pace::AccountCapacitySnapshot	all	-
 byok-device	byok_device::pace::AccountCapacitySnapshot::account	field	account	pub byok_device::pace::AccountCapacitySnapshot::account: byok_device::pace::AccountKey	all	-

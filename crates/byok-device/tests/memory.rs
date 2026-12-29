@@ -5,10 +5,12 @@
 use async_trait::async_trait;
 use byok_device::executions::{Declined, Work, Workspaces as _};
 use byok_device::gateway::Tools as _;
-use byok_device::home::DeviceRoot;
+use byok_device::home::{Access, DeviceRoot};
 use byok_device::memory::{
-    AgentMemory, MOST_RESIDENT_BYTES, MemoryAccess, MemoryBackupStore, MemoryIndex,
-    MemoryPartition, MemoryScope, ScopedMemoryEntry, exact_dedup_key, exact_duplicates,
+    AgentMemory, ConsolidationApplyError, ConsolidationPrecheckConflict, ConsolidationWrite,
+    MOST_RESIDENT_BYTES, MemoryAccess, MemoryBackupStore, MemoryFile, MemoryIndex, MemoryPartition,
+    MemoryScope, ScopedMemoryEntry, exact_dedup_key, exact_duplicates, list_memory_files,
+    memory_revision,
 };
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::device::Offer;
@@ -719,4 +721,548 @@ async fn several_tasks_can_search_at_once() {
     let directory = device.index();
     let names = fs::read_dir(directory.parent().unwrap()).unwrap();
     assert_eq!(names.count(), 1);
+}
+
+#[test]
+fn list_memory_files_reads_sorted_and_fails_closed() {
+    let root = TempDir::new().unwrap();
+    let home_dir = root.path().canonicalize().unwrap().join("home");
+    fs::create_dir_all(home_dir.join("notes/global")).unwrap();
+    let long_resident = "r".repeat(MOST_RESIDENT_BYTES + 128);
+    fs::write(home_dir.join("MEMORY.md"), &long_resident).unwrap();
+    fs::write(home_dir.join("notes/global/z.md"), "zeta").unwrap();
+    fs::write(home_dir.join("notes/global/a.md"), "alpha").unwrap();
+    fs::write(home_dir.join("notes/.hidden"), "ignore").unwrap();
+
+    let dir = Directory::open(&home_dir).unwrap();
+    let files = list_memory_files(&dir, &home_dir).unwrap();
+    assert_eq!(
+        files,
+        vec![
+            MemoryFile {
+                path: "MEMORY.md".into(),
+                revision: memory_revision(&long_resident),
+                content: long_resident,
+            },
+            MemoryFile {
+                path: "notes/global/a.md".into(),
+                revision: memory_revision("alpha"),
+                content: "alpha".into(),
+            },
+            MemoryFile {
+                path: "notes/global/z.md".into(),
+                revision: memory_revision("zeta"),
+                content: "zeta".into(),
+            },
+        ]
+    );
+
+    // Invalid UTF-8 fails closed.
+    let bad_utf8 = home_dir.join("notes/global/bad.md");
+    fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+    assert!(list_memory_files(&dir, &home_dir).is_err());
+    fs::remove_file(&bad_utf8).unwrap();
+
+    // Oversized note (> 256 KiB) fails closed.
+    let huge = home_dir.join("notes/global/huge.md");
+    fs::write(&huge, vec![b'x'; 256 * 1024 + 1]).unwrap();
+    assert!(list_memory_files(&dir, &home_dir).is_err());
+    fs::remove_file(&huge).unwrap();
+
+    // Hard link fails closed.
+    let outside = root.path().canonicalize().unwrap().join("outside.md");
+    fs::write(&outside, "shared").unwrap();
+    let hardlink = home_dir.join("notes/global/hard.md");
+    fs::hard_link(&outside, &hardlink).unwrap();
+    assert!(list_memory_files(&dir, &home_dir).is_err());
+    fs::remove_file(&hardlink).unwrap();
+
+    // Symlink fails closed.
+    #[cfg(unix)]
+    {
+        let link = home_dir.join("notes/global/link.md");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(list_memory_files(&dir, &home_dir).is_err());
+        fs::remove_file(&link).unwrap();
+    }
+}
+
+#[test]
+fn apply_consolidation_prechecks_all_revisions_and_limits_without_snapshot() {
+    let root = TempDir::new().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let home_dir = root_path.join("home");
+    let backup_dir = root_path.join("backups");
+    fs::create_dir_all(home_dir.join("notes/global")).unwrap();
+    fs::write(home_dir.join("MEMORY.md"), "resident-v1").unwrap();
+    fs::write(home_dir.join("notes/global/a.md"), "a-v1").unwrap();
+    fs::write(home_dir.join("notes/global/b.md"), "b-v1").unwrap();
+
+    let dir = Directory::open(&home_dir).unwrap();
+    let backups = MemoryBackupStore::new(backup_dir.clone());
+    let assert_no_snapshot = || {
+        assert!(
+            !backup_dir.exists() || fs::read_dir(&backup_dir).unwrap().count() == 0,
+            "unexpected snapshot written on rejected plan"
+        );
+    };
+
+    // Empty plan, invalid night, invalid path, duplicate path, and single-file size limits.
+    let invalid_plans: Vec<(&str, Vec<ConsolidationWrite>)> = vec![
+        ("2026-12-29", vec![]),
+        (
+            "!!!",
+            vec![ConsolidationWrite {
+                path: "notes/global/a.md".into(),
+                expected_revision: memory_revision("a-v1"),
+                content: "a-v2".into(),
+            }],
+        ),
+        (
+            "2026-12-29",
+            vec![ConsolidationWrite {
+                path: "outside.md".into(),
+                expected_revision: memory_revision(""),
+                content: "bad".into(),
+            }],
+        ),
+        (
+            "2026-12-29",
+            vec![
+                ConsolidationWrite {
+                    path: "notes/global/a.md".into(),
+                    expected_revision: memory_revision("a-v1"),
+                    content: "one".into(),
+                },
+                ConsolidationWrite {
+                    path: "notes/global/a.md".into(),
+                    expected_revision: memory_revision("a-v1"),
+                    content: "two".into(),
+                },
+            ],
+        ),
+        (
+            "2026-12-29",
+            vec![ConsolidationWrite {
+                path: "MEMORY.md".into(),
+                expected_revision: memory_revision("resident-v1"),
+                content: "x".repeat(MOST_RESIDENT_BYTES + 1),
+            }],
+        ),
+        (
+            "2026-12-29",
+            vec![ConsolidationWrite {
+                path: "notes/global/a.md".into(),
+                expected_revision: memory_revision("a-v1"),
+                content: "x".repeat(256 * 1024 + 1),
+            }],
+        ),
+    ];
+    for (night, plan) in invalid_plans {
+        let err = backups
+            .apply_consolidation(&dir, &home_dir, night, &plan)
+            .unwrap_err();
+        assert!(
+            matches!(err, ConsolidationApplyError::InvalidPlan(_)),
+            "{err:?}"
+        );
+        assert_no_snapshot();
+    }
+
+    // Post-write total byte cap (> 1 MiB) fails as InvalidPlan without writing snapshot.
+    let big_writes = (0..5)
+        .map(|i| ConsolidationWrite {
+            path: format!("notes/global/big-{i}.md"),
+            expected_revision: memory_revision(""),
+            content: "b".repeat(220 * 1024),
+        })
+        .collect::<Vec<_>>();
+    let err = backups
+        .apply_consolidation(&dir, &home_dir, "2026-12-29", &big_writes)
+        .unwrap_err();
+    assert!(
+        matches!(err, ConsolidationApplyError::InvalidPlan(_)),
+        "{err:?}"
+    );
+    assert_no_snapshot();
+
+    // Post-write file count cap (> 128) fails as InvalidPlan without writing snapshot.
+    let many_writes = (0..126)
+        .map(|i| ConsolidationWrite {
+            path: format!("notes/global/many-{i}.md"),
+            expected_revision: memory_revision(""),
+            content: "m".into(),
+        })
+        .collect::<Vec<_>>();
+    let err = backups
+        .apply_consolidation(&dir, &home_dir, "2026-12-29", &many_writes)
+        .unwrap_err();
+    assert!(
+        matches!(err, ConsolidationApplyError::InvalidPlan(_)),
+        "{err:?}"
+    );
+    assert_no_snapshot();
+
+    // Precheck validates ALL target revisions and reports every mismatch at once.
+    let stale_plan = vec![
+        ConsolidationWrite {
+            path: "notes/global/a.md".into(),
+            expected_revision: memory_revision("a-v1"),
+            content: "a-v2".into(),
+        },
+        ConsolidationWrite {
+            path: "notes/global/b.md".into(),
+            expected_revision: memory_revision("wrong-b"),
+            content: String::new(),
+        },
+        ConsolidationWrite {
+            path: "notes/global/missing.md".into(),
+            expected_revision: memory_revision("not-empty"),
+            content: "created".into(),
+        },
+    ];
+    let err = backups
+        .apply_consolidation(&dir, &home_dir, "2026-12-29", &stale_plan)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ConsolidationApplyError::PrecheckFailed(vec![
+            ConsolidationPrecheckConflict {
+                path: "notes/global/b.md".into(),
+                expected_revision: memory_revision("wrong-b"),
+                actual_revision: memory_revision("b-v1"),
+            },
+            ConsolidationPrecheckConflict {
+                path: "notes/global/missing.md".into(),
+                expected_revision: memory_revision("not-empty"),
+                actual_revision: memory_revision(""),
+            },
+        ])
+    );
+    assert_no_snapshot();
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/a.md")).unwrap(),
+        "a-v1"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/b.md")).unwrap(),
+        "b-v1"
+    );
+    assert!(!home_dir.join("notes/global/missing.md").exists());
+}
+
+#[test]
+fn apply_consolidation_orders_keeps_before_deletes_and_stops_on_write_error() {
+    let root = TempDir::new().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let home_dir = root_path.join("home");
+    let backup_dir = root_path.join("backups");
+    fs::create_dir_all(home_dir.join("notes/global")).unwrap();
+    // Seed 126 files + dup.md = 127 existing files.
+    for i in 0..126 {
+        fs::write(home_dir.join(format!("notes/global/seed-{i:03}.md")), "s").unwrap();
+    }
+    fs::write(home_dir.join("notes/global/dup.md"), "duplicate").unwrap();
+
+    let dir = Directory::open(&home_dir).unwrap();
+    let backups = MemoryBackupStore::new(backup_dir.clone());
+
+    // Post-write view has 127 + 2 - 1 = 128 files (passes validation), and deletion is listed first.
+    // Phase 1 writes new-a (128th file), fails on new-b (limit 128), and stops before deleting dup.
+    let plan = vec![
+        ConsolidationWrite {
+            path: "notes/global/dup.md".into(),
+            expected_revision: memory_revision("duplicate"),
+            content: String::new(),
+        },
+        ConsolidationWrite {
+            path: "notes/global/new-a.md".into(),
+            expected_revision: memory_revision(""),
+            content: "keep-a".into(),
+        },
+        ConsolidationWrite {
+            path: "notes/global/new-b.md".into(),
+            expected_revision: memory_revision(""),
+            content: "keep-b".into(),
+        },
+    ];
+    let report = backups
+        .apply_consolidation(&dir, &home_dir, "2026-12-29", &plan)
+        .unwrap();
+    assert_eq!(report.applied, vec!["notes/global/new-a.md"]);
+    assert_eq!(report.pending, vec!["notes/global/dup.md"]);
+    let (conflict_path, conflict_err) = report.conflict.unwrap();
+    assert_eq!(conflict_path, "notes/global/new-b.md");
+    assert!(conflict_err.contains("128 files"), "{conflict_err}");
+
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/new-a.md")).unwrap(),
+        "keep-a"
+    );
+    assert!(!home_dir.join("notes/global/new-b.md").exists());
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/dup.md")).unwrap(),
+        "duplicate"
+    );
+
+    // Atomic snapshot write leaves only the finalized .json manifest.
+    let backup_names: Vec<_> = fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(backup_names, vec![format!("{}.json", report.snapshot_id)]);
+
+    // Rollback removes new-a and leaves untouched pending files intact.
+    let rollback = backups
+        .rollback_snapshot(&dir, &report.snapshot_id, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(rollback.restored, vec!["notes/global/new-a.md"]);
+    assert!(rollback.conflicts.is_empty());
+    assert!(!home_dir.join("notes/global/new-a.md").exists());
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/dup.md")).unwrap(),
+        "duplicate"
+    );
+
+    // Clean full apply with delete listed before keep succeeds in keep-then-delete order.
+    let clean_plan = vec![
+        ConsolidationWrite {
+            path: "notes/global/dup.md".into(),
+            expected_revision: memory_revision("duplicate"),
+            content: String::new(),
+        },
+        ConsolidationWrite {
+            path: "notes/global/seed-000.md".into(),
+            expected_revision: memory_revision("s"),
+            content: "merged".into(),
+        },
+    ];
+    let clean_report = backups
+        .apply_consolidation(&dir, &home_dir, "2026-12-30", &clean_plan)
+        .unwrap();
+    assert!(clean_report.conflict.is_none());
+    assert!(clean_report.pending.is_empty());
+    assert_eq!(
+        clean_report.applied,
+        vec!["notes/global/seed-000.md", "notes/global/dup.md"]
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/seed-000.md")).unwrap(),
+        "merged"
+    );
+    assert!(!home_dir.join("notes/global/dup.md").exists());
+
+    // Rollback restores updated content and recreates the deleted file byte-exact.
+    let restored = backups
+        .rollback_snapshot(&dir, &clean_report.snapshot_id, &BTreeMap::new())
+        .unwrap();
+    assert!(restored.conflicts.is_empty());
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/seed-000.md")).unwrap(),
+        "s"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/dup.md")).unwrap(),
+        "duplicate"
+    );
+}
+
+#[tokio::test]
+async fn writer_memory_backups_are_isolated_from_recall_and_memory_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("root");
+    let homes = DeviceRoot::open(&root).unwrap().recover().await;
+    let workspaces = AgentWorkspaces::new(&homes, Arc::new(Product));
+
+    let mut writer = homes.acquire("bot", Access::Writer).unwrap();
+    let home = writer.directory().unwrap();
+    let home_path = writer.path().unwrap();
+    fs::create_dir_all(home_path.join("notes/global")).unwrap();
+    fs::write(
+        home_path.join("notes/global/original.md"),
+        "snapshot-secret-marker",
+    )
+    .unwrap();
+    let backups = writer.memory_backups().unwrap().unwrap();
+    let plan = vec![ConsolidationWrite {
+        path: "notes/global/original.md".into(),
+        expected_revision: memory_revision("snapshot-secret-marker"),
+        content: "replaced-text".into(),
+    }];
+    let report = backups
+        .apply_consolidation(home, &home_path, "2026-12-29", &plan)
+        .unwrap();
+    assert!(report.conflict.is_none());
+    let backup_file = root
+        .join("state/bot/memory-backups")
+        .join(format!("{}.json", report.snapshot_id));
+    assert!(backup_file.exists());
+    assert!(!backup_file.starts_with(&home_path));
+    writer.release();
+    assert!(writer.memory_backups().is_none());
+
+    // Reader lease gets no backup store and sees no snapshot files in recall or MemoryChange.
+    let mut reader_lease = homes.read("bot", "run-1", None).unwrap();
+    assert!(reader_lease.memory_backups().is_none());
+    reader_lease.release();
+
+    let memory = workspaces
+        .admit(&offer("r-isolated"), "reader")
+        .await
+        .unwrap()
+        .memory
+        .unwrap();
+    assert_eq!(found(&memory, "snapshot-secret-marker").await, [""; 0]);
+    assert_eq!(
+        found(&memory, "replaced-text").await,
+        ["notes/global/original.md"]
+    );
+
+    // Saving another snapshot through a concurrent writer lease leaves reader MemoryChange Unchanged.
+    let mut writer2 = homes.acquire("bot", Access::Writer).unwrap();
+    writer2
+        .memory_backups()
+        .unwrap()
+        .unwrap()
+        .save_snapshot(
+            writer2.directory().unwrap(),
+            "2026-12-30",
+            &["notes/global/original.md".into()],
+        )
+        .unwrap();
+    writer2.release();
+    let evidence = workspaces
+        .memory_evidence(&offer("r-isolated").attempt)
+        .await;
+    assert_eq!(format!("{:?}", evidence.change.unwrap()), "Unchanged");
+}
+
+const CRASH_ROOT_ENV: &str = "BYOK_DEVICE_MEMORY_CRASH_ROOT";
+const CRASH_CHILD_TEST: &str = "consolidation_crash_child";
+
+#[tokio::test]
+async fn consolidation_crash_child() {
+    use std::io::Write as _;
+    let Some(root) = std::env::var_os(CRASH_ROOT_ENV) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let homes = DeviceRoot::open(&root).unwrap().recover().await;
+    let mut writer = homes.acquire("bot", Access::Writer).unwrap();
+    let home = writer.directory().unwrap();
+    let backups = writer.memory_backups().unwrap().unwrap();
+    let planned_after = BTreeMap::from([
+        ("notes/global/a.md".to_owned(), memory_revision("after-a")),
+        ("notes/global/b.md".to_owned(), memory_revision("after-b")),
+        ("notes/global/c.md".to_owned(), memory_revision("after-c")),
+    ]);
+    let manifest = backups
+        .save_plan_snapshot(home, "2026-12-29", &planned_after)
+        .unwrap();
+    // Apply only the first file before stalling for SIGKILL.
+    let file = home.open_file(Path::new("notes/global/a.md")).unwrap();
+    let version = byok_platform::directory::FileVersion::of(&file).unwrap();
+    drop(file);
+    home.replace_file(Path::new("notes/global/a.md"), b"after-a", Some(version))
+        .unwrap();
+    println!("READY {}", manifest.id);
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(60));
+    writer.release();
+}
+
+#[tokio::test]
+async fn interrupted_consolidation_survives_sigkill_without_auto_resume() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("root");
+    let home_dir = root.join("agents/bot");
+    fs::create_dir_all(home_dir.join("notes/global")).unwrap();
+    fs::write(home_dir.join("notes/global/a.md"), "before-a").unwrap();
+    fs::write(home_dir.join("notes/global/b.md"), "before-b").unwrap();
+    fs::write(home_dir.join("notes/global/c.md"), "before-c").unwrap();
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([CRASH_CHILD_TEST, "--exact", "--nocapture"])
+        .env(CRASH_ROOT_ENV, &root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let snapshot_id = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "crash child exited before signaling READY");
+        if let Some(id) = line.trim().strip_prefix("READY ") {
+            break id.to_owned();
+        }
+    };
+
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(status.signal(), Some(9), "expected SIGKILL");
+    }
+
+    // Reopen DeviceRoot -> recover -> acquire writer; verify interrupted plan does not auto-resume.
+    let homes = DeviceRoot::open(&root).unwrap().recover().await;
+    let mut writer = homes.acquire("bot", Access::Writer).unwrap();
+    let home = writer.directory().unwrap();
+    let backups = writer.memory_backups().unwrap().unwrap();
+
+    let backup_names: Vec<_> = fs::read_dir(root.join("state/bot/memory-backups"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(backup_names, vec![format!("{snapshot_id}.json")]);
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/a.md")).unwrap(),
+        "after-a"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/b.md")).unwrap(),
+        "before-b"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/c.md")).unwrap(),
+        "before-c"
+    );
+
+    // Simulate a manual user edit on the 3rd file before inspecting progress and rolling back.
+    fs::write(home_dir.join("notes/global/c.md"), "manual-edit-c").unwrap();
+    let progress = backups.inspect_progress(home, &snapshot_id).unwrap();
+    assert_eq!(progress.applied, vec!["notes/global/a.md"]);
+    assert_eq!(progress.pending, vec!["notes/global/b.md"]);
+    assert_eq!(progress.diverged, vec!["notes/global/c.md"]);
+
+    let rollback = backups
+        .rollback_snapshot(home, &snapshot_id, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(rollback.restored, vec!["notes/global/a.md"]);
+    assert_eq!(rollback.conflicts.len(), 1);
+    assert_eq!(rollback.conflicts[0].path, "notes/global/c.md");
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/a.md")).unwrap(),
+        "before-a"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/b.md")).unwrap(),
+        "before-b"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("notes/global/c.md")).unwrap(),
+        "manual-edit-c"
+    );
+
+    writer.release();
 }
