@@ -11,10 +11,10 @@ use byok_runtime::pipe::{
     self, CLOSE_WITHIN, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker,
 };
 use byok_runtime::{
-    AccountStatus, AccountUsage, Control, ControlError, Descriptor, DiscoveredModel, Event,
-    Evidence, FailureClass, Found, Launch, OpenError, PrepareInput, PreparedOutput, Provider,
-    ProviderKey, ProviderPreset, Runtime, Session, SessionRef, StillRunning, ToolGate, TurnEnd,
-    UserInput, Verdict,
+    AccountStatus, AccountUsage, Control, ControlError, Descriptor, DetectedAgent, DiscoveredModel,
+    Event, Evidence, FailureClass, Found, Launch, OpenError, PrepareInput, PreparedOutput,
+    Provider, ProviderKey, ProviderPreset, Runtime, Session, SessionRef, StillRunning, ToolGate,
+    TurnEnd, UserInput, Verdict,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -92,6 +92,24 @@ impl Workers {
             descriptor,
         };
         Ok(described?.into_iter().map(runtime).collect())
+    }
+
+    /// Asks the worker to list coding-agent CLIs installed in `env` without probing or starting
+    /// them, keeping `oar` confined to `byok-worker` (`ADR-0004`).
+    pub async fn detect_agents(
+        &self,
+        env: BTreeMap<OsString, OsString>,
+    ) -> Result<Vec<DetectedAgent>, OpenError> {
+        let cwd = self.program.parent().unwrap_or(&self.program).to_owned();
+        let mut worker = self.start(env, cwd).await?;
+        let answer = worker
+            .ask_once(std::iter::once(ToWorker::DetectAgents))
+            .await;
+        worker.tree.end().await?;
+        let ToDevice::DetectedAgents(agents) = answer? else {
+            return Err(unexpected());
+        };
+        Ok(agents)
     }
 
     /// Asks the worker to query the pinned pi-runtime executable's built-in provider catalog.
@@ -766,6 +784,7 @@ impl Link {
                 | ToDevice::AccountStatus(_)
                 | ToDevice::AccountUsage(_)
                 | ToDevice::Prepared(_)
+                | ToDevice::DetectedAgents(_)
                 | ToDevice::Opened(_)
                 | ToDevice::Refused(_) => Err(PipeError::Unexpected("the session is already open")),
             };

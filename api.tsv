@@ -3918,6 +3918,7 @@ byok-device	byok_device::toolsets::Toolsets::with_stdio	method	with_stdio	pub fn
 byok-device	byok_device::worker	module	worker	pub mod byok_device::worker	all	-
 byok-device	byok_device::worker::WorkerRuntime	struct	WorkerRuntime	pub struct byok_device::worker::WorkerRuntime	all	-
 byok-device	byok_device::worker::Workers	struct	Workers	pub struct byok_device::worker::Workers	all	-
+byok-device	byok_device::worker::Workers::detect_agents	method	detect_agents	pub async fn byok_device::worker::Workers::detect_agents(&self, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_runtime::DetectedAgent>, byok_runtime::OpenError>	all	-
 byok-device	byok_device::worker::Workers::list_models	method	list_models	pub async fn byok_device::worker::Workers::list_models(&self, std::path::PathBuf, std::path::PathBuf, byok_runtime::Provider, core::option::Option<byok_runtime::ProviderKey>, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_runtime::DiscoveredModel>, byok_runtime::OpenError>	all	-
 byok-device	byok_device::worker::Workers::list_providers	method	list_providers	pub async fn byok_device::worker::Workers::list_providers(&self, std::path::PathBuf, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_runtime::ProviderPreset>, byok_runtime::OpenError>	all	-
 byok-device	byok_device::worker::Workers::open	method	open	pub fn byok_device::worker::Workers::open(std::path::PathBuf, &std::path::Path) -> core::io::error::Result<Self>	all	-
@@ -5427,6 +5428,9 @@ byok-runtime	byok_runtime::Descriptor::steer	field	steer	pub byok_runtime::Descr
 byok-runtime	byok_runtime::Descriptor::subscription	field	subscription	pub byok_runtime::Descriptor::subscription: bool	all	-
 byok-runtime	byok_runtime::Descriptor::tool_gate	field	tool_gate	pub byok_runtime::Descriptor::tool_gate: bool	all	-
 byok-runtime	byok_runtime::Descriptor::usage_per_request	field	usage_per_request	pub byok_runtime::Descriptor::usage_per_request: bool	all	-
+byok-runtime	byok_runtime::DetectedAgent	struct	DetectedAgent	pub struct byok_runtime::DetectedAgent	all	-
+byok-runtime	byok_runtime::DetectedAgent::id	field	id	pub byok_runtime::DetectedAgent::id: byok_kernel::ids::Executor	all	-
+byok-runtime	byok_runtime::DetectedAgent::name	field	name	pub byok_runtime::DetectedAgent::name: alloc::string::String	all	-
 byok-runtime	byok_runtime::DiscoveredModel	struct	DiscoveredModel	pub struct byok_runtime::DiscoveredModel	all	-
 byok-runtime	byok_runtime::DiscoveredModel::context_window	field	context_window	pub byok_runtime::DiscoveredModel::context_window: core::option::Option<u64>	all	-
 byok-runtime	byok_runtime::DiscoveredModel::id	field	id	pub byok_runtime::DiscoveredModel::id: alloc::string::String	all	-
@@ -5826,6 +5830,7 @@ byok-runtime	byok_runtime::pipe::ToDevice::AccountUsage	variant	AccountUsage	pub
 byok-runtime	byok_runtime::pipe::ToDevice::Ask	variant	Ask	pub byok_runtime::pipe::ToDevice::Ask	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Ask::call	field	call	pub byok_runtime::pipe::ToDevice::Ask::call: byok_runtime::ToolCall	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Ask::id	field	id	pub byok_runtime::pipe::ToDevice::Ask::id: u64	all	-
+byok-runtime	byok_runtime::pipe::ToDevice::DetectedAgents	variant	DetectedAgents	pub byok_runtime::pipe::ToDevice::DetectedAgents(alloc::vec::Vec<byok_runtime::DetectedAgent>)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Event	variant	Event	pub byok_runtime::pipe::ToDevice::Event(byok_runtime::Event)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Failed	variant	Failed	pub byok_runtime::pipe::ToDevice::Failed(alloc::string::String)	all	-
 byok-runtime	byok_runtime::pipe::ToDevice::Found	variant	Found	pub byok_runtime::pipe::ToDevice::Found(byok_runtime::Found)	all	-
@@ -5853,6 +5858,7 @@ byok-runtime	byok_runtime::pipe::ToWorker::Call	variant	Call	pub byok_runtime::p
 byok-runtime	byok_runtime::pipe::ToWorker::Call::call	field	call	pub byok_runtime::pipe::ToWorker::Call::call: byok_runtime::pipe::Call	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Call::id	field	id	pub byok_runtime::pipe::ToWorker::Call::id: u64	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Close	variant	Close	pub byok_runtime::pipe::ToWorker::Close	all	-
+byok-runtime	byok_runtime::pipe::ToWorker::DetectAgents	variant	DetectAgents	pub byok_runtime::pipe::ToWorker::DetectAgents	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Key	variant	Key	pub byok_runtime::pipe::ToWorker::Key(byok_runtime::ProviderKey)	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::Launch	variant	Launch	pub byok_runtime::pipe::ToWorker::Launch(alloc::boxed::Box<byok_runtime::pipe::Launch>)	all	-
 byok-runtime	byok_runtime::pipe::ToWorker::ListModels	variant	ListModels	pub byok_runtime::pipe::ToWorker::ListModels	all	-

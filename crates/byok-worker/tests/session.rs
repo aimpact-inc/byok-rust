@@ -137,7 +137,7 @@ async fn an_agent_that_cannot_run_is_not_available() {
         launch.env.insert(name.into(), stage.path("tmp").into());
     }
     let runtimes = workers.unwrap().runtimes(launch.env.clone()).await.unwrap();
-    assert_eq!(runtimes.len(), 6);
+    assert_eq!(runtimes.len(), 10);
     for runtime in &runtimes {
         let descriptor = runtime.descriptor();
         launch.without_asking = descriptor.only_without_asking;
@@ -788,5 +788,156 @@ async fn a_bad_frame_of_the_device_ends_the_session() {
         stage.until_gone();
         let end: Result<Option<ToDevice>, PipeError> = pipe::read(&mut worker.stdout).await;
         assert!(end.unwrap().is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn generic_acp_drivers_pass_conformance_and_redact_gateway_secrets() {
+    use byok_runtime::McpServer;
+    use byok_runtime::testing::Prompts;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SECRET: &str = "gwsecret_9f8e7d6c5b4a3210";
+    const MOCK_ACP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+if "--version" in sys.argv:
+    print("mock-acp 1.0.0")
+    sys.exit(0)
+
+pending = None
+seen_auth = None
+seen_url = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}}
+    elif method == "session/new":
+        for srv in params.get("mcpServers", []):
+            seen_url = srv.get("url")
+            for h in srv.get("headers", []):
+                if h.get("name") == "Authorization":
+                    seen_auth = h.get("value")
+        result = {"sessionId": "mock-session-1"}
+    elif method == "session/cancel":
+        if pending is not None:
+            out = {"jsonrpc": "2.0", "id": pending, "result": {"stopReason": "cancelled"}}
+            pending = None
+            sys.stdout.write(json.dumps(out) + "\n")
+            sys.stdout.flush()
+        continue
+    elif method == "session/prompt":
+        text = "".join(p.get("text", "") for p in params.get("prompt", []))
+        if "[[hold]]" in text:
+            pending = msg["id"]
+            continue
+        reply = f"url={seen_url} auth={seen_auth}" if "[[secret]]" in text else "ok"
+        update = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "mock-session-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+            },
+        }
+        sys.stdout.write(json.dumps(update) + "\n")
+        sys.stdout.flush()
+        result = {"stopReason": "end_turn"}
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+    let (_directory, stage) = stage();
+    let bin = stage.path("bin");
+    fs::create_dir(&bin).unwrap();
+    let exe = bin.join("cursor-agent");
+    fs::write(&exe, MOCK_ACP).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    // Ensure detect_agents finds `agy` mapped to `"agy"` without executing it.
+    let agy = bin.join("agy");
+    fs::write(&agy, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut base_launch = stage.launch();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    base_launch.env.insert("PATH".into(), path.into());
+    base_launch
+        .env
+        .insert("HOME".into(), stage.path("home").into());
+    fs::create_dir_all(stage.path("home")).unwrap();
+
+    let workers = Workers::open(
+        env!("CARGO_BIN_EXE_byok-worker").into(),
+        &stage.path("records"),
+    )
+    .unwrap();
+    let detected = workers
+        .detect_agents(base_launch.env.clone())
+        .await
+        .unwrap();
+    let detected_ids: Vec<_> = detected.iter().map(|a| a.id.as_str()).collect();
+    assert!(detected_ids.contains(&"cursor"), "{detected_ids:?}");
+    assert!(detected_ids.contains(&"agy"), "{detected_ids:?}");
+
+    let runtimes = workers.runtimes(base_launch.env.clone()).await.unwrap();
+    for id in ["cursor", "dsh", "hermes", "omp"] {
+        let runtime = runtimes
+            .iter()
+            .find(|r| r.descriptor().id.as_str() == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(runtime.descriptor().only_without_asking);
+        assert!(!runtime.descriptor().read_only);
+        assert!(runtime.descriptor().mcp_servers);
+
+        let mut launch = base_launch.clone();
+        launch.executable = Some(exe.clone());
+        launch.without_asking = true;
+        launch.mcp_servers = vec![McpServer {
+            name: "host".into(),
+            url: format!("http://127.0.0.1:9999/mcp/{SECRET}"),
+        }];
+        check_runtime(
+            runtime,
+            launch.clone(),
+            Prompts {
+                short: "[[short]]",
+                endless: "[[hold]]",
+            },
+        )
+        .await;
+
+        let mut session = open(runtime, launch.clone()).await.unwrap();
+        session.control.prompt("[[secret]]".into()).await.unwrap();
+        let mut text = String::new();
+        while let Some(event) = timeout(Duration::from_secs(10), session.events.recv())
+            .await
+            .unwrap()
+        {
+            match event {
+                Event::Text { delta } => text.push_str(&delta),
+                Event::TurnEnded(TurnEnd::Completed) => break,
+                Event::TurnEnded(other) => panic!("unexpected turn end: {other:?}"),
+                Event::ToolStarted { .. }
+                | Event::ToolEnded { .. }
+                | Event::Usage { .. }
+                | Event::RateLimits(_) => {}
+            }
+        }
+        session.control.close().await.unwrap();
+        assert!(text.contains("url=http://127.0.0.1:9999/mcp/"), "{text}");
+        assert!(!text.contains(SECRET), "secret leaked: {text}");
+        assert!(text.contains("[redacted]"), "{text}");
+
+        let hooks = launch.cwd.join(".agents/hooks.json");
+        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        fs::write(&hooks, "{}").unwrap();
+        let refused = open(runtime, launch).await.map(drop).unwrap_err();
+        assert!(refused.to_string().contains("hooks.json"), "{refused}");
+        fs::remove_dir_all(base_launch.cwd.join(".agents")).unwrap();
     }
 }

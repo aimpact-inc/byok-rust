@@ -69,6 +69,15 @@ pub struct Descriptor {
     pub only_without_asking: bool,
 }
 
+/// An installed coding-agent CLI discovered on the machine, whether or not a session driver exists
+/// for it (`ADR-0004`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedAgent {
+    pub id: Executor,
+    pub name: String,
+}
+
 /// Runtime-agnostic declaration of multi-account isolation and login metadata (`ADR-0066`).
 ///
 /// The device never copies or stores runtime tokens; each managed account owns an isolated
