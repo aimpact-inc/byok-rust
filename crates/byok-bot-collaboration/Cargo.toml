@@ -24,5 +24,9 @@ byok-store = { workspace = true, features = ["files", "testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+byok-device = { path = "../byok-device" }
+byok-platform = { path = "../byok-platform" }
+
 [lints]
 workspace = true
