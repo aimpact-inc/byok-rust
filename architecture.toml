@@ -72,3 +72,8 @@ status = "active"
 owns = "Bots, their threads and turns: the rules, the context of an agent, and the cards a person confirms"
 internal = ["byok-host", "byok-kernel", "byok-store", "byok-wire"]
 wasm = true
+
+[crates.byok-channels]
+status = "active"
+owns = "Telegram and Discord as chat platforms: their transports, their limits, and what they say about a sender"
+internal = ["byok-bot-collaboration", "byok-host", "byok-kernel", "byok-store"]

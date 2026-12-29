@@ -74,6 +74,6 @@ macOS 放在钥匙串，Windows 放在 Credential Manager。Linux 有两种，�
 ## 不做
 
 - 不在云端执行 agent，不替用户保管 key。
-- 不在 SDK 里放行业工具、具体连接器、IM 机器人、报告、界面和品牌。
+- 不在 SDK 里放行业工具、具体连接器、报告、界面和品牌。IM 平台只收 Telegram 和 Discord 的收发，见 [ADR-0028](adr/0028-telegram-and-discord.md)。
 - 不提供动态库插件接口。
 - 不兼容 TS 版的本地数据库文件，也不和 TS 版共用同一个 store。

@@ -7,7 +7,7 @@ crate 清单和依赖方向写在 [architecture.toml](../../architecture.toml)�
 - 它要挡住一类依赖或能力。`byok-kernel` 挡 I/O，`byok-platform` 圈住 `unsafe`，`byok-worker` 圈住 `oar` 和 pi-runtime 的 RPC，`byok-relay-wire` 让中继服务端碰不到解密，见 [ADR-0026](0026-remote-crates.md)。
 - 它有两个以上真实使用方。`byok-store`、`byok-wire` 和 `byok-runtime` 属于这类。
 - 它是一个可以单独部署的组合：`byok-device`、`byok-host`、`byok-cli`。
-- 它是一块只有部分产品要用的核心功能：`byok-bot-collaboration`，见 [ADR-0008](0008-bot-collaboration-crate.md)；`byok-remote`，见 [ADR-0026](0026-remote-crates.md)。
+- 它是一块只有部分产品要用的核心功能：`byok-bot-collaboration`，见 [ADR-0008](0008-bot-collaboration-crate.md)；`byok-remote`，见 [ADR-0026](0026-remote-crates.md)；`byok-channels`，见 [ADR-0028](0028-telegram-and-discord.md)。
 
 TS 版最后按这套边界重新整理成对应的包，见[新旧对照](../module-map.md)。
 

@@ -2698,6 +2698,62 @@ byok-bot-collaboration	byok_bot_collaboration::views::Which	enum	Which	pub enum 
 byok-bot-collaboration	byok_bot_collaboration::views::Which::After	variant	After	pub byok_bot_collaboration::views::Which::After(u64)	all	-
 byok-bot-collaboration	byok_bot_collaboration::views::Which::Before	variant	Before	pub byok_bot_collaboration::views::Which::Before(u64)	all	-
 byok-bot-collaboration	byok_bot_collaboration::views::Which::Newest	variant	Newest	pub byok_bot_collaboration::views::Which::Newest	all	-
+byok-channels	byok_channels	module	byok_channels	pub mod byok_channels	all	-
+byok-channels	byok_channels::Account	struct	Account	pub struct byok_channels::Account	all	-
+byok-channels	byok_channels::Account::address	field	address	pub byok_channels::Account::address: alloc::string::String	all	-
+byok-channels	byok_channels::Account::bot	field	bot	pub byok_channels::Account::bot: alloc::string::String	all	-
+byok-channels	byok_channels::Account::name	field	name	pub byok_channels::Account::name: alloc::string::String	all	-
+byok-channels	byok_channels::Account::platform	field	platform	pub byok_channels::Account::platform: &'static str	all	-
+byok-channels	byok_channels::Account::user	field	user	pub byok_channels::Account::user: alloc::string::String	all	-
+byok-channels	byok_channels::Bot	enum	Bot	pub enum byok_channels::Bot	all	-
+byok-channels	byok_channels::Bot::Discord	variant	Discord	pub byok_channels::Bot::Discord(byok_channels::Discord)	all	-
+byok-channels	byok_channels::Bot::Telegram	variant	Telegram	pub byok_channels::Bot::Telegram(byok_channels::Telegram)	all	-
+byok-channels	byok_channels::Bot::id	method	id	pub fn byok_channels::Bot::id(&self) -> &str	all	-
+byok-channels	byok_channels::Bot::listen	method	listen	pub async fn byok_channels::Bot::listen(&self, &byok_kernel::ids::TenantId, &byok_channels::Inbox) -> byok_channels::Stopped	all	-
+byok-channels	byok_channels::Bot::name	method	name	pub fn byok_channels::Bot::name(&self) -> &str	all	-
+byok-channels	byok_channels::Bot::platform	method	platform	pub fn byok_channels::Bot::platform(&self) -> &'static str	all	-
+byok-channels	byok_channels::Channels	struct	Channels	pub struct byok_channels::Channels	all	-
+byok-channels	byok_channels::Channels::add	method	add	pub fn byok_channels::Channels::add(&self, byok_kernel::ids::TenantId, byok_channels::Bot)	all	-
+byok-channels	byok_channels::Channels::new	method	new	pub fn byok_channels::Channels::new(alloc::sync::Arc<dyn byok_channels::Words>) -> Self	all	-
+byok-channels	byok_channels::Channels::remove	method	remove	pub fn byok_channels::Channels::remove(&self, &byok_kernel::ids::TenantId, &byok_channels::Bot) -> bool	all	-
+byok-channels	byok_channels::ConnectError	enum	ConnectError	pub enum byok_channels::ConnectError	all	-
+byok-channels	byok_channels::ConnectError::Unauthorized	variant	Unauthorized	pub byok_channels::ConnectError::Unauthorized	all	-
+byok-channels	byok_channels::ConnectError::Unreachable	variant	Unreachable	pub byok_channels::ConnectError::Unreachable	all	-
+byok-channels	byok_channels::Desk	trait	Desk	pub trait byok_channels::Desk: core::marker::Send + core::marker::Sync	all	-
+byok-channels	byok_channels::Desk::heard	method	heard	pub fn byok_channels::Desk::heard(&self, &byok_kernel::ids::TenantId, &byok_channels::Account, core::result::Result<&byok_bot_collaboration::messaging::Heard, &byok_bot_collaboration::messaging::Error>)	all	-
+byok-channels	byok_channels::Desk::seat	method	seat	pub fn byok_channels::Desk::seat<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 byok_kernel::ids::TenantId, &'life2 byok_channels::Account) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<byok_channels::Seat>, alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all	-
+byok-channels	byok_channels::Discord	struct	Discord	pub struct byok_channels::Discord(_)	all	-
+byok-channels	byok_channels::Discord::connect	method	connect	pub async fn byok_channels::Discord::connect(&byok_channels::Http, &str) -> core::result::Result<Self, byok_channels::ConnectError>	all	-
+byok-channels	byok_channels::Discord::connect_at	method	connect_at	pub async fn byok_channels::Discord::connect_at(&byok_channels::Http, &str, &str) -> core::result::Result<Self, byok_channels::ConnectError>	all	-
+byok-channels	byok_channels::Http	struct	Http	pub struct byok_channels::Http(_)	all	-
+byok-channels	byok_channels::Http::new	method	new	pub fn byok_channels::Http::new(core::option::Option<&str>) -> core::result::Result<Self, byok_channels::InvalidProxy>	all	-
+byok-channels	byok_channels::Inbox	struct	Inbox	pub struct byok_channels::Inbox	all	-
+byok-channels	byok_channels::Inbox::coalesce	field	coalesce	pub byok_channels::Inbox::coalesce: byok_bot_collaboration::rules::turn::Coalesce	all	-
+byok-channels	byok_channels::Inbox::desk	field	desk	pub byok_channels::Inbox::desk: alloc::sync::Arc<dyn byok_channels::Desk>	all	-
+byok-channels	byok_channels::Inbox::environment	field	environment	pub byok_channels::Inbox::environment: alloc::sync::Arc<dyn byok_host::http::Environment>	all	-
+byok-channels	byok_channels::Inbox::messaging	field	messaging	pub byok_channels::Inbox::messaging: byok_bot_collaboration::messaging::Messaging	all	-
+byok-channels	byok_channels::Inbox::turns	field	turns	pub byok_channels::Inbox::turns: byok_bot_collaboration::turns::Turns	all	-
+byok-channels	byok_channels::InvalidProxy	struct	InvalidProxy	pub struct byok_channels::InvalidProxy	all	-
+byok-channels	byok_channels::Refusal	enum	Refusal	pub enum byok_channels::Refusal	all	-
+byok-channels	byok_channels::Refusal::Blocked	variant	Blocked	pub byok_channels::Refusal::Blocked	all	-
+byok-channels	byok_channels::Refusal::Busy	variant	Busy	pub byok_channels::Refusal::Busy	all	-
+byok-channels	byok_channels::Refusal::NotConnected	variant	NotConnected	pub byok_channels::Refusal::NotConnected	all	-
+byok-channels	byok_channels::Refusal::Other	variant	Other	pub byok_channels::Refusal::Other(alloc::string::String)	all	-
+byok-channels	byok_channels::Refusal::Unauthorized	variant	Unauthorized	pub byok_channels::Refusal::Unauthorized	all	-
+byok-channels	byok_channels::Refusal::Unreachable	variant	Unreachable	pub byok_channels::Refusal::Unreachable	all	-
+byok-channels	byok_channels::Seat	struct	Seat	pub struct byok_channels::Seat	all	-
+byok-channels	byok_channels::Seat::person	field	person	pub byok_channels::Seat::person: byok_bot_collaboration::ids::PersonId	all	-
+byok-channels	byok_channels::Seat::thread	field	thread	pub byok_channels::Seat::thread: byok_bot_collaboration::ids::ThreadId	all	-
+byok-channels	byok_channels::Stopped	enum	Stopped	pub enum byok_channels::Stopped	all	-
+byok-channels	byok_channels::Stopped::Closed	variant	Closed	pub byok_channels::Stopped::Closed(u16)	all	-
+byok-channels	byok_channels::Stopped::TakenOver	variant	TakenOver	pub byok_channels::Stopped::TakenOver	all	-
+byok-channels	byok_channels::Stopped::Unauthorized	variant	Unauthorized	pub byok_channels::Stopped::Unauthorized	all	-
+byok-channels	byok_channels::Telegram	struct	Telegram	pub struct byok_channels::Telegram(_)	all	-
+byok-channels	byok_channels::Telegram::connect	method	connect	pub async fn byok_channels::Telegram::connect(&byok_channels::Http, &str) -> core::result::Result<Self, byok_channels::ConnectError>	all	-
+byok-channels	byok_channels::Telegram::connect_at	method	connect_at	pub async fn byok_channels::Telegram::connect_at(&byok_channels::Http, &str, &str) -> core::result::Result<Self, byok_channels::ConnectError>	all	-
+byok-channels	byok_channels::Words	trait	Words	pub trait byok_channels::Words: core::marker::Send + core::marker::Sync	all	-
+byok-channels	byok_channels::Words::content	method	content	pub fn byok_channels::Words::content(&self, &byok_bot_collaboration::rules::messaging::Content) -> alloc::string::String	all	-
+byok-channels	byok_channels::Words::refused	method	refused	pub fn byok_channels::Words::refused(&self, &byok_channels::Refusal) -> alloc::string::String	all	-
 byok-cli	byok_cli	module	byok_cli	pub mod byok_cli	all	-
 byok-cli	byok_cli::OpenKeys	type_alias	OpenKeys	pub type byok_cli::OpenKeys = fn(core::option::Option<&std::path::Path>) -> core::result::Result<alloc::boxed::Box<dyn byok_device::identity::Secrets>, byok_platform::key_store::KeyStoreError>	all	-
 byok-cli	byok_cli::SealedTasks	enum	SealedTasks	pub enum byok_cli::SealedTasks	all	-

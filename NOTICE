@@ -14,3 +14,12 @@ Copyright (c) 2025 Mario Zechner (https://github.com/earendil-works/pi)
 Copyright (c) 2026 pi-rust contributors
 
 Both are under the MIT license, whose text is in LICENSES/pi-MIT.txt.
+
+The transports of Telegram and Discord (crates/byok-channels/src/telegram.rs and
+crates/byok-channels/src/discord/gateway.rs) follow those of Alma
+(https://github.com/yetone/alma) at commit
+83a9c6d2918cf25103777903cddd2edad1ba2ba6.
+
+Copyright (c) 2025-2026 yetone
+
+It is under the MIT license, whose text is in LICENSES/alma-MIT.txt.
