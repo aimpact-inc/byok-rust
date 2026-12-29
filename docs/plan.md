@@ -10,7 +10,7 @@ flowchart LR
   M15 --> M2[M2 设备端]
   W --> M2
   M2 --> M3[M3 协调端]
-  M3 --> M4[M4 下游切换]
+  M3 --> M4[M4 AiphaBee 桌面切换]
   M3 --> B[Bot 协作]
   B --> M4
   M4 --> M5[M5 带回 TS 版]
@@ -115,7 +115,7 @@ W-1 和 W-3 是 M2 的前提。W-2、W-4 和 W-5 可以晚些。
 
 ## Bot 协作
 
-crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。它是 AiphaBee 切换的前提，Salesko 不等它。
+crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。它是 AiphaBee 桌面切换的前提。
 
 | 工作包 | 内容 | 完成标准 |
 | --- | --- | --- |
@@ -130,16 +130,12 @@ crate `byok-bot-collaboration`，分界和规则来源见 [ADR-0008](adr/0008-bo
 
 ## M4 下游切换
 
-先无界面设备（Salesko 的 local agent），再桌面（AiphaBee）。前一个稳定后才开始后一个。AiphaBee 还要等 Bot 协作完成。桌面端按 [ADR-0017](adr/0017-in-process-host-transport.md) 在进程内连接 Personal Host。
+按 [ADR-0027](adr/0027-desktop-cutover.md)，M4 验收 AiphaBee 桌面端。桌面端按 [ADR-0017](adr/0017-in-process-host-transport.md) 在进程内连接 Personal Host。Bot 协作和 Personal Host 可以并行验收。
 
-Salesko 的设备端和协调端一起切到 v9。协调端在 Postgres 所在区域运行原生 Host，Worker 只转发。部署前验收项见 [ADR-0014](adr/0014-salesko-native-host.md) 和[本机验证](research/2026-12-24-salesko-native-host.md)。
-
-切换之前要补上产品正在用、Rust 版还没有的功能。去留和理由见 [ADR-0012](adr/0012-placement-of-remaining-features.md)。
+切换前按产品实际使用的功能逐项验收。分工见 [ADR-0012](adr/0012-placement-of-remaining-features.md)。下表沿用原工作包编号。
 
 | 工作包 | crate | 内容 | 完成标准 |
 | --- | --- | --- | --- |
-| M4-1 | `byok-kernel`、`byok-device`、`byok-worker` 等 | 预先准备输入。做法和分工见 [ADR-0015](adr/0015-prepared-input.md)（`pi-runtime` 三原语见 [pi-runtime#40](https://github.com/aimpact-inc/pi-runtime/issues/40)） | Salesko 的一轮对话从准备输入到结果跑通；在每个写入点强杀设备再启动，准备好的输入不丢，也不执行两次 |
-| M4-2 | `byok-device` | 产品自己的 Agent home 投影：产品在编译期实现格式、摘要和写文件 | 用 Salesko 的格式验证，SDK 里没有它的字段；写到一半强杀设备，重启后写完再答复 Host |
 | M4-3 | `byok-device`、`byok-bot-collaboration` | Agent 记忆：开工前读进去，用工具改 | 一个会话记下的内容，下一个会话开工时能读到；只读的任务改不了；同一个会话里，系统提示和已有的历史不变 |
 | M4-5 | `byok-runtime`、`byok-device`、`byok-worker` | 技能包：用户放在本机技能库里的 | 任务点名的技能，Codex、Claude Code 和内置 Pi 都用得到；设备没有的，在认领前用固定代码拒绝；锁定以后文件被改过，也在认领前拒绝；用户自己的 agent 配置没有变 |
 | M4-6 | `byok-device` | 网关启动 stdio 的 MCP server | 任务能调用它的工具，`ToolGate` 拒绝的调用没有执行；任务结束或设备被强杀后，server 的进程全部结束；没有声明的环境变量不传给它 |
@@ -148,32 +144,31 @@ Salesko 的设备端和协调端一起切到 v9。协调端在 Postgres 所在�
 | M4-11 | `byok-device` | 网关连接远端的 MCP server（`streamable-http`）：不用登录、填 key、浏览器登录三种 | 三种各连一个，任务能调用它的工具；允许名单上的工具直接跑，不在上面的先问用户，见 [ADR-0013](adr/0013-plugin-package.md)；server 的地址变了，名单上原来的项不再算数；key 和登录只在密钥库里；断开以后，正在跑的调用结束，之后的被拒绝；server 中途改了工具，开着的会话看到的列表不变 |
 | M4-13 | `byok-device`、`byok-worker`、`byok-platform` | 每个 runtime 多账号：隔离的 CLI 配置目录、登录管理与按账号读额度，见 [ADR-0012](adr/0012-placement-of-remaining-features.md) | Claude Code 和 Codex 各登录受管账号加系统默认账号，凭据互不可见、SDK 不复制 token；删号时清目录与对应 macOS 钥匙串项；`conn.hello` 报 `accounts`；`offer` 带 `account` 按该账号运行，未知或已删账号在认领前用固定代码拒绝、不回退到默认账号；支持按账号读取额度 |
 
-M4-1 和 M4-2 在切换 Salesko 之前完成，其余在切换 AiphaBee 之前完成。它们互不依赖。M4-1 还要等 pi-runtime 和 TS 仓的协议包先改。
-
-下面四项在 AiphaBee 切换之后做，不算进 M4 的完成标准，也不挡 M5。先做 M4-7，再做另外三项。
+以下四项可以独立交付，不计入 M4 完成标准，也不挡 M5。
 
 | 工作包 | crate | 内容 | 完成标准 |
 | --- | --- | --- | --- |
 | M4-7 | `byok-worker`、`byok-device` | 内置 Pi 的待办工具 | 模型能调用它，`ToolGate` 拒绝时没有执行；Pi 的“3/5”进度也到 Host |
-| M4-9 | `byok-worker` | 内置 Pi 同时派几个子 Agent。做法见 [ADR-0016](adr/0016-pi-subagents.md)（待批准后开工） | 几个子 Agent 同时做，结果都回到父任务；同时的数目有上限；子 Agent 的每次工具调用都过 `ToolGate`；取消或强杀父任务后，它们的进程全部结束；用量计入父任务；key 仍守住 [I9](spec.md) |
+| M4-9 | `byok-worker` | 内置 Pi 同时派几个子 Agent。做法见 [ADR-0016](adr/0016-pi-subagents.md) | 几个子 Agent 同时做，结果都回到父任务；同时的数目有上限；子 Agent 的每次工具调用都过 `ToolGate`；取消或强杀父任务后，它们的进程全部结束；用量计入父任务；key 仍守住 [I9](spec.md) |
 | M4-4 | `byok-bot-collaboration` | 做梦：每晚整理一次记忆。依赖 M4-3 | 默认关闭，打开之前不触发，也不调用模型；打开后每晚只触发一次，Host 重启后不重复；关掉后不再触发 |
 | M4-12 | `byok-device` | 读插件包：技能交给技能库，远端的 MCP server 交给网关，见 [ADR-0013](adr/0013-plugin-package.md)。依赖 M4-5 和 M4-11 | 包能装上、升级和删除；装好以后改原来的文件夹，用的仍是复制的那一份；指到包外的链接被拒绝；stdio 的 server 和 hooks 被报告，其他照装；刚装的插件没有工具在允许名单上，加进名单以后，没有人看着的任务也能跑完；只读的主对话拿不到这些工具 |
 
 AiphaBee 切换时从空的数据开始，不写导入和迁移代码。如果切换前有了真实用户，这一条要重新决定。
 
-第一个产品切换之前，做一次完整的 macOS 验收：手动运行 `macOS` 工作流，arm64 和 Intel 都要全绿，再在真机上验收钥匙串和程序更新。CI 都是手动触发：每到一个里程碑跑一次全量，第一次在 M1.5 跑通之后。最近一次见 [M2、M3 和 Bot 协作的全量运行](research/2026-12-24-ci-evidence.md)。
+每个里程碑手动运行一次全量 `CI`。AiphaBee 锁定候选 SDK 提交后，在同一提交上手动运行 `macOS` 工作流，arm64 和 Intel 都要通过，再在真机上验收钥匙串和产品更新。[早期全量运行](research/2026-12-24-ci-evidence.md)仅供复现。
 
-完成标准：两个产品的真实流程、重启恢复和约定负载都通过；旧写入者先停。
+完成标准：Bot 协作、切换前工作包和平台验收均通过。先停旧写入者，再由 AiphaBee 桌面端使用锁定版本跑通真实流程、重启恢复和约定负载。产品不再维护第二套执行逻辑。
 
 ### Personal Host 的独立验收
 
-Personal Host 可以单独验收，不改变 Salesko 和 AiphaBee 的切换顺序。公版的界面、手机 RPC 和中继归产品仓。SDK 提供执行机制与 `direct_channel`，不依赖中继，也不感知部署方式。
+同进程传输、进度与审批分别记录 SDK 和产品结果。手机通道单独验收。界面、手机能调用的方法、内容过滤和中继服务端归产品仓。SDK 提供执行机制和手机的通道（[ADR-0026](adr/0026-remote-crates.md)），不感知部署方式。
 
 | 接口 | SDK 验收 | 产品验收 |
 | --- | --- | --- |
 | P0 公开面 | 对照 [模块边界](module-map.md)、固定版本的 `api.tsv` 和 TS 行为证据 | 在产品仓逐项说明继承、移除和产品新增的能力 |
 | P1 [同进程传输](adr/0017-in-process-host-transport.md) | `cargo test -p byok-host --locked --test in_process` 验证配对与续期、Blob、取消、超时、零监听和强杀恢复 | 以产品锁定的 SDK、真实 Worker 和 Pi 运行，强杀后重开同一目录，原 Attempt 以 `Interrupted` 结束且不重复执行 |
 | P3 [进度](adr/0018-live-attempt-progress-snapshot.md) 与 [审批](adr/0019-host-head-tool-approval.md) | `cargo test -p byok-host --locked --test live --test approvals` 验证快照隔离和审批持久化 | 重连后以 Host 为准，丢失进展不改变 Run 结果或待批状态 |
+| 手机通道 [`byok-remote`](adr/0026-remote-crates.md) | `cargo test -p byok-remote -p byok-relay-wire --locked` 验证配对、撤销、默认不监听、中继和直连 | 删掉自己的那一份，用真实手机经过公网中继完成配对、收发和撤销 |
 
 SDK 当前提交和产品锁定提交分别记录。只有产品改用对应提交并重跑验收，才能认定下游已经切换。
 
@@ -212,12 +207,14 @@ TS 的 `pi-auth-store` 不属于阶段 0 的删除范围。`packages/client/src/
 2026-12-23 定下：
 
 - **TS 仓的方向文档**：现在就在 TS 仓补一份 ADR，写明先完成 Rust 版、再按它重构 TS 版。它取代 `product-direction.zh-CN.md` 里沿用 TypeScript Host 的说法。
-- **切换时用户的本地数据**：重新配对，新版不读旧账本。AiphaBee 现有的都是 owner 的测试账号，旧数据不用保留，聊天记录也不导入。Salesko 的旧数据仍原样留在磁盘上，新版验证通过后再清理。
+- **切换时用户的本地数据**：重新配对，新版不读旧账本。AiphaBee 现有的都是 owner 的测试账号，旧数据不用保留，聊天记录也不导入。
 - **Bot 协作**：是 SDK 的核心功能，在本仓做成独立的 crate，见 [ADR-0008](adr/0008-bot-collaboration-crate.md)。行情和盯盘是产品功能，不进本仓。
-- **Salesko 的 Workers 协调端**：M3 期间保留 TS 版，两边说同一个 v9。M3 之后再评估，结论见下面。
 - **TS 版的包**：Rust 版测试完成后，在 byok-sdk 原仓库里重新整理，边界对齐 Rust 版。不另建仓库。
 
 2026-12-24 定下：
 
 - **两个版本都长期维护**，用户自己选。架构、公开 API 和 ADR 尽量对齐，以 Rust 版为准，见 [ADR-0007](adr/0007-carry-results-back.md) 第 7 条。
-- **Salesko 的协调端换成 Rust 版。** 当时放在哪里运行还没定：它现在是 Worker，经 Hyperdrive 连 Postgres，而 `PostgresStore` 要用 `LISTEN` 和会话设置，不能经过这种按事务分配会话的代理（[ADR-0010](adr/0010-postgres-store.md)）。它现在的 0.22.0 说 wire v1，所以两端要一起切换，用新的数据库，设备重新配对。随后已完成本机验证并定案：原生 Host 与 Postgres 同区运行、Worker 只转发，见 [ADR-0014](adr/0014-salesko-native-host.md)。
+
+2026-12-28 定下：
+
+- [ADR-0027](adr/0027-desktop-cutover.md) 撤销原先的 Salesko 切换安排。原验证记录和 SDK 能力保留。

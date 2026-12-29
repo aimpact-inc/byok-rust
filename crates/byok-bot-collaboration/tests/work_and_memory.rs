@@ -1351,7 +1351,7 @@ async fn consolidation_preview_preserves_owner_anchors_and_cas_rollback_detects_
     let work = stage.work().await;
     assert_eq!(work.len(), 1);
     assert!(work[0].text.contains("MEMORY.md") && work[0].text.contains("notes/"));
-    assert!(work[0].text.contains("memory_recall") && work[0].text.contains("memory_save"));
+    assert!(work[0].text.contains("memory_recall") && !work[0].text.contains("memory_save"));
     assert!(work[0].text.contains("RealOwnerMessage"));
     assert!(work[0].text.contains("ReviewCandidate"));
     assert!(work[0].text.contains("UTF-8 byte-identical duplicates"));

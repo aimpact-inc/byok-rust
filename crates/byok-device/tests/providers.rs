@@ -138,6 +138,7 @@ fn service(base_url: &str) -> Provider {
         cache_retention: None,
         allow_lan_http: false,
         ca_cert_path: None,
+        temperature: None,
         headers: BTreeMap::new(),
     }
 }
@@ -339,6 +340,49 @@ fn a_binding_is_the_same_in_every_version_and_no_revision_comes_twice() {
     drop(providers);
     let again = put(&device.open(), "main", service(HERE), set("key")).unwrap();
     assert_eq!(again.binding.profile_revision.as_str(), "2");
+
+    // The hash covers a temperature as the text `0.2`, because canonical JSON takes no fraction.
+    let device = Device::new();
+    let mut warm = service(HERE);
+    warm.temperature = Some(0.2);
+    let warm = put(&device.open(), "main", warm, set("key")).unwrap();
+    assert_eq!(
+        warm.binding.profile_hash.as_str(),
+        "sha256:63b53a3186f4ecf2754d4f728d3a3b6b0c7d68d4f405be2e4b21ef87ff85e44e"
+    );
+}
+
+#[test]
+fn a_profile_keeps_its_temperature() {
+    let device = Device::new();
+    let without = put(&device.open(), "main", service(HERE), set("key")).unwrap();
+    let stored = |device: &Device| {
+        let entries = device.memory.entries.lock().unwrap();
+        let [entry] = entries.values().collect::<Vec<_>>().try_into().unwrap();
+        String::from_utf8(entry.clone()).unwrap()
+    };
+    assert!(!stored(&device).contains("temperature"));
+    let warm = |value| Provider {
+        temperature: Some(value),
+        ..service(HERE)
+    };
+    let first = put(&device.open(), "main", warm(0.2), KeyChange::Keep).unwrap();
+    let second = put(&device.open(), "main", warm(0.7), KeyChange::Keep).unwrap();
+    for (old, new) in [(&without, &first), (&first, &second)] {
+        assert_ne!(old.binding.profile_revision, new.binding.profile_revision);
+        assert_ne!(old.binding.profile_hash, new.binding.profile_hash);
+    }
+    // Another process.
+    let providers = device.open();
+    let again = put(&providers, "main", warm(0.7), KeyChange::Keep).unwrap();
+    assert_eq!(again, second);
+    let resolved = providers.resolve(&second.binding, None).unwrap();
+    assert_eq!(resolved.provider.temperature, Some(0.7));
+    assert_eq!(resolved.key.unwrap().expose(), "key");
+    // Equal numbers, so a Host keeps its binding.
+    let zero = put(&providers, "main", warm(0.0), KeyChange::Keep).unwrap();
+    put(&providers, "main", warm(-0.0), KeyChange::Keep).unwrap();
+    providers.resolve(&zero.binding, None).unwrap();
 }
 
 #[test]
@@ -397,6 +441,13 @@ fn a_profile_that_cannot_be_kept_changes_nothing() {
     assert!(matches!(
         put(&providers, "bad-ca", rel_ca, set(MARKER)),
         Err(ProviderError::CaCert(_))
+    ));
+
+    let mut not_finite = service(HERE);
+    not_finite.temperature = Some(f64::NAN);
+    assert!(matches!(
+        put(&providers, "bad-temperature", not_finite, set(MARKER)),
+        Err(ProviderError::Temperature(_))
     ));
 
     let mut bad_hdr = service(HERE);

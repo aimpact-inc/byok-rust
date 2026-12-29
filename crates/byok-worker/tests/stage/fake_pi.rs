@@ -124,6 +124,14 @@ fn run_prepare(args: &[std::ffi::OsString]) -> ExitCode {
     );
     let file = args.iter().position(|arg| arg == "--host-config").unwrap() + 1;
     let config: Value = serde_json::from_slice(&fs::read(&args[file]).unwrap()).unwrap();
+    // The real one checks its configuration before it reads its input, too.
+    if config["temperature"]
+        .as_f64()
+        .is_some_and(|value| value > 1.0)
+    {
+        eprintln!("pi-runtime: temperature is too high");
+        return ExitCode::FAILURE;
+    }
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line).unwrap();
     let msg: Value = serde_json::from_str(&line).unwrap();
@@ -163,6 +171,7 @@ fn synthetic_prepare_body(
         "tools": tools,
         "history": history,
         "message": message,
+        "temperature": config["temperature"],
     })
     .to_string()
     .into_bytes()
@@ -403,6 +412,7 @@ impl Pi {
                     "sessionId": self.config["sessionId"],
                     "maxTurns": self.config["maxTurns"],
                     "search": self.config["search"],
+                    "temperature": self.config["temperature"],
                     "hasSearch": !matches!(self.config["search"], Value::Null | Value::Bool(false)),
                     "hasSkills": self.config["skills"].as_array().is_some_and(|s| !s.is_empty()),
                     "systemPrompt": self.config["systemPrompt"],

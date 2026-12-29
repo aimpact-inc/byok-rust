@@ -505,6 +505,21 @@ pub(super) fn build_oauth_http_client(
         .map_err(|error| RemoteError::Transport(format_reqwest_error(error)))
 }
 
+impl RemoteMcpStore {
+    /// Checks OAuth metadata without registering a client, opening a browser or storing anything.
+    /// Only a valid discovery document without a registration endpoint returns `Ok(false)`.
+    pub async fn supports_dynamic_registration(url: &str) -> Result<bool, RemoteError> {
+        let url = canonicalize_url(url)?;
+        let local = is_loopback_url(&url);
+        let client = build_oauth_http_client(local)?;
+        let deadline = Instant::now() + HTTP_STEP_TIMEOUT;
+        let discovery = timeout_at(deadline, discover_oauth(&client, &url, local, deadline))
+            .await
+            .map_err(|_| RemoteError::OAuth("OAuth discovery timed out".into()))??;
+        Ok(discovery.registration_endpoint.is_some())
+    }
+}
+
 struct OAuthDiscovery {
     resource: Url,
     authorization_endpoint: Url,

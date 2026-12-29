@@ -1,6 +1,6 @@
 # ADR-0025 分层记忆单一权威、无向量检索索引与安全 Sleep 整理
 
-状态：已批准（owner，2026-12-26），代码已合入，尚未接入运行时。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`。
+状态：已批准（owner，2026-12-26），代码已合入。检索（§3.2、§3.4）已接入 `memory_recall`，夜间整理只读记忆并保存报告（§3.6，owner 于 2026-12-28 批准）。来源核验、确认、去重、结构化计划、应用和回滚（§3.3、§3.5、§3.6）尚未接入运行时。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`。
 
 遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向与 [ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0012](0012-placement-of-remaining-features.md)、[ADR-0020](0020-chief-outbox-routing-and-memory.md)、[ADR-0021](0021-unified-outbox-and-working-state.md)。
 
@@ -42,7 +42,7 @@
 
 在 `byok-device` 新增纯本地、可随时丢弃重建的索引模块（如 `crates/byok-device/src/memory/index.rs`）：
 
-1. **存储位置**：设备侧独立索引目录（不在 `notes/` 下，因此不占 `MOST_FILES = 128` 或 `MOST_SAVED_BYTES = 1 MiB` 配额，也不会触发 `MemoryChange::ReaderAttributed`）。
+1. **存储位置**：Agent home 里的 `.byok/memory-index/`，随 home 一起清理（不在 `notes/` 下，因此不占 `MOST_FILES = 128` 或 `MOST_SAVED_BYTES = 1 MiB` 配额，也不会触发 `MemoryChange::ReaderAttributed`）。
 2. **分词规则（确定性、零外部模型）**：
    - 文本预处理：Unicode NFKC 归一化，ASCII 转小写；
    - ASCII / 数字连续串按词切分（保留 `_` / `-` / `.` 路径片段）；
@@ -52,7 +52,7 @@
    - 每个文件索引项记录 `(relative_path, scope, sha256_revision)`，与 `memory.rs:208` `revision()` 同源；
    - 每次查询前（或保存后异步）校验文件 `revision`，变更即单文件重索引，删除即移除索引项；
    - 索引损坏、版本不匹配或缺失时直接删除缓存并重建，**绝不阻塞** `memory_recall` 或新会话启动（降级回退到直接扫描文件）。
-4. **检索输出**：返回按 BM25/词频加权并严格受 `(tenant, bot_id, scope)` 过滤的片段、文件路径与当前 `revision`；同样标注为“数据而非指令”。可选未来向量索引只允许作并列召回排序增强，不得取代词法索引，更不得用于自动删改。
+4. **检索输出**：返回按 BM25/词频加权并严格受 `(tenant, bot_id, scope)` 过滤的片段、文件路径与当前 `revision`；同样标注为“数据而非指令”。入口是 `memory_recall` 的 `query` 参数，不能和 `path` 一起给；列文件和按路径读的结果不变。可选未来向量索引只允许作并列召回排序增强，不得取代词法索引，更不得用于自动删改。
 
 ### 3.3 蒸馏真实来源核验与 `MemoryOriginAnchor`
 
@@ -121,6 +121,9 @@ pub enum MemoryScope {
 隔离规则：
 - 去重与聚类只在**完全相同**的 `(tenant, bot_id, scope)` 分区内执行，严禁把 `project:repo-a` 的规则并入 `project:repo-b` 或 `Global`。
 - 检索默认查询当前 `(tenant, bot_id, Global)` ∪ 当前会话命中的 `Project { repo_key }`；未关联项目时只查 `Global`，不扫描其他项目文件。
+- `bot_id` 由 Agent 的 home 区分（`agents/<agentId>`）。`tenant` 由整个设备目录区分：`agents/`、`state/` 和 `readers/` 里只有当前租户的 home，`homes-tenant` 文件记着是谁的，别的租户的在 `other-tenants/<租户>/` 里，换回来时放回原处，从不删除。租户指 Host 的 origin 加租户 id。本机的 Host（进程内，或者 loopback 地址，不看协议和端口）算同一个 origin，因为产品会给自己的 Host 换端口，或者把它搬进进程；所以本机上两个不同的 Host 用同一个设备目录和同一个租户 id 时，home 是共用的。只有 `crates/byok-device/src/home/tenants.rs` 移动它们，步骤和中途被杀时的保证写在那里。没有把租户写进 home 的路径，因为 runtime 按工作目录找会话，产品也直接读这个路径。这条只管设备目录：Claude Code 自己的自动记忆在它的配置目录里，按工作目录存，不在其中。
+- 当前项目只由嵌入设备的产品在 `byok_device::workspaces::HomeUse::project` 给出，模型和工具参数都不能指定。
+- `notes/projects/` 和 `notes/threads/` 下的第一个名字就是所属项目或线程，直接放在这两个目录里的文件也不算 `Global`。
 - 文件路径映射沿用 `memory.rs:229-239` `is_memory` 允许的 `notes/` 结构（如 `notes/global/*.md` 与 `notes/projects/<safe_repo_key>/*.md`），兼容现有 `memory_recall` / `memory_save` 与 `revision` 机制。
 
 ### 3.5 自动去重仅限文本逐字节一致
@@ -136,6 +139,8 @@ pub enum MemoryScope {
 - 语义高度相似、疑似过期或疑似互相矛盾的条目，一律仅产出只读 `ReviewCandidate { kind: NearDuplicate | PossibleConflict | PotentiallyStale, entry_revisions, reason }`，交由用户确认处理。
 
 ### 3.6 基于既有 `dream.rs` 的渐进演进、预览与回滚
+
+**现在的做法（owner，2026-12-28）。** 整理回合只能读记忆：offer 固定是 `AgentMemory::Read`，设备不给它 `memory_save`。它的回复是一份报告，存进这一晚的行，由 `DreamRecord::report` 读出，没有人应用。所以在第 3、4 条接上之前，夜里不整理任何内容，逐字节相同的重复项也不合并。第 2 条的规则约束的是报告里提议什么。
 
 先观察既有 PR #299 与 `crates/byok-bot-collaboration/src/dream.rs` 的实际使用效果，在此基础上做增量强化，不推翻重来：
 
@@ -160,7 +165,7 @@ pub enum MemoryScope {
 | --- | --- |
 | `byok-device` | `MEMORY.md` / `notes/*` 唯一文件权威（`memory.rs`、`8 KiB` 常驻上限）；可重建词法/CJK 双字检索索引（缓存目录与 `notes/` 分离）；本地整理快照与 CAS 回滚 |
 | `byok-bot-collaboration`（`wasm = true`） | `MemoryOriginAnchor` 与 `VerifiedOrigin` 来源核验纯规则（识别真实 `Source::Owner` 与非引用段）；`MemoryScope` 分区与逐字节精确去重规则；既有 `dream.rs` / `rules/dream.rs` 收紧提示与 `ConsolidationPlan` 契约 |
-| `byok-kernel` / `byok-store` / `byok-host` | 不变；不把设备文件记忆复制进 Host DB |
+| `byok-kernel` / `byok-store` / `byok-host` | 不变；不把设备文件记忆复制进 Host DB。例外是整理报告里引用的原文（§3.6）：它是那一晚的记录，不能当记忆编辑，也不会同步回设备 |
 
 ## 5. 测试要求
 

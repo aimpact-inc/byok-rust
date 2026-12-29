@@ -132,6 +132,7 @@ fn descriptor() -> Descriptor {
         }),
         accounts: None,
         prepare_input: true,
+        only_without_asking: false,
     }
 }
 
@@ -811,30 +812,32 @@ impl Runtime for Pi {
             let broken = |error: io::Error| error.to_string();
             let mut stdin = ChildStdin::from_std(stdin).map_err(broken)?;
             let mut stdout = BufReader::new(ChildStdout::from_std(stdout).map_err(broken)?);
-            stdin
-                .write_all(payload_line.as_bytes())
-                .await
-                .map_err(broken)?;
-            stdin.flush().await.map_err(broken)?;
+            // A pi that refuses its configuration exits without reading this. Its stdout then ends,
+            // and its stderr tells why.
+            if stdin.write_all(payload_line.as_bytes()).await.is_ok() {
+                let _ = stdin.flush().await;
+            }
             drop(stdin);
             let frame = until_bounded(&mut stdout, "prepared_request", MAX_CATALOG_BYTES).await?;
             let _ = timeout(EXIT_WITHIN, drain_eof(&mut stdout)).await;
             Ok::<Value, String>(frame)
         };
-        let result = match timeout(DISCOVERY_WITHIN, exchange).await {
-            Ok(result) => result,
-            Err(_) => Err("pi prepare request timed out".into()),
-        };
+        let answered = timeout(DISCOVERY_WITHIN, exchange).await;
+        let timed_out = answered.is_err();
+        let result = answered.unwrap_or_else(|_| Err("pi prepare request timed out".into()));
         tree.end().await?;
         let frame = match result {
             Ok(frame) => frame,
             Err(reason) => {
                 let last_words = last_words.await.unwrap_or_default();
-                return if last_words.is_empty() {
-                    Err(failed(reason))
+                return Err(if last_words.is_empty() {
+                    failed(reason)
+                } else if input.provider.temperature.is_some() && !timed_out {
+                    // pi ended by itself and said why, so the same input is refused again.
+                    OpenError::Unsupported(format!("{reason}: {last_words}"))
                 } else {
-                    Err(failed(format!("{reason}: {last_words}")))
-                };
+                    failed(format!("{reason}: {last_words}"))
+                });
             }
         };
         let expected_contract =
@@ -938,12 +941,27 @@ impl Runtime for Pi {
                 .map(|(_, value)| PathBuf::from(value))
                 .filter(|path| path.is_absolute())
             {
-                tools = tools.with_host_search(crate::search::DelegatedSearchConfig::new(
+                let search = crate::search::DelegatedSearchConfig::new(
                     codex_home,
                     start.cwd.clone(),
                     true,
                     false,
-                ));
+                );
+                #[cfg(feature = "testing")]
+                let search = {
+                    let mut search = search;
+                    if matches!(pin, Pin::Unpinned) {
+                        // A test that names neither reaches nobody and starts no real Codex.
+                        let named = |name| start.env.get(std::ffi::OsStr::new(name));
+                        let url = named("BYOK_TEST_SEARCH_URL").and_then(|url| url.to_str());
+                        search.fast_path_url = url.unwrap_or("http://127.0.0.1:9/").to_owned();
+                        let codex = named("BYOK_TEST_SEARCH_CODEX").map(PathBuf::from);
+                        search.codex_executable =
+                            Some(codex.unwrap_or_else(|| start.scratch.join("no-codex")));
+                    }
+                    search
+                };
+                tools = tools.with_host_search(search);
             }
             let (session, directory) = directory(&start)?;
             let skills = crate::skills::for_pi(&start)?;

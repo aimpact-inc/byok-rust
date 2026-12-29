@@ -1,5 +1,7 @@
 # ADR-0014 Salesko 的协调端与 Postgres 同区运行
 
+**已由 [ADR-0027](0027-desktop-cutover.md) 取代。** 以下为原始决定和验证边界，部署与切换条件已退出开发计划。
+
 [问题 #266](https://github.com/aimpact-inc/byok-rust/issues/266) · [本机验证和复现步骤](../research/2026-12-24-salesko-native-host.md)
 
 ## 决定

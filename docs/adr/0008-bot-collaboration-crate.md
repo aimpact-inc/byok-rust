@@ -32,7 +32,7 @@
 ## 理由
 
 - AiphaBee 的桌面版整个建立在它上面：产品代码用到它的 78 个名字，没有它就切不过去。
-- 单独一个 crate，Salesko 这类不用 Bot 的产品就不带上它，`byok-host` 也不会长出 Bot 的概念。这和 TS 仓 ADR-0046 “Agent 是核心包的单位”一致。
+- 单独一个 crate，不用 Bot 的产品就不带上它，`byok-host` 也不会长出 Bot 的概念。这和 TS 仓 ADR-0046 “Agent 是核心包的单位”一致。
 
 ## 没有选
 

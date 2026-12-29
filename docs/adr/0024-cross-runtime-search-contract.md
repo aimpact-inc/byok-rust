@@ -96,7 +96,7 @@ pub struct SearchProvenance {
 #### 通道 ② 细则：单权威委派与可降级快路径
 
 1. **为什么合规**：OpenAI 官方允许第三方 Coding Agent 使用 ChatGPT OAuth 且开源了 `codex-rs`。本通道严格复用 `oar` 托管的隔离 `CODEX_HOME`，不建立第二套 OAuth 登录器或独立 refresh token 存储，避免旋转 Refresh Token 双端互踢（`refresh_token_reused`）。
-2. **串行化刷新保护**：`byok-worker` 针对每个 `CODEX_HOME` 路径持有单飞锁（mutex / 文件锁），确保并发委派与正常 `codex` 会话不并发刷新同一份凭据。
+2. **串行化刷新保护**：`byok-worker` 针对每个 `CODEX_HOME` 持有单飞锁（目录里的文件锁，因为每个会话有自己的 worker 进程），确保并发委派与正常 `codex` 会话不并发刷新同一份凭据。
 3. **按失败原因处理**。原生检索受委派许可、账号、数据去向、过滤条件、调用次数和渠道授权约束。下表同时适用于首次调用和后续候选。每次实际发送计入调用上限。
 
    | 结果 | 处理 |
@@ -120,6 +120,7 @@ pub struct SearchProvenance {
 4. 现有 `SearchFallback::Magpie`（`byok-runtime/src/lib.rs:599-603`、`search.rs:592-615`）保持可选本机 loopback（`127.0.0.1`）附加回退，不构成第 5 条 OAuth 通道。
 5. 搜索 API 的 key 由用户自己提供，余额和花费上限由用户在供应商后台管理，SDK 不查询供应商余额，也不为各渠道分配金额。用户配置的搜索池遇到 HTTP 402 或 429 时，先按配置顺序尝试同一槽位的下一把不同密钥，全部耗尽后再尝试下一家已授权且能保留过滤条件的服务。其他错误不触发槽位内换钥。用户填了某家的 key，就是允许调用它：产品接线时向 `search_tool` 传 `allow_extra_fee = true`，不再另问一次。这不改变 §3.3：订阅通道（①、②）仍不得静默改走 ③/④。
 6. 每家服务商的请求字段、认证头和返回结构按其文档分别适配（`crates/byok-device/src/search/adapter.rs`）。无法保留的过滤条件在发送前拒绝，由池中下一家继续。返回后再按域名核对一次。结构不符是错误，不当作零条结果。SearXNG 的时效只接受 1、30 和 365 天，且只对支持它的引擎有效。
+7. 产品路径由 `TaskAdmission` 接线：设备配了搜索池时，每个任务在认领前按所选 runtime 挂载 `byok_web_search`，任务结束时收回调用权。路由为 `SearchRoute::Tool`（`byok search … --direct`）时，自带原生检索的 runtime 也会得到它，原生检索仍然保留。路由为 `Auto` 时，搜索池只是后备，自带原生检索的 runtime 不挂载，避免包含在订阅内的检索旁边多出一个收费工具。工具清单在会话内不变，所以用户改动这项设置后，已有会话不能继续，Host 会另开一个会话。
 
 #### 通道 ④ 细则：`pi-runtime` 显式 API-Key 小模型代搜
 

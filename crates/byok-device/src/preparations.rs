@@ -11,6 +11,7 @@ use crate::home::Homes;
 use crate::http::{Ask, Request};
 use crate::mailbox::Lost;
 use crate::runtimes::Runtimes;
+use crate::timestamp::parse_rfc3339_ms;
 use crate::toolsets::Toolsets;
 use async_trait::async_trait;
 use base16ct::lower::encode_string as hex;
@@ -21,8 +22,8 @@ use byok_kernel::preparation::{
 };
 use byok_kernel::{AgentId, AttemptId, Digest};
 use byok_runtime::{
-    CacheRetention as RuntimeCacheRetention, PrepareInput, PreparedHistoryMessage, PreparedLaunch,
-    PreparedOutput, PreparedReasoning, PreparedRole, Protocol, Provider,
+    CacheRetention as RuntimeCacheRetention, OpenError, PrepareInput, PreparedHistoryMessage,
+    PreparedLaunch, PreparedOutput, PreparedReasoning, PreparedRole, Protocol, Provider,
 };
 use byok_store::{Journal, PreparationEntry, StoreError};
 use byok_wire::v9::common::{AgentRef, OpaqueId, Timestamp, Uuid};
@@ -33,6 +34,7 @@ use byok_wire::v9::input_preparation::{
     PreparationState, PreparedMemory, ProgramRuntimeIdentity, ProjectionKind, ReadinessReason,
     RuntimeIdentity,
 };
+use byok_wire::v9::json::Number;
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, PreparationBinding};
 use byok_wire::v9::{Checked, Count, Int, List, date_time};
@@ -390,15 +392,17 @@ impl Preparations {
 
         let output = match prepared {
             Ok(output) => output,
-            Err(_) => {
+            Err(error) => {
+                // Only the runtime knows which temperatures its model takes.
+                let reason = if provider.temperature.is_some()
+                    && matches!(error, OpenError::Unsupported(_))
+                {
+                    PreparationRejectionReason::UnsupportedInput
+                } else {
+                    PreparationRejectionReason::RuntimeIdentityUnavailable
+                };
                 return self
-                    .record_and_upload_rejection(
-                        &push,
-                        incoming_digest,
-                        deadline_at,
-                        now,
-                        PreparationRejectionReason::RuntimeIdentityUnavailable,
-                    )
+                    .record_and_upload_rejection(&push, incoming_digest, deadline_at, now, reason)
                     .await;
             }
         };
@@ -636,7 +640,11 @@ impl Preparations {
                     false,
                 ));
             }
-            Some(provider) => provider.clone(),
+            // The first request was computed with the temperature of the preparation.
+            Some(provider) => Provider {
+                temperature: stored_context.provider.temperature,
+                ..provider.clone()
+            },
             None => {
                 if let Some(model_id) = requested_model_id
                     && model_id != stored_context.provider.model
@@ -957,7 +965,7 @@ fn validate_and_parse(
         return Err(PreparationRejectionReason::UnsupportedInput);
     }
     let reasoning = prepared_reasoning(push)?;
-    if selection.options.temperature.is_some() || selection.options.tool_choice.is_some() {
+    if selection.options.tool_choice.is_some() {
         return Err(PreparationRejectionReason::UnsupportedInput);
     }
     if selection
@@ -1026,6 +1034,7 @@ fn provider_from_selection(
         context_tokens: model.context_window.get().unsigned_abs(),
         output_tokens: options.max_tokens.get().unsigned_abs(),
         cache_retention,
+        temperature: options.temperature.map(Number::get),
         allow_lan_http,
         ca_cert_path: None,
         headers: BTreeMap::new(),
@@ -1412,104 +1421,4 @@ fn pct_encode(raw: &str) -> String {
         }
     }
     out
-}
-
-/// Parses an RFC 3339 timestamp with `Z` or `±HH:MM` offset into Unix epoch milliseconds.
-fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
-    let bytes = raw.as_bytes();
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || (bytes[10] != b'T' && bytes[10] != b't')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return None;
-    }
-    let year: i64 = parse_digits(&bytes[0..4])? as i64;
-    let month: u32 = parse_digits(&bytes[5..7])? as u32;
-    let day: u32 = parse_digits(&bytes[8..10])? as u32;
-    let hour: u32 = parse_digits(&bytes[11..13])? as u32;
-    let minute: u32 = parse_digits(&bytes[14..16])? as u32;
-    let second: u32 = parse_digits(&bytes[17..19])? as u32;
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    let mut index = 19;
-    let mut millis: i64 = 0;
-    if index < bytes.len() && bytes[index] == b'.' {
-        index += 1;
-        let start = index;
-        let mut scale = 100i64;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            if scale > 0 {
-                millis += i64::from(bytes[index] - b'0') * scale;
-                scale /= 10;
-            }
-            index += 1;
-        }
-        if index == start {
-            return None;
-        }
-    }
-    let offset_secs: i64 = match bytes.get(index)? {
-        b'Z' | b'z' if index + 1 == bytes.len() => 0,
-        sign @ (b'+' | b'-') if index + 6 == bytes.len() && bytes[index + 3] == b':' => {
-            let oh = parse_digits(&bytes[index + 1..index + 3])? as i64;
-            let om = parse_digits(&bytes[index + 4..index + 6])? as i64;
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            let total = oh * 3600 + om * 60;
-            if *sign == b'+' { total } else { -total }
-        }
-        _ => return None,
-    };
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
-        - offset_secs;
-    if secs < 0 {
-        return None;
-    }
-    u64::try_from(secs.checked_mul(1000)?.checked_add(millis)?).ok()
-}
-
-fn parse_digits(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let mut value = 0u64;
-    for &byte in bytes {
-        value = value.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
-    }
-    Some(value)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-            if leap { 29 } else { 28 }
-        }
-        _ => 0,
-    }
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }

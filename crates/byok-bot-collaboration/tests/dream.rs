@@ -123,7 +123,7 @@ async fn disabled_by_default_never_triggers_or_calls_a_model() {
 }
 
 #[tokio::test]
-async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart_does_not_repeat() {
+async fn enabled_triggers_once_per_night_that_only_reads_memory_and_host_restart_does_not_repeat() {
     let mut stage = Stage::new(NOW).await;
     let enabled = stage
         .dreaming()
@@ -139,7 +139,7 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
     assert!(stage.work().await.is_empty());
     assert_eq!(main_turns(&stage).await, 0);
 
-    // Night 1 triggers once on the main thread with read-write memory access.
+    // Night 1 triggers once on the main thread and can only read the memory.
     advance_dream(&stage, FIRST).await;
     let after_n1 = dream(&stage).await;
     let (turn1, night1, is_late1) = started_turn(&after_n1);
@@ -152,12 +152,12 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
     assert_eq!(turn_row.authority, Authority::Bot);
     let req1 = request_of(&stage, &turn1).await;
     assert!(req1.contains("MEMORY.md") && req1.contains("notes/"));
-    assert!(req1.contains("memory_recall") && req1.contains("memory_save"));
+    assert!(req1.contains("memory_recall") && !req1.contains("memory_save"));
 
     let mut work = stage.work().await;
     assert_eq!(work.len(), 1);
     let run1 = work.remove(0);
-    assert_eq!(run1.terms.agent_memory, Some(AgentMemory::ReadWrite));
+    assert_eq!(run1.terms.agent_memory, Some(AgentMemory::Read));
     assert_eq!(run1.terms.home_access, None);
     assert_eq!(run1.terms.native_sessions, None);
     assert!(run1.text.contains("# Nightly memory consolidation"));
@@ -210,13 +210,31 @@ async fn enabled_triggers_once_per_night_with_read_write_memory_and_host_restart
     let mut work2 = stage.work().await;
     assert_eq!(work2.len(), 1);
     let run2 = work2.remove(0);
-    assert_eq!(run2.terms.agent_memory, Some(AgentMemory::ReadWrite));
+    assert_eq!(run2.terms.agent_memory, Some(AgentMemory::Read));
     stage.claim(&run2).await;
     stage.complete(&run2, "No memory changes needed.").await;
     assert!(matches!(
         stage.ending(&turn2).await,
         Some(Ending::Succeeded { .. })
     ));
+
+    // A night fails when its result does not fit the schema, and its text is no report.
+    advance_dream(&stage, FIRST + 2 * DAY).await;
+    let run3 = stage.work().await.remove(0);
+    stage.claim(&run3).await;
+    let unknown = json!({"continue_thread": {"request": "x"}});
+    stage.complete_with(&run3, "text", unknown).await;
+    let failed = stage
+        .dreaming()
+        .last_record(&tenant(), &bot())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.at, FIRST + 2 * DAY);
+    assert_eq!(
+        (failed.outcome, failed.report),
+        (DreamOutcome::Failed, None)
+    );
 }
 
 #[tokio::test]
@@ -290,6 +308,7 @@ async fn the_record_survives_restarts_and_only_success_consumes_the_offered_hist
         assert_eq!(record.template.as_deref(), Some("fast"));
         assert_eq!(record.fallback, Some(day != 0));
         assert_eq!(record.deferred_turns, (day < 2).then_some(1));
+        assert_eq!(record.report.as_deref(), (!fails).then_some("done"));
         assert_eq!(
             record.outcome,
             if fails {
@@ -329,7 +348,7 @@ async fn host_restart_after_trigger_commit_before_dispatch_runs_turn_once() {
     stage.set(FIRST);
     let work = stage.work().await;
     assert_eq!(work.len(), 1);
-    assert_eq!(work[0].terms.agent_memory, Some(AgentMemory::ReadWrite));
+    assert_eq!(work[0].terms.agent_memory, Some(AgentMemory::Read));
 }
 
 #[tokio::test]
@@ -701,6 +720,9 @@ async fn dreaming_isolated_from_push_deeds_asks_unread_and_main_session() {
     advance_dream(&stage, FIRST).await;
     let (dream_turn, _, _) = started_turn(&dream(&stage).await);
     let dream_work = stage.work().await.remove(0);
+    let memory = |work: &stage::Work| work.terms.agent_memory;
+    assert_eq!(memory(&owner_work), Some(AgentMemory::ReadWrite));
+    assert_eq!(memory(&dream_work), Some(AgentMemory::Read));
     // Dreaming must run in its own fresh session without touching the owner's live session.
     assert!(matches!(
         dream_work.terms.session,
@@ -772,6 +794,7 @@ async fn dreaming_isolated_from_push_deeds_asks_unread_and_main_session() {
     stage.set(FIRST + MINUTE);
     stage.say("m2", "still here").await;
     let next_work = stage.work().await.remove(0);
+    assert_eq!(memory(&next_work), Some(AgentMemory::ReadWrite));
     assert!(
         matches!(
             next_work.terms.session,

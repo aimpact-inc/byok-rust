@@ -21,6 +21,8 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | `@byok-sdk/bot-collaboration` | `byok-bot-collaboration` | Bot、线程和回合的规则，卡片确认 | 就是现在的同名包，包名不变 |
 | `@byok-sdk/cli` | `byok-cli` | 可执行程序，只做组合 | `client/bin`、`client/lifecycle`、`client/diagnostics` |
 
+`byok-remote` 和 `byok-relay-wire` 没有对应的 TS 包。TS 版的那一部分是示例 `examples/desktop-bot-app/src/host/connect/`，不是公开的包，也没有中继和直连。要不要在 TS 版设这样的包，由 [byok-sdk#3499](https://github.com/aimpact-inc/byok-sdk/issues/3499) 定。
+
 搬完后，TS 公开的包是上面 10 个加 `market-data` 和 `watch-worker`。`protocol`、`core`、`client`、`cloud`、`server`、`cloud-dataplane` 和 `keys` 这七个包不再存在。
 
 有三处 TS 自己的约束：
@@ -67,8 +69,8 @@ Rust 版通过下游验收后，TS 版在 byok-sdk 原仓库里重新整理：�
 | 下游 | 总数 | 换包名 | 随 M5 移出协议包 | 不变 |
 | --- | --- | --- | --- | --- |
 | AiphaBee（0.57.0） | 372 | 213 | 59 | 100 |
-| Salesko（0.22.0，9 月之后没有更新） | 150 | 几乎全部 | 0 | 几乎没有 |
+| Salesko（0.22.0，历史基线） | 150 | 几乎全部 | 0 | 几乎没有 |
 
 - 换的是包、名字和一部分接口的形状。发布时附一张“旧入口和旧名字、新入口和新名字”的表。只换了位置或名字的由脚本改写，形状变了的在表里写明怎么改。
 - npm 上的旧包停在最后一个版本，标记为弃用并指向新包。这一步在发布时由 owner 执行。
-- Salesko 从 0.22.0 升级本来就要跨很多版本。它的设备端和协调端都换到 Rust 版（owner 在 2026-12-24 定下），所以这些 import 会随旧代码一起删掉，不用改。
+- 按 [ADR-0027](adr/0027-desktop-cutover.md)，Salesko 这一行只保留原始统计，不安排迁移。

@@ -111,6 +111,7 @@ impl ScriptedRuntime {
             search_capability: None,
             accounts: None,
             prepare_input: false,
+            only_without_asking: false,
         })
     }
 }

@@ -880,9 +880,9 @@ pub fn decide(command: Command<'_>, now: u64) -> Result<Decision, Refusal> {
                 return Ok(commit(vec![Row::Thread(next)], Reply::Done));
             }
             let effects = next.start(run, setup, replaces, installation.clone(), now)?;
-            let mut rows = vec![Row::Thread(next), Row::Slots(device.with(&thread.id))];
+            let mut rows = vec![Row::Thread(next), Row::Slots(device.with(thread))];
             if !main {
-                rows.push(Row::Slots(workers.with(&thread.id)));
+                rows.push(Row::Slots(workers.with(thread)));
             }
             Ok(Decision::Commit {
                 rows,

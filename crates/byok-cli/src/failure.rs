@@ -95,6 +95,7 @@ impl From<HomeError> for Failure {
                 "another byok process uses this device root",
             ),
             HomeError::Collision
+            | HomeError::OtherTenant
             | HomeError::InvalidAgent
             | HomeError::Unsupported(_)
             | HomeError::InvalidRun
@@ -117,6 +118,7 @@ impl From<ProviderError> for Failure {
             ProviderError::BaseUrl(_)
             | ProviderError::Headers(_)
             | ProviderError::CaCert(_)
+            | ProviderError::Temperature(_)
             | ProviderError::Tokens
             | ProviderError::Key
             | ProviderError::NothingToKeep
@@ -188,6 +190,7 @@ impl From<IdentityError> for Failure {
             | IdentityError::PairingUnfinished
             | IdentityError::ShutDown => Exit::Undecided,
             IdentityError::Slot(_)
+            | IdentityError::Homes(_)
             | IdentityError::Random
             | IdentityError::InstalledElsewhere(_)
             | IdentityError::Claim(_)

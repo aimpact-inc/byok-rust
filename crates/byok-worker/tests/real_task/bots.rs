@@ -3,16 +3,18 @@
 
 use super::*;
 use async_trait::async_trait;
+use byok_bot_collaboration::CardId;
 use byok_bot_collaboration::content::Model;
 use byok_bot_collaboration::rules::{
-    Account, Coalesce, Ending, Limits, Message, Standing, Thread, Title,
+    Account, ActionOutcome, Ask, CardEnding, Coalesce, Ending, Limits, Message, Proposal, Standing,
+    Thread, Title, Verdict,
 };
 use byok_bot_collaboration::store::{Call, Find, Intent, Request};
 use byok_bot_collaboration::turns::{
-    Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
+    Approved, Choice, DeviceLimit, Parts, Place, Placed, Product, Profile, Said, Turns,
 };
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
-use byok_host::extensions::Registry;
+use byok_host::extensions::{self, Action, ActionDefinition, Definition, Registry};
 use byok_host::http::{Environment as _, Settings};
 use byok_kernel::TenantId;
 use byok_kernel::retention::Keep;
@@ -28,12 +30,15 @@ const SAVE: &str = "mcp__byokagentmemory__memory_save";
 
 /// The device and its agent take every turn.
 #[derive(Default)]
-struct Seat(OnceLock<(InstallationId, Value)>);
+struct Seat {
+    at: OnceLock<(InstallationId, Value)>,
+    actions: Vec<String>,
+}
 
 #[async_trait]
 impl Product for Seat {
     async fn place(&self, _: &TenantId, _: &Thread) -> Result<Placed, StoreError> {
-        let (device, target) = self.0.get().unwrap();
+        let (device, target) = self.at.get().unwrap();
         let mut offer = offer_payload("bot");
         offer["target"] = target.clone();
         let offer = Payload::decode(MessageType::TaskOffer, &offer.to_string());
@@ -51,7 +56,7 @@ impl Product for Seat {
             toolsets: None,
             skills: None,
             tools_version: "1".into(),
-            actions: Vec::new(),
+            actions: self.actions.clone(),
             egress: offer.terms().egress_policy.clone().unwrap(),
             limits: Limits::DEFAULT,
             wait: 60 * 60_000,
@@ -100,21 +105,32 @@ struct Bots {
 
 impl Bots {
     async fn new(agent: Agent) -> Self {
+        Self::build(agent, None, Vec::new()).await
+    }
+
+    async fn build(agent: Agent, root: Option<&Path>, actions: Vec<String>) -> Self {
         let clock = Host::new().clock;
         let settings = Settings {
             hold_ms: 1_000,
             ..Settings::default()
         };
         let mut host = Host::with(Arc::new(Machine), clock, settings);
-        let place = host.dir.path();
+        let place = root.unwrap_or_else(|| host.dir.path());
         let store = SqliteStore::open(&place.join("bots.sqlite")).unwrap();
         let store = Arc::new(store);
-        let seat = Arc::<Seat>::default();
+        let seat = Arc::new(Seat {
+            at: OnceLock::new(),
+            actions,
+        });
+        let registry = match root {
+            Some(path) => registry(path),
+            None => Arc::new(Registry::default()),
+        };
         let turns = Turns::new(Parts {
             store: store.clone(),
             actions: store,
             blobs: Arc::new(FileBlobs::open(&place.join("bots"), BLOBS).unwrap()),
-            registry: Arc::new(Registry::default()),
+            registry,
             environment: Arc::new(Machine),
             product: seat.clone(),
             keep: Keep::DEFAULT,
@@ -122,7 +138,7 @@ impl Bots {
         host.app.runs = turns.runs().clone();
         let scene = Scene::with(agent, Coordinator::serving(host).await).await;
         let at = (scene.installation.clone(), scene.target.clone());
-        seat.0.set(at).unwrap();
+        seat.at.set(at).unwrap();
         Self {
             scene,
             turns,
@@ -352,4 +368,230 @@ pub async fn a_bot_works_and_stops(agent: Agent) {
     let log = bots.scene.coordinator.log.lock().unwrap().clone();
     let is_declined = |line: &String| line.starts_with("task.decline");
     assert!(!log.iter().any(is_declined), "{log:#?}");
+}
+
+const HOST_ROOT: &str = "BYOK_BOT_CARD_HOST_ROOT";
+
+struct LocalRecord(PathBuf);
+
+#[async_trait]
+impl Action for LocalRecord {
+    fn definition(&self) -> ActionDefinition {
+        ActionDefinition {
+            about: Definition {
+                name: "local/record".into(),
+                description: "Append an approved item to an isolated file".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": { "text": { "type": "string" } },
+                    "additionalProperties": false
+                })
+                .to_string(),
+            },
+            connector: None,
+            repeatable: true,
+            limit_ms: 5000,
+        }
+    }
+
+    fn check(&self, input: &str) -> Result<(), String> {
+        if input == r#"{"text":"Hello"}"# {
+            Ok(())
+        } else {
+            Err("unexpected draft".into())
+        }
+    }
+
+    async fn run(&self, call: extensions::Call<'_>) -> extensions::Outcome {
+        use std::io::Write;
+        let mut file = File::options()
+            .create(true)
+            .append(true)
+            .open(&self.0)
+            .unwrap();
+        writeln!(file, "{}", call.input).unwrap();
+        file.sync_all().unwrap();
+        self.find(call).await
+    }
+
+    async fn find(&self, call: extensions::Call<'_>) -> extensions::Outcome {
+        let recorded = fs::read_to_string(&self.0).unwrap_or_default();
+        if recorded.lines().any(|line| line == call.input) {
+            extensions::Outcome::Done {
+                receipt: "recorded".into(),
+            }
+        } else {
+            extensions::Outcome::NotDone {
+                why: "not recorded".into(),
+            }
+        }
+    }
+}
+
+fn registry(path: &Path) -> Arc<Registry> {
+    let mut registry = Registry::default();
+    registry
+        .add_action(Box::new(LocalRecord(path.join("effects"))))
+        .unwrap();
+    Arc::new(registry)
+}
+
+pub async fn confirmed_once_after_restart() {
+    let (tenant, owner) = (tenant(OWNER), owner());
+    let Some(dir) = std::env::var_os(HOST_ROOT) else {
+        let root = TempDir::new().unwrap();
+        let path = root.path();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "confirmed_once_after_restart"])
+            .env(HOST_ROOT, path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let store = Arc::new(SqliteStore::open(&path.join("bots.sqlite")).unwrap());
+        let turns = Turns::new(Parts {
+            store: store.clone(),
+            actions: store,
+            blobs: Arc::new(FileBlobs::open(&path.join("bots"), BLOBS).unwrap()),
+            registry: registry(path),
+            environment: Arc::new(Machine),
+            product: Arc::<Seat>::default(),
+            keep: Keep::DEFAULT,
+        });
+        let card = CardId::new(fs::read_to_string(path.join("card")).unwrap()).unwrap();
+        let approved = Approved {
+            tenant: tenant.clone(),
+            card: card.clone(),
+        };
+        turns.act(&approved).await.unwrap();
+        let end = turns
+            .bots()
+            .card_end(&tenant, &card)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            end.ending,
+            CardEnding::Approved {
+                outcome: ActionOutcome::Done {
+                    result: Some(ref receipt)
+                },
+                ..
+            } if receipt == "recorded"
+        ));
+        assert_eq!(
+            fs::read_to_string(path.join("effects")).unwrap(),
+            "{\"text\":\"Hello\"}\n"
+        );
+        return;
+    };
+    let path = PathBuf::from(dir);
+    let bots = Bots::build(
+        Agent::Real(Rig::new(&real::PI)),
+        Some(&path),
+        vec!["local/record".into()],
+    )
+    .await;
+    let turns = &bots.turns;
+    turns
+        .create(
+            &tenant,
+            &profile("Keep records."),
+            main_thread(),
+            Title::new("Main").unwrap(),
+            Machine.now(),
+        )
+        .await
+        .unwrap();
+    let running = bots.scene.start();
+    let open = bots.submit(&json!({
+        "open_thread": [{
+            "localId": "a",
+            "title": "Record",
+            "request": "[[ask fixture_question]]",
+            "provider": "model",
+            "reason": "test"
+        }]
+    }));
+    bots.works(&main_thread(), &open).await;
+    let find_ask = async |want_question: bool| {
+        let bot = bot();
+        for (_, id) in turns
+            .bots()
+            .find(&tenant, Find::Open(&bot), None, 9)
+            .await
+            .unwrap()
+        {
+            let thread = turns.bots().thread(&tenant, &id).await.unwrap().unwrap();
+            for ask in thread.asks() {
+                if matches!(ask, Ask::Question { .. }) == want_question {
+                    return Some(ask.clone());
+                }
+            }
+        }
+        None
+    };
+    bots.until("question", async || find_ask(true).await.is_some())
+        .await;
+    let Ask::Question { question, .. } = find_ask(true).await.unwrap() else {
+        panic!("expected question ask")
+    };
+    assert_eq!(
+        turns
+            .bots()
+            .question(&tenant, &question)
+            .await
+            .unwrap()
+            .unwrap()
+            .text,
+        "Which greeting?"
+    );
+    let answer = Call::of_host(Intent::Answer {
+        question,
+        new: TurnId::new("owner-answer").unwrap(),
+        by: owner.clone(),
+        answer: "Hello [[ask fixture_card]]".into(),
+    });
+    turns
+        .command(&tenant, &owner, &answer, Machine.now())
+        .await
+        .unwrap();
+    bots.until("card", async || find_ask(false).await.is_some())
+        .await;
+    let Ask::Card { card, .. } = find_ask(false).await.unwrap() else {
+        panic!("expected card ask")
+    };
+    let shown = turns.bots().card(&tenant, &card).await.unwrap().unwrap();
+    assert!(matches!(
+        shown.proposal,
+        Proposal::Action(ref action) if action.draft == r#"{"text":"Hello"}"#
+    ));
+    assert!(!path.join("effects").exists());
+    let decide = Call::of_host(Intent::DecideCard {
+        card: card.clone(),
+        new: TurnId::new("approve").unwrap(),
+        by: owner.clone(),
+        shown: shown.digest,
+        verdict: Verdict::Approve,
+    });
+    turns
+        .command(&tenant, &owner, &decide, Machine.now())
+        .await
+        .unwrap();
+    let approved = loop {
+        let round = turns.advance(Machine.now()).await.unwrap();
+        assert!(round.failed.is_empty());
+        if let Some(item) = round.approved.first() {
+            break item.clone();
+        }
+        sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(approved.card, card);
+    turns.act(&approved).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(path.join("effects")).unwrap(),
+        "{\"text\":\"Hello\"}\n"
+    );
+    fs::write(path.join("card"), card.as_str()).unwrap();
+    bots.scene.device.stop(running).await;
 }

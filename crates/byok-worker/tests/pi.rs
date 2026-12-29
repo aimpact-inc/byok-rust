@@ -343,14 +343,9 @@ impl Host {
                 let turned = turned.clone();
                 let answer = answer.clone();
                 std::thread::spawn(move || {
-                    drop(serve(
-                        stream,
-                        &schema,
-                        answer.as_deref(),
-                        &told,
-                        &file,
-                        &turned,
-                    ));
+                    stage::model::to_the_end(stream, |stream| {
+                        serve(stream, &schema, answer.as_deref(), &told, &file, &turned)
+                    });
                 });
             }
         });
@@ -1156,6 +1151,37 @@ async fn effort_reaches_the_provider_in_its_own_format() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn temperature_reaches_the_provider_and_can_change_with_a_resume() {
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    let values = [None, Some(0.0), Some(0.7), None];
+    for value in values {
+        launch.provider.as_mut().unwrap().temperature = value;
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let (events, end) = ask(&mut session, "[[say hi]]").await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        session.control.close().await.unwrap();
+        launch.resume = Some(session.control.session_ref());
+    }
+    let sent: Vec<Option<f64>> = rig
+        .bodies()
+        .iter()
+        .map(|body| body.get("temperature").map(|value| value.as_f64().unwrap()))
+        .collect();
+    assert_eq!(sent, values);
+
+    // Only pi knows the range of the protocol, and its reason reaches the caller.
+    launch.provider.as_mut().unwrap().temperature = Some(1.5);
+    let refused = rig.open(launch).await.unwrap_err();
+    assert!(
+        matches!(&refused, OpenError::Failed(why) if why.contains("temperature must be between 0 and 1")),
+        "{refused}"
+    );
+    assert_eq!(rig.bodies().len(), values.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn forwards_plans_local_presets_and_custom_headers() {
     // Direct API subscription plan with custom headers.
     let rig = Rig::new();
@@ -1284,11 +1310,12 @@ mod with_a_fake {
     }
 
     fn captured_text(rig: &Rig) -> Option<String> {
-        let file = fs::read_dir(rig.stage.path("scratch/overflow"))
-            .ok()?
-            .next()?
-            .ok()?;
-        fs::read_to_string(file.path()).ok()
+        let files = fs::read_dir(rig.stage.path("scratch/overflow")).ok()?;
+        // The worker writes another file first, which then gets the name of this one.
+        let file = files
+            .map(|file| file.unwrap().path())
+            .find(|path| path.extension().is_some_and(|end| end == "txt"))?;
+        Some(fs::read_to_string(file).unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1640,8 +1667,10 @@ mod with_a_fake {
             .lines()
             .rev()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find_map(|mut frame| {
-                (frame["type"] == "external_tool_response").then(|| frame["result"].take())
+            .find(|frame| frame["type"] == "external_tool_response")
+            .map(|mut frame| {
+                assert!(frame["error"].is_null(), "{}", frame["error"]);
+                frame["result"].take()
             })
             .unwrap()
     }
@@ -2324,11 +2353,19 @@ mod with_a_fake {
         let host = Host::start(&rig, schema, Some("seen"));
         let (mut launch, questions) = launch(&rig, &host);
         launch.instructions = Some("call me Pi".into());
+        launch.provider.as_mut().unwrap().temperature = Some(0.2);
         let mut session = rig.open(launch.clone()).await.unwrap();
         let (_, end) = ask(&mut session, "die").await;
         assert!(matches!(end, TurnEnd::Failed { .. }), "{end:?}");
         session.control.close().await.unwrap();
+        let config = || -> Value {
+            let config = fs::read(rig.stage.path("scratch/pi.json")).unwrap();
+            serde_json::from_slice(&config).unwrap()
+        };
+        assert_eq!(config()["temperature"], 0.2);
 
+        // A session does not keep its temperature, because it is not in the prefix of a request.
+        launch.provider.as_mut().unwrap().temperature = None;
         launch.resume = Some(session.control.session_ref());
         let mut session = rig.open(launch).await.unwrap();
         let (events, end) = ask(&mut session, "say hi").await;
@@ -2339,9 +2376,9 @@ mod with_a_fake {
             "a call ran again"
         );
         assert_eq!(host.runs(), 0);
-        let config = fs::read(rig.stage.path("scratch/pi.json")).unwrap();
-        let config: Value = serde_json::from_slice(&config).unwrap();
+        let config = config();
         assert_eq!(config["systemPrompt"], "call me Pi");
+        assert_eq!(config.get("temperature"), None);
 
         let heard = fs::read_to_string(rig.stage.path(HEARD)).unwrap();
         let frames = heard
@@ -2621,6 +2658,7 @@ mod with_a_fake {
         let host = Host::start(&rig, plain(), Some("seen"));
         let mut launch = subagent_launch(&rig);
         launch.without_asking = true;
+        launch.provider.as_mut().unwrap().temperature = Some(0.2);
         launch.instructions = Some("SECRET PARENT INSTRUCTIONS".into());
         launch.mcp_servers = vec![host.server.clone()];
         let mut session = rig.open(launch).await.unwrap();
@@ -2874,6 +2912,7 @@ mod with_a_fake {
         let info: Value = serde_json::from_str(inspected[0]["text"].as_str().unwrap()).unwrap();
         assert_ne!(info["sessionId"], session.control.session_ref().0);
         assert_eq!(info["maxTurns"], 7);
+        assert_eq!(info["temperature"], 0.2);
         assert_eq!(info["search"], false);
         assert_eq!(info["hasSearch"], false);
         assert_eq!(info["hasSkills"], false);
@@ -5467,6 +5506,25 @@ mod track_2a {
         // Pre-existing session directory is rejected.
         assert!(open(&*runtime, launch.clone()).await.is_err());
 
+        // What the device starts, so the refusals pass the pipe.
+        let mut device_launch = rig.launch_of(FAKE.into());
+        device_launch.env.insert(stage::FAKE_PI.into(), "1".into());
+        let device = rig.runtime(&device_launch).await;
+        let mut refused = input.clone();
+        refused.provider.temperature = Some(f64::NAN);
+        assert_eq!(
+            device.prepare(refused.clone()).await.unwrap_err(),
+            OpenError::Unsupported("temperature: must be a finite number".into())
+        );
+        refused.provider.temperature = Some(1.5);
+        // More than a pipe holds, so that pi is gone before it has all of it.
+        refused.prompt = "long ".repeat(200_000);
+        let error = device.prepare(refused).await.unwrap_err();
+        assert!(
+            matches!(&error, OpenError::Unsupported(why) if why.contains("temperature is too high")),
+            "{error}"
+        );
+
         // Resume combined with prepared launch is rejected.
         let mut resume_launch = launch;
         resume_launch.resume = Some(SessionRef(session_id.into()));
@@ -5774,6 +5832,7 @@ mod track_2a {
                 cache_retention: None,
                 allow_lan_http: false,
                 ca_cert_path: None,
+                temperature: Some(0.2),
                 headers: std::collections::BTreeMap::new(),
             },
             mcp_servers: Vec::new(),
@@ -5793,6 +5852,14 @@ mod track_2a {
             hide_built_in_tools: true,
         };
         let prepared = runtime.prepare(prep_input.clone()).await.unwrap();
+        assert_eq!(runtime.prepare(prep_input.clone()).await.unwrap(), prepared);
+        let mut refused = prep_input.clone();
+        refused.provider.temperature = Some(2.5);
+        let error = runtime.prepare(refused).await.unwrap_err();
+        assert!(
+            matches!(&error, OpenError::Unsupported(why) if why.contains("temperature must be between 0 and 2")),
+            "{error}"
+        );
         assert_eq!(prepared.runtime_name, "pi-runtime");
         let manifest: Value =
             serde_json::from_str(include_str!("../src/pi/manifest.json")).unwrap();
@@ -5834,10 +5901,9 @@ mod track_2a {
         let (events, end) = ask(&mut session, "final question").await;
         assert_eq!(end, TurnEnd::Completed);
         let posted = server.await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&posted).unwrap()["reasoning_effort"],
-            "vendor-medium"
-        );
+        let request: Value = serde_json::from_slice(&posted).unwrap();
+        assert_eq!(request["reasoning_effort"], "vendor-medium");
+        assert_eq!(request["temperature"], 0.2);
         assert_eq!(sha256_hex(&posted), prepared.body_sha256);
         assert_eq!(posted.len() as u64, prepared.body_bytes);
         let rl = events.iter().find_map(|event| match event {
@@ -5892,4 +5958,389 @@ mod track_2a {
 #[test]
 fn actor() {
     tool_stage::enter();
+}
+
+/// `SearchFallback::Host` from the call of the model to the search service, which is on the loopback
+/// interface here. The token is worth nothing, and Codex is a script.
+mod host_search {
+    use super::*;
+    use byok_runtime::SearchFallback;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex as StdMutex, PoisonError};
+
+    const TOKEN: &str = "token-marker-416-0000000000";
+    const QUERY: &str = r#"{"query":"rust"}"#;
+
+    /// `None` ends the connection without an answer.
+    type Reply = Option<(u16, String)>;
+
+    struct Service {
+        url: String,
+        /// The authorization and the body of every request.
+        asked: Arc<StdMutex<Vec<(String, Value)>>>,
+        replies: Arc<StdMutex<VecDeque<Reply>>>,
+        /// The most requests that waited for an answer at the same time.
+        most: Arc<AtomicUsize>,
+    }
+
+    impl Service {
+        fn start(delay: Duration) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let this = Self {
+                url: format!("http://{}/search", listener.local_addr().unwrap()),
+                asked: Arc::default(),
+                replies: Arc::default(),
+                most: Arc::default(),
+            };
+            let (asked, replies) = (this.asked.clone(), this.replies.clone());
+            let (most, open) = (this.most.clone(), Arc::new(AtomicUsize::new(0)));
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let (asked, replies) = (asked.clone(), replies.clone());
+                    let (most, open) = (most.clone(), open.clone());
+                    std::thread::spawn(move || {
+                        most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        asked.lock().unwrap().push(read(&stream));
+                        std::thread::sleep(delay);
+                        open.fetch_sub(1, Ordering::SeqCst);
+                        let reply = replies.lock().unwrap().pop_front();
+                        if let Some((status, body)) = reply.unwrap_or_else(|| found(1)) {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 {status} Status\r\nretry-after: 30\r\n\
+                                 connection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                        }
+                    });
+                }
+            });
+            this
+        }
+
+        fn asked(&self) -> Vec<(String, Value)> {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    fn read(stream: &TcpStream) -> (String, Value) {
+        let mut reader = BufReader::new(stream);
+        let (mut line, mut length, mut authorization) = (String::new(), 0, String::new());
+        while reader.read_line(&mut line).unwrap() > 2 {
+            let (name, value) = line.split_once(':').unwrap_or_default();
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" => length = value.trim().parse().unwrap(),
+                "authorization" => authorization = value.trim().into(),
+                _ => {}
+            }
+            line.clear();
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (authorization, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn found(results: usize) -> Reply {
+        let result = |at| json!({"url": format!("https://rust-lang.org/{at}"), "title": "Rust"});
+        let results: Vec<_> = (0..results).map(result).collect();
+        let body = json!({"output": "a language", "results": results});
+        Some((200, body.to_string()))
+    }
+
+    fn choose_model(rig: &Rig) {
+        fs::write(rig.stage.path("codex/config.toml"), "model = \"chosen\"\n").unwrap();
+    }
+
+    fn launch(rig: &Rig, service: &Service, program: PathBuf) -> Launch {
+        let mut launch = rig.launch_of(program);
+        let home = rig.stage.path("codex");
+        fs::create_dir(&home).unwrap();
+        let auth = json!({"tokens": {"access_token": TOKEN}});
+        fs::write(home.join("auth.json"), auth.to_string()).unwrap();
+        choose_model(rig);
+        let codex = rig.stage.path("codex.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 'app-server --help') echo 'Usage: codex app-server' ;;\n\
+                 --version) echo 'codex-cli 99.0.0' ;;\n\
+                 *) echo \"$CODEX_HOME $*\" >>'{}'; exit 1 ;;\nesac\n",
+                rig.stage.path("codex.runs").display()
+            );
+            fs::write(&codex, script).unwrap();
+            fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = [
+            // The driver without a pin. Only that one can be sent to another service and program.
+            (stage::FAKE_PI, "1".into()),
+            ("BYOK_TEST_SEARCH_URL", service.url.clone().into()),
+            ("BYOK_TEST_SEARCH_CODEX", codex.into()),
+            ("CODEX_HOME", home.into()),
+        ];
+        launch
+            .env
+            .extend(env.map(|(name, value)| (name.into(), value)));
+        launch.search = Some(WebSearch {
+            route: SearchRoute::Auto {
+                fallback: SearchFallback::Host,
+                engine: None,
+            },
+            max_searches: None,
+        });
+        launch
+    }
+
+    /// How often a Codex began to search.
+    fn runs(rig: &Rig) -> Vec<String> {
+        stage::notes(&rig.stage, "codex.runs")
+    }
+
+    fn heard(rig: &Rig, kind: &str) -> Vec<Value> {
+        let frames = stage::notes(&rig.stage, stage::HEARD).into_iter();
+        let frames = frames.map(|frame| serde_json::from_str::<Value>(&frame).unwrap());
+        frames.filter(|frame| frame["type"] == kind).collect()
+    }
+
+    async fn search(session: &mut Session, arguments: &str) -> String {
+        let (events, end) = ask(session, format!("use web_search {arguments}")).await;
+        assert_eq!(end, TurnEnd::Completed);
+        text(&events)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_filter_reaches_the_service_and_the_answer_names_its_sources() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        service.replies.lock().unwrap().push_back(found(3));
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        let arguments = r#"{"query":"rust","count":2,"allowedDomains":["rust-lang.org"],
+            "blockedDomains":["spam.example"],"recencyDays":7}"#;
+        assert_eq!(search(&mut session, arguments).await, "a language");
+
+        let asked = service.asked();
+        assert_eq!(asked.len(), 1);
+        let (authorization, body) = &asked[0];
+        assert_eq!(*authorization, format!("Bearer {TOKEN}"));
+        assert_eq!(
+            body["commands"],
+            json!({"search_query": [{"q": "rust", "domains": ["rust-lang.org"], "recency": 7}]})
+        );
+        assert_eq!(
+            body["settings"]["filters"],
+            json!({"allowed_domains": ["rust-lang.org"], "blocked_domains": ["spam.example"]})
+        );
+        let answer = &heard(&rig, "external_tool_response")[0]["result"];
+        let source = |at| json!({"url": format!("https://rust-lang.org/{at}"), "title": "Rust"});
+        assert_eq!(
+            answer["structuredContent"],
+            json!({"provider": "codex-delegated", "searches": 1, "sources": [source(0), source(1)]})
+        );
+        let provenance = &answer["details"]["provenance"];
+        assert_eq!(provenance["channel"], "delegated_native");
+        assert_eq!(provenance["extraFeePossible"], false);
+        session.control.close().await.unwrap();
+        assert_eq!(runs(&rig), Vec::<String>::new());
+        assert_eq!(rig.stage.files_with(TOKEN), ["codex/auth.json"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn returned_citations_are_filtered_by_domain_and_all_disallowed_fails_closed() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        let mixed = json!({
+            "output": "filtered answer",
+            "results": [
+                {"url": "https://badrust-lang.org/spoof", "title": "Spoof"},
+                {"url": "https://blocked.rust-lang.org/no", "title": "Blocked"},
+                {"url": "https://RUST-LANG.ORG./ok", "title": "Exact"},
+                {"url": "https://doc.rust-lang.org/std", "title": "Sub"},
+            ]
+        });
+        let all_disallowed = json!({
+            "output": "only bad citations",
+            "results": [
+                {"url": "https://badrust-lang.org/spoof", "title": "Spoof"},
+                {"url": "https://sub.blocked.rust-lang.org/no", "title": "Blocked"},
+            ]
+        });
+        {
+            let mut replies = service.replies.lock().unwrap();
+            replies.push_back(Some((200, mixed.to_string())));
+            replies.push_back(Some((200, all_disallowed.to_string())));
+        }
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        let arguments = r#"{"query":"rust","count":2,"allowedDomains":["rust-lang.org"],
+            "blockedDomains":["blocked.rust-lang.org"]}"#;
+        assert_eq!(search(&mut session, arguments).await, "filtered answer");
+
+        let answer = &heard(&rig, "external_tool_response")[0]["result"];
+        let expected_sources = json!([
+            {"url": "https://rust-lang.org./ok", "title": "Exact"},
+            {"url": "https://doc.rust-lang.org/std", "title": "Sub"},
+        ]);
+        assert_eq!(answer["structuredContent"]["sources"], expected_sources);
+        assert_eq!(answer["details"]["results"], expected_sources);
+
+        let rejected = search(&mut session, arguments).await;
+        assert!(
+            rejected.contains("fast_path_domain_filter_ignored"),
+            "{rejected}"
+        );
+        assert_eq!(service.asked().len(), 2);
+        session.control.close().await.unwrap();
+        assert_eq!(runs(&rig), Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_ends_the_call_and_a_filter_that_would_be_lost_sends_nothing() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        let (before, _) = ask(&mut session, "inspect").await;
+        let mut sent = 0;
+        let refusal = |status| Some((status, "{}".to_owned()));
+        for (reply, why) in [
+            (refusal(401), "fast_path_http_401"),
+            (refusal(403), "fast_path_http_403"),
+            (Some((200, "not json".into())), "fast_path_invalid_json"),
+            (None, "fast_path_network_error"),
+        ] {
+            service.replies.lock().unwrap().push_back(reply);
+            let answer = search(&mut session, QUERY).await;
+            assert!(answer.contains(why), "{answer}");
+            sent += 1;
+            assert_eq!(service.asked().len(), sent, "{why}");
+        }
+
+        // Codex would take the query then, but it has no such filter.
+        fs::remove_file(rig.stage.path("codex/config.toml")).unwrap();
+        for (arguments, why) in [
+            (
+                r#"{"query":"rust","blockedDomains":["spam.example"]}"#,
+                "cli_filters_unsupported",
+            ),
+            (
+                r#"{"query":"rust","recencyDays":7}"#,
+                "cli_filters_unsupported",
+            ),
+            (r#"{"query":"rust","region":"ch"}"#, "unknown field"),
+        ] {
+            let answer = search(&mut session, arguments).await;
+            assert!(answer.contains(why), "{answer}");
+        }
+        assert_eq!(service.asked().len(), sent);
+
+        choose_model(&rig);
+        service.replies.lock().unwrap().push_back(refusal(429));
+        // The second one waits for the time that the service gave.
+        for _ in 0..2 {
+            let answer = search(&mut session, QUERY).await;
+            assert!(answer.contains("rate limited"), "{answer}");
+            assert_eq!(service.asked().len(), sent + 1);
+        }
+
+        let (after, _) = ask(&mut session, "inspect").await;
+        assert_eq!(text(&before), text(&after));
+        assert_eq!(heard(&rig, "configure_external_tools").len(), 1);
+        session.control.close().await.unwrap();
+        assert_eq!(runs(&rig), Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_searches_of_an_account_go_out_one_after_the_other() {
+        // Each session has a process of its own, and both use the login of the first.
+        let (rig, other) = (Rig::new(), Rig::new());
+        let service = Service::start(Duration::from_millis(200));
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        let mut launch = launch(&other, &service, FAKE.into());
+        let home = rig.stage.path("codex");
+        launch.env.insert("CODEX_HOME".into(), home.into());
+        let mut second = other.open(launch).await.unwrap();
+        let call = json!({"tool": "web_search", "args": {"query": "rust"}});
+        let calls = format!("use_many {}", Value::Array(vec![call; 4]));
+        let ends = tokio::join!(
+            ask(&mut session, calls.clone()),
+            ask(&mut second, calls.clone())
+        );
+        assert_eq!(
+            (ends.0.1, ends.1.1),
+            (TurnEnd::Completed, TurnEnd::Completed)
+        );
+        assert_eq!(service.asked().len(), 8);
+        assert_eq!(service.most.load(Ordering::SeqCst), 1);
+        session.control.close().await.unwrap();
+        second.control.close().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_gets_a_query_that_it_can_keep_once_and_with_its_domains() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
+        fs::remove_file(rig.stage.path("codex/config.toml")).unwrap();
+        let arguments = r#"{"query":"rust","count":2,"allowedDomains":["rust-lang.org"]}"#;
+        let answer = search(&mut session, arguments).await;
+        assert!(answer.contains("codex_cli_start_failed"), "{answer}");
+        session.control.close().await.unwrap();
+
+        let runs = runs(&rig);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let home = rig.stage.path("codex");
+        assert!(runs[0].starts_with(home.to_str().unwrap()), "{runs:?}");
+        for setting in [
+            r#"tools.web_search.allowed_domains=["rust-lang.org"]"#,
+            "features.shell_tool=false",
+            r#"sandbox_mode="read-only""#,
+        ] {
+            assert!(runs[0].contains(setting), "{setting}: {runs:?}");
+        }
+        assert!(service.asked().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+    async fn a_real_pi_searches_with_every_filter_and_keeps_its_prefix_after_a_failure() {
+        let rig = Rig::new();
+        let service = Service::start(Duration::ZERO);
+        let program = std::env::var_os("BYOK_TEST_PI").expect("BYOK_TEST_PI is not set");
+        let mut session = rig
+            .open(launch(&rig, &service, program.into()))
+            .await
+            .unwrap();
+        let arguments = r#"{"query":"rust","count":2,"allowedDomains":["rust-lang.org"],"blockedDomains":["spam.example"],"recencyDays":7}"#;
+        let refusal = Some((403, "{}".to_owned()));
+        for (reply, expected) in [
+            (found(3), "https://rust-lang.org/1"),
+            // Pi keeps the reason of the worker from the model.
+            (refusal, "host search failed"),
+        ] {
+            service.replies.lock().unwrap().push_back(reply);
+            let (events, end) = ask(&mut session, format!("[[use web_search {arguments}]]")).await;
+            assert_eq!(end, TurnEnd::Completed);
+            assert!(text(&events).contains(expected), "{events:?}");
+            assert!(!text(&events).contains("https://rust-lang.org/2"));
+        }
+        let asked = service.asked();
+        assert_eq!(asked.len(), 2);
+        for (_, body) in asked {
+            assert_eq!(
+                body["commands"],
+                json!({"search_query": [{"q": "rust", "domains": ["rust-lang.org"], "recency": 7}]})
+            );
+            assert_eq!(
+                body["settings"]["filters"]["blocked_domains"],
+                json!(["spam.example"])
+            );
+        }
+        go_on(&rig.bodies());
+        session.control.close().await.unwrap();
+        assert_eq!(runs(&rig), Vec::<String>::new());
+    }
 }

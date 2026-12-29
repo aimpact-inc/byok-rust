@@ -21,15 +21,43 @@ pub fn launch(stage: &Stage) -> Launch {
     let mut launch = stage.launch();
     // Otherwise no command runs.
     launch.without_asking = true;
-    let names = ["PATH", "SystemRoot", "ProgramFiles"];
-    // See `byok_platform::shell`: a stage that is gone would be the `/tmp` of the other tests.
-    let shared: &[&str] = if cfg!(windows) { &["TEMP", "TMP"] } else { &[] };
-    for name in names.iter().chain(shared) {
+    for name in ["PATH", "SystemRoot", "ProgramFiles"] {
         if let Some(value) = std::env::var_os(name) {
             launch.env.insert(name.into(), value);
         }
     }
+    #[cfg(windows)]
+    keep_tmp(&launch);
     launch
+}
+
+/// A worker gives its commands a temporary directory on the stage, which the first bash would make the
+/// `/tmp` of the commands of all other tests, see `byok_platform::shell::bash`. So a bash whose
+/// directory stays runs before them. It ends with this process, which holds the other end of its input.
+#[cfg(windows)]
+fn keep_tmp(launch: &Launch) {
+    static BASH: std::sync::OnceLock<std::process::Child> = std::sync::OnceLock::new();
+    BASH.get_or_init(|| {
+        let directory = std::env::temp_dir();
+        let mut env = launch.env.clone();
+        for name in ["TEMP", "TMP"] {
+            env.insert(name.into(), directory.clone().into());
+        }
+        let root = byok_platform::shell::bash("echo up; read end", env, directory).unwrap();
+        let mut bash = Command::new(root.program)
+            .args(root.args)
+            .env_clear()
+            .envs(root.env)
+            .current_dir(root.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let output = bash.stdout.as_mut().unwrap();
+        output.read_exact(&mut [0; 2]).unwrap();
+        bash
+    });
 }
 
 /// A command line that runs this executable as an actor.

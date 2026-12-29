@@ -84,6 +84,11 @@
 | 59 | 重启后十分钟内读不到成员链，这次运行就不再收加密的任务，直到下一次重启 | `client/src/daemon/device-member.ts`（`MEMBER_REWALK_TIMEOUT_MS`） | Host 没有回答就一直试，间隔有上限；加密的任务等着，Host 恢复以后接着做。Host 明确拒绝（4xx）时和 TS 一样，这次运行不再收 | 同样一直试 |
 | 60 | Codex 和 Claude Code 默认就不问用户，Codex 也不用沙箱。用户没有同意过，也没有一处能收回 | `client/src/adapters/codex/codex-adapter.ts:413`、`claude/claude-adapter.ts:201`；ADR-0037 | 默认按用户自己的配置，另外只能写工作目录和查网页，其他要问的没有人回答就拒绝。用户同意后才在设备上打开，随时能收回，见 [ADR-0004](../adr/0004-runtime-contract-and-worker.md) 第 7 条，内置 Pi 见第 10 条 | owner 定：默认改成一样，写升级说明 |
 | 61 | 已登记账号重登后无法确认身份或遇到重复身份时，直接清理已有账号会丢失本地记录和目录 | `packages/client/src/accounts/runtime-accounts.ts:160-178` | 重登前先持久化待核验标记，核验成功才允许再次执行，保留用户暂停选择。只有未登记的临时目录才走失败清理 | M5 区分新增和重登，验证超时后重启仍保留账号且不能派工 |
+| 62 | 手机的连接层直接 import 产品的方法清单和内容过滤，每个产品只能把整个目录复制过去再改 | `examples/desktop-bot-app/src/host/connect/mobile-remote.ts:35-41`、`:852`（`bc9c5c9c6`） | 连接层只认识 `PhoneBridge`，方法和过滤由产品实现，见 [ADR-0026](../adr/0026-remote-crates.md) | [byok-sdk#3499](https://github.com/aimpact-inc/byok-sdk/issues/3499) 定要不要成包；接口可以照用 |
+| 63 | 配对请求的正文没有自己的时限，靠 Node 默认的 5 分钟。显示二维码时，外人能用不发正文的请求一直占着连接 | 同目录 `mobile-listener.ts:206-230` | 正文和请求头一样最多等 10 秒，超时回 408 | 同样加时限 |
+| 64 | 还没有证明身份的连接没有数量上限，外人开很多不说话的连接就能用完进程的文件句柄 | 同目录 `mobile-listener.ts:435` 没有设 `maxConnections` | 每个监听最多 128 个还没有成为会话的连接，多的立刻关掉；关闭监听时一起断开 | 设 `maxConnections` |
+| 65 | 主线程先占槽时，工作线程准入仍按总占用再预留一槽。四槽设备可能只有两个工作线程和一个主线程在跑 | `packages/bot-collaboration/src/rules/priority.ts:70-75` 的 `admitDeviceSlot` | 设备行区分主线程和其他占用。所有任务受总量限制，只有工作线程和产品任务共同受非主线程上限限制 | 用同一条规则，四个槽在主线程任一入场顺序都能容纳三个工作线程和一个主线程 |
+| 66 | 同一个设备目录换了租户重新配对，新租户用同一个 Agent id 就读到旧租户的记忆 | `packages/device/src/agent-home.ts:63`、`:364`：home 是 `<hostStorageRoot>/agents/<agentId>`，路径和租约都不看租户 | 根目录里只放当前租户的 home，换租户时把旧的整个移到一边，换回来再放回（[ADR-0025](../adr/0025-layered-memory-and-consolidation.md) §3.4） | 用同样的记号和步骤 |
 
 Bot 协作规则的改进在 [Bot 协作规则对照](2026-12-23-bot-rules.md) 里，这里不重复。
 

@@ -246,6 +246,10 @@ pub struct DreamRecord {
     /// Whole completed turns left for the next dream because they did not fit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deferred_turns: Option<usize>,
+    /// What the Bot replied, if the night succeeded: what it would change in its memory. It quotes
+    /// that memory. Nothing applies it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -257,6 +261,9 @@ pub(crate) struct Occurrence {
     pub at: u64,
     pub skipped: Option<DreamReason>,
     pub offered: Option<Offered>,
+    /// Rows from before nights had a report do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -308,6 +315,7 @@ impl Occurrence {
             template: offered.map(|offer| offer.template.clone()),
             fallback: offered.and_then(|offer| offer.fallback),
             deferred_turns: offered.map(|offer| offer.deferred).filter(|n| *n > 0),
+            report: self.report.clone(),
         })
     }
 
@@ -931,21 +939,16 @@ mod tests {
     #[test]
     fn every_turn_end_sets_the_actual_outcome_and_only_success_moves_the_cursor() {
         use crate::rules::{Ending, Failure, Quota, TurnEnd};
-        let night = Occurrence {
-            bot: BotId::new("bot").unwrap(),
-            turn: turn("dream"),
-            planned: FIRST,
-            key: "night".into(),
-            at: FIRST,
-            skipped: None,
-            offered: Some(Offered {
-                template: "default".into(),
-                fallback: Some(true),
-                deferred: 2,
-                after: Some(turn("previous")),
-                through: Some(turn("covered")),
-            }),
-        };
+        // A stored row from before nights had a report.
+        let night: Occurrence = serde_json::from_value(serde_json::json!({
+            "bot": "bot", "turn": "dream", "planned": FIRST, "key": "night", "at": FIRST,
+            "skipped": null,
+            "offered": {
+                "template": "default", "fallback": true, "deferred": 2,
+                "after": "previous", "through": "covered"
+            }
+        }))
+        .unwrap();
         assert_eq!(night.closed(None), None);
         let failed = |failure| Ending::Failed { failure };
         for (ending, expected) in [
@@ -974,7 +977,8 @@ mod tests {
                 claimed: false,
                 refused: vec![],
             };
-            assert_eq!(night.closed(Some(&end)).unwrap().outcome, expected);
+            let record = night.closed(Some(&end)).unwrap();
+            assert_eq!((record.outcome, record.report), (expected, None));
             let mark = if expected == DreamOutcome::Succeeded {
                 "covered"
             } else {

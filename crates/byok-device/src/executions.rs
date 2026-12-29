@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
@@ -99,6 +99,9 @@ pub struct Work {
     pub prompt: String,
     /// Every tool call waits for the Host. This replaces [`Launch::tool_gate`].
     pub host_approves: bool,
+    /// With `host_approves`, the runtime still decides about its own tools, under the rules of its
+    /// user, and gets no gate. The Host approves the calls of [`Self::tools`].
+    pub own_rules: bool,
     /// `None` when the model sees no images.
     pub images: Option<Images>,
     /// The execution fails when it is not over this long after its start.
@@ -139,6 +142,7 @@ impl fmt::Debug for Work {
         f.debug_struct("Work")
             .field("runtime", self.runtime.descriptor())
             .field("host_approves", &self.host_approves)
+            .field("own_rules", &self.own_rules)
             .finish_non_exhaustive()
     }
 }
@@ -375,8 +379,38 @@ impl Executions {
     /// Reads this installation's toolset results for a live attempt. The index starts
     /// when the worker is requested and is removed on revocation. Nothing is journaled.
     pub fn mcp_observations(&self, attempt: &AttemptId) -> Option<McpObservations> {
-        let index = lock(&self.0.parts).observations.get(attempt).cloned()?;
+        let index = lock(&self.0.parts)
+            .active
+            .get(attempt)?
+            .observations
+            .clone();
         Some(index.snapshot())
+    }
+
+    /// Ask the Host about one authenticated product MCP call without taking over native tools.
+    /// The caller must verify the attempt and supply a redacted description. Dropping the wait
+    /// withdraws this request, including when it has not reached the head of the queue.
+    pub async fn request_mcp_approval(&self, attempt: &AttemptId, summary: &str) -> Verdict {
+        const NAME: &str = "MCP";
+        if summary.trim().is_empty()
+            || summary.len() > crate::tasks::MOST_SUMMARY_BYTES - NAME.len() - 1
+        {
+            return Verdict::Deny {
+                reason: "invalid MCP approval summary".into(),
+            };
+        }
+        let tools = lock(&self.0.parts)
+            .active
+            .get(attempt)
+            .and_then(|active| active.tools.upgrade());
+        let Some(tools) = tools else {
+            return execution_ended();
+        };
+        let call = ToolCall {
+            name: NAME.into(),
+            arguments: summary.into(),
+        };
+        tools.request(&call, Caller::ProductMcp).await
     }
 
     /// Recovers every execution of the journal, before anything else can reach it. Nothing is
@@ -618,11 +652,17 @@ async fn until(is_true: &mut watch::Receiver<bool>) {
 /// What of the executions runs, or can still start something.
 #[derive(Default)]
 struct Parts {
-    observations: BTreeMap<AttemptId, Index>,
+    active: BTreeMap<AttemptId, Active>,
     /// At most one for an execution. It removes itself under the lock, when nothing waits.
     tasks: BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>,
     /// How many admissions go on. The task of an execution does not wait for its own.
     admissions: usize,
+}
+
+struct Active {
+    observations: Index,
+    // Tools owns an At, which holds this installation.
+    tools: Weak<Tools>,
 }
 
 impl Parts {
@@ -714,6 +754,7 @@ impl Shared {
     async fn serve(
         &self,
         servers: &Servers,
+        of_served: Option<Arc<dyn ToolGate>>,
         key: Option<&ProviderKey>,
         search_keys: &SearchKeys,
     ) -> Result<Vec<Serving>, OpenError> {
@@ -723,7 +764,7 @@ impl Shared {
         let open = || Gateway::open_in(&self.homes, Limits::default());
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
-        let servings = servers.open(gateway)?;
+        let servings = servers.open(gateway, of_served.as_ref())?;
         let key = key.map(ProviderKey::expose);
         let addresses = servings.iter().map(Serving::secret);
         servers.keep_back(
@@ -1060,15 +1101,19 @@ impl Task {
                         unreachable!("a claim from before a restart is never started")
                     };
                     let servers = Servers::new(at, &work);
-                    lock(&shared.parts)
-                        .observations
-                        .insert(at.attempt.clone(), servers.index.clone());
                     let right = work.tools.take().map(|tools| tools.right);
                     let tools = Arc::new(Tools {
                         at: at.clone(),
                         own: servers.own_tools(),
                         calls: Mutex::default(),
                     });
+                    lock(&shared.parts).active.insert(
+                        at.attempt.clone(),
+                        Active {
+                            observations: servers.index.clone(),
+                            tools: Arc::downgrade(&tools),
+                        },
+                    );
                     let (sender, started) = watch::channel(None);
                     let (steers, queue) = mpsc::unbounded_channel();
                     let (ended, end) = watch::channel(false);
@@ -1096,7 +1141,7 @@ impl Task {
                     });
                 }
                 Effect::RevokeTools => {
-                    lock(&shared.parts).observations.remove(&at.attempt);
+                    lock(&shared.parts).active.remove(&at.attempt);
                     shared.workspaces.expect_release(&at.attempt, true);
                     if let Some(worker) = &mut self.worker {
                         worker.right = None;
@@ -1373,6 +1418,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         mut launch,
         prompt,
         host_approves,
+        own_rules,
         images,
         time_limit: _,
         result: _,
@@ -1392,7 +1438,10 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         .map(|provider| provider.context_tokens);
     let began = Instant::now();
     let usage_per_request = runtime.descriptor().usage_per_request;
-    if host_approves {
+    let mut of_served = None;
+    if host_approves && own_rules {
+        of_served = Some(Arc::new(Served(gate)) as Arc<dyn ToolGate>);
+    } else if host_approves {
         launch.tool_gate = Some(gate);
     }
     let files = async {
@@ -1431,7 +1480,12 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
     };
     let opened = match at
         .shared
-        .serve(&servers, launch.provider_key.as_ref(), &launch.search_keys)
+        .serve(
+            &servers,
+            of_served,
+            launch.provider_key.as_ref(),
+            &launch.search_keys,
+        )
         .await
     {
         Ok(served) => {
@@ -1880,31 +1934,88 @@ impl Tools {
     }
 }
 
-#[async_trait]
-impl ToolGate for Tools {
-    async fn authorize(&self, call: &ToolCall) -> Verdict {
+enum Caller {
+    Runtime,
+    ProductMcp,
+}
+
+fn execution_ended() -> Verdict {
+    Verdict::Deny {
+        reason: "the execution has ended".into(),
+    }
+}
+
+struct Withdraw<'a> {
+    at: &'a At,
+    approval: Option<ApprovalId>,
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        if let Some(approval) = self.approval.take() {
+            let verdict = device::Verdict::Deny {
+                reason: "MCP approval withdrawn".into(),
+            };
+            self.at
+                .give(Input::DeviceDecided { approval, verdict }.into());
+        }
+    }
+}
+
+impl Tools {
+    async fn request(&self, call: &ToolCall, caller: Caller) -> Verdict {
         let (answer, answered) = oneshot::channel();
-        {
+        let id = {
             let mut calls = lock(&self.calls);
-            // The offer asks for each, and says what it may do.
-            if !calls.revoked && self.own.contains(&&*call.name) {
+            if calls.revoked {
+                return execution_ended();
+            }
+            // Only the runtime can call tools already granted by the offer.
+            if matches!(caller, Caller::Runtime) && self.own.contains(&&*call.name) {
                 return Verdict::Allow;
             }
             calls.last += 1;
             let Ok(approval) = ApprovalId::new(calls.last.to_string()) else {
                 unreachable!("a number is not empty")
             };
-            if calls.revoked {
-                drop(answer);
-            } else {
-                let waiting = (call.clone(), answer);
-                calls.waiting.insert(approval.clone(), waiting);
-                self.at.give(Input::ApprovalRequested(approval).into());
-            }
-        }
-        answered.await.unwrap_or_else(|_| Verdict::Deny {
-            reason: "the execution has ended".into(),
-        })
+            calls
+                .waiting
+                .insert(approval.clone(), (call.clone(), answer));
+            self.at
+                .give(Input::ApprovalRequested(approval.clone()).into());
+            approval
+        };
+        let mut withdraw = Withdraw {
+            at: &self.at,
+            approval: matches!(caller, Caller::ProductMcp).then_some(id),
+        };
+        let verdict = answered.await.unwrap_or_else(|_| execution_ended());
+        withdraw.approval = None;
+        verdict
+    }
+}
+
+#[async_trait]
+impl ToolGate for Tools {
+    async fn authorize(&self, call: &ToolCall) -> Verdict {
+        self.request(call, Caller::Runtime).await
+    }
+}
+
+/// Asks about the tools that the device serves when the runtime has no gate. A question that nobody
+/// waits for any more goes away.
+#[derive(Debug)]
+struct Served(Arc<Tools>);
+
+#[async_trait]
+impl ToolGate for Served {
+    async fn authorize(&self, call: &ToolCall) -> Verdict {
+        let caller = if self.0.own.contains(&&*call.name) {
+            Caller::Runtime
+        } else {
+            Caller::ProductMcp
+        };
+        self.0.request(call, caller).await
     }
 }
 

@@ -1,7 +1,7 @@
 //! Exercise both surfaces through the real loopback Gateway, remote permission chain and Discreet.
 //! A separate Serving acts as a synthetic, side-effect-free upstream.
 
-use super::{Discreet, Secrets};
+use super::{Discreet, Gated, Secrets};
 use crate::gateway::{
     ApprovalDecision, Definition, Gateway, Grant, GrantHolder, Index, Limits, Listed,
     McpObservations, Permission, RemoteApprover, RemoteAuth, RemoteMcpStore, RemoteSecretChange,
@@ -217,7 +217,7 @@ impl Rig {
         let remote = self.tasks.remote[server].clone();
         let tools = Discreet {
             tools: remote.clone(),
-            secrets: Arc::new(Secrets::from(vec![Zeroizing::new(SECRET.to_owned())])),
+            secrets: Arc::new(Secrets(vec![Zeroizing::new(SECRET.to_owned())].into())),
         };
         self.gateway
             .serve_tracked(
@@ -391,6 +391,36 @@ fn select<'a>(tools: &'a [Value], query: &str) -> &'a str {
         .min()
         .unwrap()
         .1
+}
+
+#[tokio::test]
+async fn a_secret_never_reaches_the_host_that_is_asked_about_a_served_tool() {
+    let checks = Arc::new(Checks::default());
+    let (_holder, grant) = Grant::new();
+    let secrets = Arc::new(Secrets::default());
+    let _ = secrets.0.set(vec![Zeroizing::new(SECRET.to_owned())]);
+    let gated = Gated {
+        gate: checks.clone(),
+        then: Arc::new(Upstream {
+            listed: catalog("orders", 1),
+            grant,
+            checks: checks.clone(),
+        }),
+        secrets,
+    };
+    let call = |arguments: &str| ToolCall {
+        name: "mcp__orders__read_quote".into(),
+        arguments: arguments.into(),
+    };
+    assert!(
+        gated
+            .ask(&call(r#"{"id":"fixture-private"}"#))
+            .await
+            .is_err()
+    );
+    assert!(checks.gated.lock().unwrap().is_empty());
+    assert!(gated.ask(&call(r#"{"id":"ok"}"#)).await.is_ok());
+    assert_eq!(checks.gated.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

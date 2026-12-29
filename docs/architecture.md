@@ -14,6 +14,7 @@ flowchart TB
     bots[byok-bot-collaboration]
     host[byok-host]
     device[byok-device]
+    remote[byok-remote]
   end
   subgraph ports[合约与适配]
     store[byok-store]
@@ -23,12 +24,14 @@ flowchart TB
   subgraph pure[纯规则]
     kernel[byok-kernel]
     wire[byok-wire]
+    relay[byok-relay-wire]
   end
   cli --> host & device
   bots --> host & store
   host --> store & wire
   device --> store & wire & runtime & platform
   worker --> runtime & platform
+  remote --> wire & relay & platform
   store --> kernel
   runtime --> kernel
   device -. 启动进程 .-> worker
@@ -44,9 +47,9 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
   worker 在参数里把工作目录标成 `untrusted`。不标的话，Codex 只要能写这个目录，就会往用户的 `config.toml` 里写上信任它，然后读里面的 `.codex`。
   Windows 上 Codex 默认没有沙箱，每条命令都要问，也就全部被拒绝。所以用户没有选过 `windows.sandbox`，也没有打开更早的那三个 `features` 时，worker 选不要管理员权限的 `unelevated`。它挡得住写别处，挡不住命令联网（Codex 0.179.0 实测）。
 - Claude Code 用 `acceptEdits`，另外放行 `WebFetch` 和 `WebSearch`。它只读用户自己的设置（`--setting-sources=user`），不读工作目录里的 `.claude`、`.mcp.json` 和 `CLAUDE.md`。用户的 `allow`、`ask` 和 `deny` 规则仍然有效，`defaultMode` 不生效，要等 `oar` 支持沿用才能补上。它读不了工作目录以外的文件，所以在自己目录里跑的读者看不到 home 里的其他文件，记忆要用 `memory_recall` 读。
-- 内置 Pi 没有自己的配置，也没有沙箱，所以由 worker 拒绝：命令一条都不跑，`write` 和 `edit` 只写工作目录，见[内置 agent 的工具](#内置-agent-的工具)。已知的不同：它能写工作目录里的 `.git` 和 `.agents`，Codex 把它们设成只读，Claude Code 仍然要问；后果见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 的理由。
+- 内置 Pi 没有自己的配置，也没有沙箱，所以由 worker 拒绝：命令一条都不跑，`write` 和 `edit` 只写工作目录，也不写里面的 `.git` 和 `.agents`，见[内置 agent 的工具](#内置-agent-的工具)。已知的不同：它能写工作目录里的 `.codex`，Codex 把它设成只读；理由见 [ADR-0004](adr/0004-runtime-contract-and-worker.md)。
 
-用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`TaskAdmission::with_consent` 收下这个开关，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
+用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`Runtimes::with_consent` 收下这个开关，可以只对指定的 agent 打开，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
 
 **只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行；远端 MCP server 的 `readOnlyHint` 不可信（`Tools::trusts_read_only_hint` 返回 `false`），只读会话拿不到任何远端工具（[ADR-0013](adr/0013-plugin-package.md)）：
 
@@ -68,6 +71,8 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 **插件包。** `byok_device::plugins::Plugins` 按公开的 Agent Plugins 1.1.0 布局读取与管理插件文件夹（`plugin.json`、可选 `skills/<name>/SKILL.md`、可选 `mcp.json`，不接受自定义 `byok.plugin.json` 或专用字段，见 [ADR-0013](adr/0013-plugin-package.md)）。全包拒绝符号链接与非法 `plugin.json`；`hooks.json`、`stdio`/`sse` server、带固定 `headers` 的远端 server 以及单个非法或与现有插件/用户/产品重名的技能或 server 按项跳过并报告诊断，其余有效项照常安装。采用预览—复制—摘要核对流程：`preview` 对待装内容算规范 SHA-256 摘要，`install` 先复制到设备独占目录 `<root>/plugins/installed/<name>/<gen>/` 再对副本重算摘要并比对，源目录在预览与安装之间被改动则拒绝，安装后改动或删除源目录不影响已装副本。技能不加前缀交给 `Skills`，远端 `streamable-http` MCP server 不加前缀注册进 `RemoteMcpStore`（初始 0 条允许名单，经 `Toolsets::plugins` / `Toolsets::with_plugins` 接入任务与 `conn.hello`，wire v9 不变，只读主对话拿不到插件工具）；升级原子切换至新世代目录（运行中任务用旧副本做完，工具集摘要变更的会话按 I12 重新开启，URL 不变时保留用户凭据与允许名单，URL 变更或删除插件时同步清掉技能副本、远端注册、允许名单与 `KeyStore` 密钥）。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
+
+**手机连接。** `byok-remote` 让手机连进桌面应用，和 Host、设备都没有依赖：产品实现 `PhoneBridge`，自己决定手机能调用什么、看到什么，再把调用转给 Host。手机经本机监听（前面通常是一条隧道）、中继或局域网直连进来，三条路用同一种加密会话和同一份撤销记录。中继的合约在 `byok-relay-wire`，它不依赖别的 byok crate，所以中继服务端里没有解密的代码。见 [ADR-0026](adr/0026-remote-crates.md)。
 
 ## 公开接口的清单
 
@@ -276,12 +281,12 @@ sequenceDiagram
 
 内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write`、`web_fetch` 和 `todo`，并由 `byok_worker::pi` 在父会话额外提供 `subagent`（见 [ADR-0016](adr/0016-pi-subagents.md)）。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。`todo` 为每个会话维护独立的内存待办清单（支持 `create`、`update`、`list`、`get`、`delete`、`clear` 及状态机与依赖环校验），失败时不改状态；成功时把完整清单放在 `Answer.details` 里，经 pi-runtime 的 `externalToolResult` 透传而不发给模型，再由 driver 投影为 wire v9 的 `output.result.details.tasks`。`subagent` 经共享的 `ProcessTrees` 派生独立的一次性 `pi-runtime` 子进程并行执行子任务（同时最多 4 个、在途排队最多 16 个、嵌套深度固定为 1，子进程配置显式关闭内置搜索 `"search": false` 且不继承父会话 `instructions`/`skills`，不暴露 `subagent`/`todo`/`mcp__byokagentresult__*`/`mcp__byokagentmessage__*`，并将逐次请求的 `request_usage` 实时并入父任务 `Event::Usage`）。
 
-只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑；`subagent` 声明 `parallel: true` 以支持并行派发，但并非只读且不可重跑（崩溃恢复时直接丢弃未完成轮次，不重放）；`todo` 改写本会话状态所以非并行。只读模式（`Launch::read_only`）下 `todo` 和 `subagent` 均予放行，`subagent` 强制继承只读并拒绝 `readOnly: false`；可写父任务若为某次子 Agent 传 `readOnly: true`，该子 Agent 只拿到 `read` 和 `web_fetch` 且不给任何 MCP 工具（[ADR-0013](adr/0013-plugin-package.md)）。driver 把内置工具排在 Host 的 MCP 工具前面，合成一份清单（最多 128 个，含 `subagent`；预先准备输入隐藏内置工具时不含内置工具）；两种工具走同一条路，先问 `ToolGate` 再执行。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
+只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑；`subagent` 声明 `parallel: true` 以支持并行派发，但并非只读且不可重跑（崩溃恢复时直接丢弃未完成轮次，不重放）；`todo` 改写本会话状态所以非并行。只读模式（`Launch::read_only`）下 `todo` 和 `subagent` 均予放行，`subagent` 强制继承只读并拒绝 `readOnly: false`；可写父任务若为某次子 Agent 传 `readOnly: true`，该子 Agent 只拿到 `read` 和 `web_fetch` 且不给任何 MCP 工具（[ADR-0013](adr/0013-plugin-package.md)）。driver 把内置工具排在 Host 的 MCP 工具前面，合成一份清单（最多 128 个，含 `subagent`；预先准备输入隐藏内置工具时不含内置工具）；两种工具走同一条路，先问 `ToolGate` 再执行。pi-runtime 发请求时按名字重排。driver 不声明 `variesBySession`：它把 Host 的 MCP 工具移到清单最后，换角色时能多共用一段缓存，但实测的 4B 模型在有答案时仍继续调用这些工具，停在等用户批准。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
 
 **权限。** `read` 能读用户的每个文件。`bash`、`edit` 和 `write` 看用户有没有打开“不问直接执行”：
 
 - 打开时有用户的全部权限。相对路径从工作目录算起，绝对路径、`~`、`..` 和符号链接都能用。
-- 关着时没有人替用户回答，所以 `bash` 一律拒绝，`edit` 和 `write` 只能写工作目录，路径上有符号链接也拒绝，和下面的范围是同一个检查。拒绝是一次失败的调用（`isError`），附一句能转告用户的话，这一轮接着做。工具清单不变。
+- 关着时没有人替用户回答，所以 `bash` 一律拒绝，`edit` 和 `write` 只能写工作目录，路径上有符号链接也拒绝，和下面的范围是同一个检查。工作目录里任何一层的 `.git` 和 `.agents` 也不能写，不分大小写，读可以。拒绝是一次失败的调用（`isError`），附一句能转告用户的话，这一轮接着做。工具清单不变。
 - 有 `ToolGate` 时由 Host 逐次决定，不看开关。
 
 `read` 一个目录就列出里面的名字，不管开关开没开。`bash` 的拒绝里说了这一点，`read` 的说明没有说，因为改了它，以前开始的会话就不能恢复。关着时 agent 仍然不能搜索、移动和删除文件。
@@ -300,7 +305,7 @@ sequenceDiagram
 
 | 工具 | Pi | 这里 | 原因 |
 | --- | --- | --- | --- |
-| `bash`、`write`、`edit` | 从来不问，有用户的全部权限 | 用户没有打开“不问直接执行”、也没有 `ToolGate` 时，不跑命令，只写工作目录 | 和其他 agent 一样由用户决定（ADR-0004 第 10 条） |
+| `bash`、`write`、`edit` | 从来不问，有用户的全部权限 | 用户没有打开“不问直接执行”、也没有 `ToolGate` 时，不跑命令，只写工作目录，不写 `.git` 和 `.agents` | 和其他 agent 一样由用户决定（ADR-0004 第 10 条） |
 | `write`、`edit` | 原地改写 | 先写临时文件再改名 | 中途被杀不会留下半个文件。代价是需要目录的写权限，不保留所有者、ACL 和扩展属性，硬链接的其他名字保持旧内容，也不能穿过断掉的链接新建文件 |
 | `edit` | 不是 UTF-8 的字节写回去变成 U+FFFD | 拒绝，文件不变 | 会损坏文件 |
 | `edit` | 读到写之间别人改了文件，覆盖掉 | 报错，保留别人的内容 | 会丢掉用户的修改 |
@@ -338,6 +343,13 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 `homeAccess: memory-reader` 的任务只读 home，可以和写者同时跑，一个 home 最多 8 个读者。它在 `<home>/.byok/runs/<任务 id>/` 里工作，目录在任务结束后留 7 天，一个 home 最多留 32 个。接着跑读者的会话要回到原来的目录，设备在 `<root>/readers/<agent>/` 里记着哪个会话在哪个目录；目录清掉以后，这个会话就用 `reader_session_unavailable` 拒绝。写者和读者不能接对方的会话。
 
+**一个设备目录一次只有一个租户的 home。** `agents/`、`state/` 和 `readers/` 一起属于当前配对的租户，也就是 Host 的 origin 加租户 id，记在 `homes-tenant` 里。本机的 Host 都算 `https://byok.internal`：进程内的，和 `localhost`、`*.localhost`、`127.0.0.0/8`、`[::1]` 上任何协议和端口的。产品给自己的 Host 换端口或搬进进程，home 照旧。网络上的 Host 按 origin 分开，换了地址就算新租户。同一个租户重新配对，设备 id 变了，home 不变。换了租户，这次启动第一次用到 home 时把旧的整个移到 `other-tenants/<名字>/`，再把新租户以前留下的放回来，路径不变，所以会话还能续接。名字是 `["<origin>","<租户 id>"]` 的 SHA-256 的前 32 个十六进制字符，本机的 Host 用上面那个 origin。什么都不删。
+
+- **由 `home/tenants.rs` 一处移动，由 `Registry::settle` 一处决定。** 每个找 home 的入口都先经过它。先移走，再改记号，再放回，所以中途被杀时，根目录里的总是记号所说的那个租户的，下次启动接着做完。
+- **旧版本留下的 home 没有记号，归升级时已配对的租户。** 新的配对或 `byok unpair` 换掉登记之前先写下记号，所以升级后马上换租户也不会交错。那时没有配对，或者登记读不出来，就记成 `unknown`，谁也得不到，文件在 `other-tenants/unknown/`。
+- **启动时定下的租户不变。** 运行中换了租户，正在跑的任务做完为止，新的请求得到 `HomeError::OtherTenant`，重启设备以后才用新租户的 home。
+- **说不清就停下。** 记号读不懂，或者同一个租户的目录在两处都有，就不给 home，也不移动，任务的拒绝理由里写明是哪个文件。
+
 **不是每个 runtime 都能挡住读者写记忆。** 设备在开始时和 agent 的进程都结束后比较 `MEMORY.md` 和 `notes/`，把改动写进报告的 `agentHomeMemoryChange`。取消和超时的报告不等进程结束，写 `unmeasured`。产品让 Host 批准工具时，Pi 的文件工具写不了 home，但 `bash` 照样能写。没有人批准、用户也没有打开“不问直接执行”时，Pi 不跑命令，只能写 `runs/<任务 id>/`。读者看到的是正在用的文件，没有快照。
 
 有些事当前进程再也证明不了：没有释放就丢掉的 `HomeLease`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
@@ -369,13 +381,13 @@ runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问
 
 ### 任务的结果文档
 
-offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultContract::admit` 做，不符合的地方逐条告诉模型，最多 20 条、4096 字节，它改好可以再交。收下一份以后不再改。调用里没有 `arguments` 就拒绝，不当作 `{}`；其他工具则收到 `{}`，因为模型写了空文字时 Codex 会省掉它。
+offer 要求 `result-document` 时，`gateway::SubmitResult` 给 agent 一个 `submit_result` 工具，参数的 schema 就是 offer 里的那一份。比较由 `ResultContract::admit` 做，不符合的地方逐条告诉模型，最多 20 条、4096 字节，它改好可以再交。收下一份以后不再改。调用里没有 `arguments`，或者它不是对象，就由这个工具自己拒绝，并告诉模型下一步怎么做，不当作 `{}`；其他工具没有 `arguments` 时收到 `{}`，因为模型写了空文字时 Codex 会省掉它，不是对象的由网关拒绝。
 
 合约和 schema 合成一个 `ResultContract`。`bot-turn-outcome.v4` 还有 schema 写不出的规则：文字不能空白，同一个对象不能有两条指令，选项要存在，表情要是一个 emoji，日程要会发生。违反一条，Host 就拒绝整份结果，而回合已经付了钱。所以这些规则在 `byok-wire` 里，设备在收下结果之前就查，模型还来得及改。这个前缀下不认识的版本一律拒绝；其他合约属于产品，只看 schema。
 
 一台设备只有一个网关，第一个需要它的任务打开它。`Work::result` 有合约时，执行在打开会话之前起这个服务。回合结束后先关服务、读结果，再把报告写进账本，结果就是报告里的 `document`。没有合格的结果，任务以 `output_schema` 失败，原因以 `result_not_submitted` 开头。每个工具都要 Host 批准时，这一个不问，因为结果本来就交给 Host。结果从 agent 直接到网关，不经过 worker 的替换，所以里面有 provider key 或网关地址的结果不收，理由里不重复它们。
 
-结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；调用过但被拒绝就不算，网关没读懂的请求也当作调用过；没有结果，任务就是失败。
+结果只在内存里，和任务一起消失。任务的终态写进账本时才算持久，因为重启之后也只认终态。先关掉服务，再读 `SubmitResult::result`：agent 从没调用过这个工具，而 schema 又接受 `{}`，结果就是 `{}`；调用过但被拒绝就不算，网关没读懂的请求也当作调用过；只有空数组 `[]`，以及被合约拒绝、每个字段都是空数组的对象（如 `{"open_thread":[]}`），当作没调用过，因为里面没有内容可丢（owner，2026-12-28）；没有结果，任务就是失败。
 
 ### agent 给 Host 的消息
 
@@ -406,6 +418,8 @@ offer 带 `messageEgress` 时，任务欠 Host 一条消息，也就是用户读
 - **不能当记忆读的文件挡住会话。** `MEMORY.md` 有几个硬链接、不是普通文件或者不是 UTF-8，任务在认领之后、agent 启动之前失败，`failure.class` 是 `agent_memory_resident_*`。用 `agentMemory: none` 的任务可以修好它。输出加密的任务不在明文里说出这个原因。
 - **存的时候要说改的是哪一版。** `memory_recall` 给出内容的 `revision`，`memory_save` 带上它；文件已经变了就不存，模型得重读。写入先写旁边的临时文件，再替换，目录也落盘。
 - **上限和 TS 一样。** 一个文件 256 KiB，一共 128 个文件、1 MiB。只让记忆变小的保存不受后两项限制。不跟随任何链接。
+- **按词查找。** `memory_recall` 带 `query` 时返回最多 10 个文件，每个有路径、`revision`、范围和一行显示匹配处的片段，并写明是信息、不是指令。`path` 和 `query` 不能一起给。规则见 [ADR-0025](adr/0025-layered-memory-and-consolidation.md) §3.2 和 §3.4：默认只找各项目共用的文件；产品在 `Admission::home_use` 里给出 `HomeUse::project` 时，加上 `notes/projects/<project>/` 里的文件；别的项目和 `notes/threads/` 不在结果里。项目不写进工具的说明，所以换项目不影响续接会话。
+- **索引只是缓存。** 它在 `<home>/.byok/memory-index/`，跟着 home 走，不算记忆的文件，也不进改动报告。每次查找都重新读文件，按内容的 `revision` 更新索引。索引坏了、没有或写不了，查找照样有结果。
 - **不问主人。** 任务的 `agentMemory` 就是许可。只读的任务看不到 `memory_save`，硬调也会被拒绝。
 - 任务交还 home 之前，设备等正在写的那次保存做完，之后的一律拒绝。
 
@@ -535,10 +549,12 @@ sequenceDiagram
 
 ### 做梦
 
-`byok_bot_collaboration::dream::Dreaming` 负责每晚整理一次共享记忆，规则全部在 `rules/dream.rs`：
+`byok_bot_collaboration::dream::Dreaming` 每晚读一次共享记忆，留下一份整理报告。它不改记忆，报告也没有人自动应用（[ADR-0025](adr/0025-layered-memory-and-consolidation.md) §3.6）。规则全部在 `rules/dream.rs`：
 
 - **默认关闭。** 主人显式打开前没有行、没有唤醒时间，永远不会触发回合，也不会调用模型。
-- **每晚最多一次。** 打开后按 `Nightly` 当地时间表，在 Bot 的主线程上触发一个独立的做梦回合（`Source::Dream`、`Authority::Bot`，因而拿到 `Home::Writer` 与 `AgentMemory::ReadWrite`，并保持只读协调者约束；规则层面拒绝任何 deed/ask、不向渠道推送回复、不改写主会话与未读状态，且在设备离线多晚时以新代旧只保留最新一晚）。开始回合、写入按夜去重的请求回执（`dream/"<bot>"/<tz>/<YYYY-MM-DD>`）和推进做梦行在同一次提交里完成，Host 重启或并发推进都不会在同一晚重复触发。
+- **每晚最多一次。** 打开后按 `Nightly` 当地时间表，在 Bot 的主线程上触发一个独立的做梦回合（`Source::Dream`、`Authority::Bot`，用 `Home::Writer`，保持只读协调者约束；规则层面拒绝任何 deed/ask、不向渠道推送回复、不改写主会话与未读状态，且在设备离线多晚时以新代旧只保留最新一晚）。开始回合、写入按夜去重的请求回执（`dream/"<bot>"/<tz>/<YYYY-MM-DD>`）和推进做梦行在同一次提交里完成，Host 重启或并发推进都不会在同一晚重复触发。
+- **只读记忆。** 做梦回合的 offer 固定是 `AgentMemory::Read`，由 `turns/ear.rs` 的 `Context::opening` 决定，和回合的权限无关。设备不给它 `memory_save`，硬调也拒绝。用户自己的回合照旧可读可写。
+- **报告。** 回合成功时，回复的原文和回合结束写在同一次提交里，存进这一晚的行，`Dreaming::last_record` 的 `report` 读出来。没成功的一晚没有报告，历史游标也不动。报告会引用记忆的原文，所以这些引文存在 Host 上。它不另设长度上限，和别的回合的答案一样只受设备一次上报的大小限制。手动排队、没有对应夜次的做梦回合不存报告。
 - **关掉立刻停止。** 关闭会把唤醒时间清成 `None`，并保留最近一次处理的日期；同一晚关掉再打开或改时间，也不会在同一晚触发第二次。
 - **离线补跑与停用。** Host 离线多晚后只补跑最近一晚（12 小时内），不连补多晚。Bot 暂停时跳过并推进到下一晚；Bot 归档后永久关闭。不做 Pi 原生会话做梦（见 [ADR-0012](adr/0012-placement-of-remaining-features.md)）。
 

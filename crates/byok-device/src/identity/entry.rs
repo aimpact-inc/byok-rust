@@ -1,6 +1,7 @@
 //! What the key store holds of an installation, and the digests over its ids.
 
 use super::{Installation, StoredPairing};
+use crate::home::Tenant;
 use base16ct::lower::encode_string as hex;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
@@ -112,6 +113,12 @@ struct StoredAttempt {
 }
 
 impl Entry {
+    /// Of the pairing that is finished.
+    pub fn tenant(&self) -> Option<Tenant> {
+        let enrollment = self.enrollment.as_ref()?;
+        Some(Tenant::of(&enrollment.pairing()))
+    }
+
     pub fn encode(&self) -> Zeroizing<Vec<u8>> {
         let stored = StoredEntry {
             enrollment: self.enrollment.as_ref().map(|enrollment| StoredEnrollment {

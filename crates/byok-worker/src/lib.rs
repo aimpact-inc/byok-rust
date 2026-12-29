@@ -530,8 +530,9 @@ fn refusal(error: OpenError, redactor: &Redactor) -> OpenError {
         OpenError::Failed(reason) => OpenError::Failed(redactor.text(reason)),
         // The device ends whatever still runs.
         OpenError::StillRunning(_) => OpenError::Failed(redactor.text(error.to_string())),
-        // Names of options.
-        OpenError::Unsupported(_) | OpenError::Missing(_) => error,
+        // The name of an option, or the words of the agent about it.
+        OpenError::Unsupported(what) => OpenError::Unsupported(redactor.text(what)),
+        OpenError::Missing(_) => error,
     }
 }
 

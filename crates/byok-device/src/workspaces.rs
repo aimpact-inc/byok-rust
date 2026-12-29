@@ -12,6 +12,7 @@ use byok_wire::v9::terminal::MemoryChange;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,6 +39,14 @@ pub struct HomeUse {
     pub resume: Option<SessionRef>,
     /// What the work may do with the memory in the home. It becomes [`Work::memory`].
     pub memory: Option<MemoryAccess>,
+    /// The project that the work belongs to: the name of its directory below `notes/projects/` in the
+    /// memory. A search of the memory finds the files of this one beside those for all projects, and
+    /// without it only the latter. Only the product knows it, so [`TaskAdmission`] leaves it empty. A
+    /// product with projects puts its own [`Admission`] around that one and sets it. Never take it
+    /// from what the model says.
+    ///
+    /// [`TaskAdmission`]: crate::admission::TaskAdmission
+    pub project: Option<String>,
 }
 
 /// Where an execution runs.
@@ -138,7 +147,9 @@ impl Held {
                     scratch,
                     state,
                 };
-                let memory = needs.memory.and_then(|access| home.memory(access));
+                let memory = needs
+                    .memory
+                    .and_then(|access| home.memory(access, needs.project.clone()));
                 Ok(Self {
                     agent,
                     ending: None,
@@ -165,7 +176,11 @@ impl Held {
 }
 
 impl AgentWorkspaces {
+    /// The homes are those of the tenant that the device is paired with now, also when it is paired
+    /// again later. [`HomeError::OtherTenant`] then declines what still comes.
     pub fn new(homes: &Homes, admission: Arc<dyn Admission>) -> Self {
+        // A product may look at the files itself. After an error every offer tries again.
+        let _ = homes.settle();
         Self {
             homes: homes.share(),
             admission,
@@ -212,8 +227,13 @@ impl AgentWorkspaces {
                 code,
                 cause: None,
                 reason: error.to_string(),
-                retryable: match error {
-                    HomeError::Busy | HomeError::Io(_) => true,
+                retryable: match &error {
+                    HomeError::Busy | HomeError::OtherTenant => true,
+                    // Only the user can say whose homes these are, see `home/tenants.rs`.
+                    HomeError::Io(error) => !matches!(
+                        error.kind(),
+                        ErrorKind::InvalidData | ErrorKind::AlreadyExists
+                    ),
                     HomeError::Collision
                     | HomeError::InvalidAgent
                     | HomeError::InvalidRun

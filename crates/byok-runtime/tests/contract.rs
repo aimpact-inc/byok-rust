@@ -176,6 +176,25 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
     }
 }
 
+#[tokio::test]
+async fn a_temperature_has_to_be_finite() {
+    let runtime = ScriptedRuntime::new(Descriptor {
+        provider: true,
+        ..ScriptedRuntime::plain().descriptor().clone()
+    });
+    let with = |value| {
+        let mut launch = with_provider(None);
+        launch.provider.as_mut().unwrap().temperature = Some(value);
+        launch
+    };
+    assert!(open(&runtime, with(0.2)).await.is_ok());
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let refused = OpenError::Unsupported("temperature: must be a finite number".into());
+        assert_eq!(open(&runtime, with(value)).await.unwrap_err(), refused);
+        assert_eq!(probe(&runtime, with(value)).await.unwrap_err(), refused);
+    }
+}
+
 fn with_file_scope(tool_gate: Option<Arc<dyn ToolGate>>) -> Launch {
     Launch {
         tool_gate,
@@ -220,6 +239,7 @@ fn with_provider(model: Option<String>) -> Launch {
             cache_retention: None,
             allow_lan_http: false,
             ca_cert_path: None,
+            temperature: None,
             headers: std::collections::BTreeMap::new(),
         }),
         ..launch()
@@ -480,6 +500,7 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
             cache_retention: None,
             allow_lan_http: false,
             ca_cert_path: None,
+            temperature: Some(0.2),
             headers: BTreeMap::new(),
         },
         mcp_servers: Vec::new(),
@@ -502,6 +523,7 @@ async fn prepare_input_and_rate_limits_contracts_round_trip_and_fail_closed() {
         panic!("expected a preparation frame");
     };
     assert_eq!(decoded.effort.as_deref(), Some("high"));
+    assert_eq!(decoded.provider.temperature, Some(0.2));
     assert_eq!(
         decoded.reasoning.unwrap().mapped_effort.as_deref(),
         Some("vendor-high")

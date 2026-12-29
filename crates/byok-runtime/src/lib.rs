@@ -63,6 +63,10 @@ pub struct Descriptor {
     /// Whether the runtime supports `ADR-0015` pre-send input preparation and digest pinning.
     #[serde(default)]
     pub prepare_input: bool,
+    /// Nobody can keep the runtime from doing what it would have to ask about, so it starts only with
+    /// [`Launch::without_asking`].
+    #[serde(default)]
+    pub only_without_asking: bool,
 }
 
 /// Runtime-agnostic declaration of multi-account isolation and login metadata (`ADR-0066`).
@@ -486,7 +490,7 @@ const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
 
 /// A model service for a runtime that has no configuration of its own. The key takes another way, so
 /// this may be written to a file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Provider {
     pub protocol: Protocol,
     /// Who runs the service, by the name that the runtime has for it, such as `openrouter`,
@@ -510,6 +514,12 @@ pub struct Provider {
     /// Without it the runtime asks for [`CacheRetention::Short`] where it knows how, and elsewhere for
     /// nothing. A runtime that cannot ask this service for a given value refuses the launch.
     pub cache_retention: Option<CacheRetention>,
+    /// The sampling temperature of every request to the model. Without it no request has one, and the
+    /// service decides. The runtime knows which values a protocol and a model take, and refuses to
+    /// start with one that would not take effect. It is not in the prefix of a request, so a launch
+    /// that resumes a session can name another value or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
     /// Explicit opt-in to plain HTTP or private-network LAN endpoints (RFC 1918, link-local, ULA,
     /// Tailscale `100.64.0.0/10` / `*.ts.net`, and mDNS `*.local`).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -580,6 +590,15 @@ impl Provider {
         };
         if path.is_empty() || path.chars().any(char::is_control) || !Path::new(path).is_absolute() {
             return Err("must be an absolute path without control characters");
+        }
+        Ok(())
+    }
+
+    /// Checks that an optional temperature is a finite number. JSON writes any other one as `null`, so
+    /// it would be lost without an error.
+    pub fn check_temperature(&self) -> Result<(), &'static str> {
+        if self.temperature.is_some_and(|value| !value.is_finite()) {
+            return Err("must be a finite number");
         }
         Ok(())
     }
@@ -1484,6 +1503,10 @@ pub async fn open_unless(
     runtime.start_unless(launch, ended).await
 }
 
+/// What [`OpenError::Missing`] names when the user has not let a runtime work without asking, see
+/// [`Descriptor::only_without_asking`].
+pub const WITHOUT_ASKING: &str = "without_asking";
+
 /// Tells before a session whether `launch` can start, with the refusals of [`open`]. Without
 /// [`Launch::executable`] it searches where the user could have installed the agent.
 pub async fn probe(runtime: &dyn Runtime, launch: Launch) -> Result<Found, OpenError> {
@@ -1547,8 +1570,19 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
     if can.provider && launch.provider.is_none() {
         return Err(OpenError::Missing("provider".into()));
     }
+    if can.only_without_asking && launch.read_only {
+        return Err(OpenError::Unsupported("read_only".into()));
+    }
+    if can.only_without_asking && !launch.without_asking {
+        return Err(OpenError::Missing(WITHOUT_ASKING.into()));
+    }
     if launch.file_scope.is_some() && launch.tool_gate.is_none() {
         return Err(OpenError::Missing("tool_gate".into()));
+    }
+    if let Some(provider) = &launch.provider {
+        provider
+            .check_temperature()
+            .map_err(|why| OpenError::Unsupported(format!("temperature: {why}")))?;
     }
     Ok(())
 }

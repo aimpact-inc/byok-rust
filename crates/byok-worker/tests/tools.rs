@@ -8,6 +8,7 @@ use byok_runtime::{FileRoot, McpServer, ProviderKey};
 use byok_worker::tools::{Answer, Tools, definitions};
 use serde_json::{Value, json};
 use stage::Stage;
+use std::cell::OnceCell;
 use std::fs;
 use std::future::{Future, pending};
 use std::io::Write;
@@ -395,6 +396,64 @@ async fn runs_no_command_and_changes_nothing_outside_when_the_user_wants_to_be_a
     assert_eq!(fs::read(&inside).unwrap(), b"changed");
 }
 
+/// A hook in `.git` runs when the user next uses `git` there, and Codex reads skills in `.agents`.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_in_git_and_agents_only_when_the_user_or_the_host_lets_it() {
+    let refused = [
+        ".git/hooks/pre-commit",
+        ".git/new/deep/note",
+        "sub/.GIT/config",
+        "worktree/.git",
+        ".agents/skills/x/SKILL.md",
+        // APFS takes the long s for an s, and HFS+ ignores the character of no width.
+        ".agent\u{17f}/skills/x/SKILL.md",
+        ".g\u{200c}it/config",
+        // The short names of Windows, which a FAT volume has on Linux too.
+        "GIT~1/config",
+        "AGENTS~1/skills/x/SKILL.md",
+        // exFAT on macOS takes these for the dot and for nothing.
+        "\u{f029}git/config",
+        ".git\u{f000}/config",
+        // Windows and FAT drop the dot at the end.
+        ".git./config",
+        ".agents./skills/x/SKILL.md",
+    ];
+    let allowed = [".gitignore", ".github/x.yml", "agents/x.md"];
+    for without_asking in [false, true] {
+        let scene = scene_of(None, without_asking);
+        for path in [".git/hooks/pre-commit", "worktree/.git"] {
+            fs::create_dir_all(scene.path(path).parent().unwrap()).unwrap();
+            fs::write(scene.path(path), "secret").unwrap();
+        }
+        let absolute = scene.path(".git/config").to_str().unwrap().to_owned();
+        for path in refused.into_iter().chain([&*absolute]) {
+            if without_asking {
+                scene.ok("write", with_path("write", path)).await;
+                continue;
+            }
+            let before = fs::read(scene.path(path)).ok();
+            for tool in ["edit", "write"] {
+                let text = scene.failed(tool, with_path(tool, path)).await;
+                assert_eq!(
+                    text,
+                    format!(
+                        "The user of this device does not let agents write in .git or .agents \
+                         without asking, so {path} was not changed."
+                    )
+                );
+            }
+            assert_eq!(fs::read(scene.path(path)).ok(), before, "{path}");
+        }
+        assert_eq!(scene.path(".agents").exists(), without_asking);
+        for path in allowed {
+            scene.ok("write", with_path("write", path)).await;
+        }
+        scene.ok("read", with_path("read", ".git/hooks")).await;
+    }
+    let scene = scene_with(Some(&[("workspace", true)]));
+    scene.ok("write", with_path("write", ".git/config")).await;
+}
+
 /// Pi refuses to read a folder.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_is_read_as_its_entries() {
@@ -774,16 +833,19 @@ async fn endless_output_does_not_hold_up_the_end() {
     let command = "yes & \
         (while kill -0 $$; do sleep 0.01; done; touch exited) >/dev/null 2>&1 & \
         until [ -e exit ]; do sleep 0.01; done; exit 5";
+    // The tool can see it later than the other process, and nothing shows when it has.
+    let seen = OnceCell::new();
     let has_exited = || {
         if scene.stage.path("scratch").join("pi-bash-1.log").exists() {
             fs::write(scene.path("exit"), "").unwrap();
         }
         scene.path("exited").exists()
+            && seen.get_or_init(Instant::now).elapsed() > Duration::from_millis(500)
     };
     let text = scene.out_of_time(command, has_exited).await;
     let (_, end) = text
         .split_once("Command timed out after 3 seconds. ")
-        .unwrap();
+        .unwrap_or_else(|| panic!("{text}"));
     assert!(
         end.starts_with("The shell exited with code 5 after "),
         "{end}"

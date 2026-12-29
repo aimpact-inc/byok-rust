@@ -96,6 +96,7 @@ impl Admission for World {
             launch,
             prompt: prompt.into(),
             host_approves: prompt == "tool",
+            own_rules: false,
             time_limit: None,
             result: None,
             tools: None,

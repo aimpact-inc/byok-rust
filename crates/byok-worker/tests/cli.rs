@@ -1039,3 +1039,153 @@ async fn a_server_of_the_host_that_is_not_there_refuses_the_session() {
         "{refused}"
     );
 }
+
+#[cfg(unix)]
+mod local_account_routing {
+    use super::*;
+    use byok_device::accounts::Accounts;
+    use byok_device::home::DeviceRoot;
+    use byok_device::identity::Secrets;
+    use byok_device::providers::Providers;
+    use byok_device::runtimes::{Candidate, Runtimes};
+    use byok_platform::key_store::KeyStoreError;
+    use byok_runtime::AccountIdentity;
+    use byok_wire::v9::Checked;
+    use byok_wire::v9::common::{HarnessId, Uuid};
+    use byok_wire::v9::lifecycle::DeclineCode;
+    use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget};
+    use std::path::{Path, PathBuf};
+
+    struct NoSecrets;
+
+    impl Secrets for NoSecrets {
+        fn read(&self, _: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+            panic!("unexpected read")
+        }
+
+        fn write(&self, _: &str, _: &[u8]) -> Result<(), KeyStoreError> {
+            panic!("unexpected write")
+        }
+
+        fn delete(&self, _: &str) -> Result<(), KeyStoreError> {
+            panic!("unexpected delete")
+        }
+    }
+
+    fn session_files(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for item in fs::read_dir(dir).unwrap().flatten() {
+            let path = item.path();
+            if item.file_type().unwrap().is_dir() {
+                found.extend(session_files(&path));
+            } else if path.extension() == Some(OsStr::new("jsonl")) {
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    }
+
+    async fn check(agent: &'static real::Agent) {
+        let rig = Rig::new(agent);
+        let launch = rig.launch();
+        let rt = rig.runtime(&launch).await;
+        let desc = rt.descriptor().clone();
+        let id = desc.id.as_str();
+        let var = desc.accounts.as_ref().unwrap().config_dir_env.as_str();
+        let default = PathBuf::from(&launch.env[OsStr::new(var)]);
+        let root = DeviceRoot::open(&rig.stage.path("registry")).unwrap();
+        let providers = Arc::new(Providers::open(&root, Box::new(NoSecrets)).unwrap());
+        let accounts = Arc::new(Accounts::open(&root, std::slice::from_ref(&desc)).unwrap());
+        let pending = accounts.allocate(id).unwrap();
+        let managed = &pending.config_dir;
+        for item in fs::read_dir(&default).unwrap().flatten() {
+            if item.file_type().unwrap().is_file() {
+                fs::copy(item.path(), managed.join(item.file_name())).unwrap();
+            }
+        }
+        let row = accounts
+            .commit(
+                &pending,
+                AccountIdentity {
+                    email: Some("managed@example.invalid".into()),
+                    organization: None,
+                    organization_name: None,
+                    plan: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let candidates = vec![Candidate {
+            runtime: Arc::new(rt),
+            executable: launch.executable.clone(),
+        }];
+        let runtimes = Runtimes::new(candidates, providers).with_accounts(accounts.clone());
+        let scan = runtimes
+            .scan(&root.recover().await, launch.env.clone(), false)
+            .await
+            .unwrap();
+        assert!(
+            scan.usable
+                .iter()
+                .any(|h| h.id.as_str() == id && h.capabilities.selection.accounts == Some(true))
+        );
+        let target = |account: Option<&str>| {
+            ExecutionTarget::Harness(
+                Checked::new(HarnessTarget {
+                    harness_id: HarnessId::new(id).unwrap(),
+                    selection: HarnessSelection::DeviceDefault {},
+                    effort: None,
+                    service_tier: None,
+                    service_tier_fallback: None,
+                    account: account.map(|a| Uuid::new(a).unwrap()),
+                })
+                .unwrap(),
+            )
+        };
+        for (which, expected, other) in [
+            (Some(row.id.as_str()), managed, &default),
+            (None, &default, managed),
+        ] {
+            let before = session_files(other);
+            let chosen = runtimes
+                .choose(&target(which), launch.clone(), false)
+                .await
+                .unwrap();
+            assert_eq!(chosen.launch.env[OsStr::new(var)], expected.as_os_str());
+            let mut sess = open(&*chosen.runtime, chosen.launch).await.unwrap();
+            let (events, end) = ask(&mut sess, "[[say hello]]").await;
+            assert_eq!(end, TurnEnd::Completed);
+            assert_eq!(text(&events), "hello");
+            sess.control.close().await.unwrap();
+            assert!(
+                !session_files(expected).is_empty(),
+                "no native session under selected home"
+            );
+            assert_eq!(session_files(other), before);
+        }
+        let sent = rig.model.asked().len();
+        accounts.set_paused(id, &row.id, true).unwrap();
+        for invalid in [row.id.as_str(), "00000000-0000-4000-8000-000000000077"] {
+            let denied = runtimes
+                .choose(&target(Some(invalid)), launch.clone(), false)
+                .await
+                .unwrap_err();
+            assert_eq!(denied.code, Some(DeclineCode::BadRequest));
+        }
+        assert_eq!(rig.model.asked().len(), sent);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real Codex in BYOK_TEST_CODEX"]
+    async fn codex_managed_and_default() {
+        check(&CODEX).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the path of a real Claude Code in BYOK_TEST_CLAUDE"]
+    async fn claude_managed_and_default() {
+        check(&CLAUDE).await;
+    }
+}

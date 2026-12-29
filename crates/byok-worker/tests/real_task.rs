@@ -165,7 +165,14 @@ fn real_agents() -> Checks {
         ));
         checks
     });
-    checks.flatten().collect()
+    let mut checks: Checks = checks.flatten().collect();
+    if std::env::var_os("BYOK_TEST_PI").is_some() {
+        checks.push((
+            "pi::confirmed_once_after_restart".into(),
+            Box::new(|| Box::pin(bots::confirmed_once_after_restart())),
+        ));
+    }
+    checks
 }
 
 #[cfg(windows)]

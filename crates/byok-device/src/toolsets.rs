@@ -17,6 +17,7 @@ use crate::memory::AgentMemory;
 use crate::plugins::Plugins;
 use crate::restart::Restart;
 use crate::runtimes::Refusal;
+use crate::search::{BYOK_WEB_SEARCH_SERVER, SearchPoolTools};
 use async_trait::async_trait;
 use byok_kernel::AttemptId;
 use byok_platform::process_tree::ProcessTrees;
@@ -200,7 +201,8 @@ pub(crate) fn server_name(name: &str) -> String {
 pub(crate) fn reserved_servers() -> HashSet<String> {
     let own = [SubmitResult::NAME, SendMessage::NAME, AgentMemory::RECALL];
     let own = own.map(|name| name.split("__").nth(1));
-    own.into_iter().flatten().map(server_name).collect()
+    let own = own.into_iter().flatten().chain([BYOK_WEB_SEARCH_SERVER]);
+    own.map(server_name).collect()
 }
 
 impl State {
@@ -758,7 +760,8 @@ impl Toolsets {
                         server.clone(),
                         toolset.approver.clone(),
                         grant.clone(),
-                    );
+                    )
+                    .for_attempt(task);
                     remote_tools.push(Arc::new(RemoteTaskTools {
                         id: toolset.id.clone(),
                         server,
@@ -787,8 +790,10 @@ impl Toolsets {
             tools: host_tools,
             stdio: stdio_tools,
             remote: remote_tools,
+            search: None,
             right: TaskRight {
                 _grant: holder,
+                _search: None,
                 _assertions: assertions.map(|(_, task_assertions)| task_assertions),
             },
         })
@@ -811,10 +816,34 @@ pub struct TaskTools {
     pub tools: Vec<Arc<HostTools>>,
     pub stdio: Vec<Arc<StdioTaskTools>>,
     pub remote: Vec<Arc<RemoteTaskTools>>,
+    /// Of the user of this device. No offer asks for it.
+    pub(crate) search: Option<Arc<SearchPoolTools>>,
     pub right: TaskRight,
 }
 
 impl TaskTools {
+    /// `right` ends the searches of `search` together with the calls of the other tools.
+    pub(crate) fn with_search(
+        tools: Option<Self>,
+        search: Arc<SearchPoolTools>,
+        right: GrantHolder,
+    ) -> Self {
+        let mut tools = tools.unwrap_or_else(|| Self {
+            tools: Vec::new(),
+            stdio: Vec::new(),
+            remote: Vec::new(),
+            search: None,
+            right: TaskRight {
+                _grant: Grant::new().0,
+                _search: None,
+                _assertions: None,
+            },
+        });
+        tools.search = Some(search);
+        tools.right._search = Some(right);
+        tools
+    }
+
     /// Terminates any local stdio MCP servers and disconnects any remote MCP servers opened for
     /// this task.
     pub async fn close(&self) {
@@ -831,7 +860,18 @@ impl TaskTools {
 #[derive(Debug)]
 pub struct TaskRight {
     _grant: GrantHolder,
+    _search: Option<GrantHolder>,
     _assertions: Option<TaskAssertions>,
+}
+
+/// Lets every call run while the task does.
+pub(crate) struct WhileTaskRuns(pub Grant);
+
+#[async_trait]
+impl Permission for WhileTaskRuns {
+    async fn ask(&self, _: &ToolCall) -> Result<Grant, String> {
+        Ok(self.0.clone())
+    }
 }
 
 /// One local stdio MCP server bound to one task.

@@ -8,10 +8,12 @@ mod connection;
 mod device;
 mod host;
 mod http;
+#[path = "../pairing/mod.rs"]
+mod pairing;
 mod toolsets;
 mod ts;
 
-use byok_device::home::{DeviceRoot, HomeError};
+use byok_device::home::{Access, DeviceRoot, HomeError};
 use byok_device::http::{Ask, Client, HttpError, Request};
 use byok_device::identity::{
     Identity, IdentityError, Secrets, Settings, Stored, StoredPairing, forget, stored,
@@ -21,7 +23,7 @@ use byok_platform::machine::machine_id;
 use byok_store::SqliteMemberStore;
 use byok_wire::proof::{DeviceAssertionClaims, Valid};
 use byok_wire::v9::http::{DeviceName, SecretText};
-use device::{Device, Fault, until_stopped};
+use device::{Device, Fault, settings, until_stopped};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use host::{Host, Stop, TENANT};
@@ -394,6 +396,104 @@ async fn an_installation_renews_only_at_its_own_host() {
     host.state().devices.clear();
     let revoked = identity.access_token().await;
     assert!(matches!(revoked, Err(IdentityError::Revoked)));
+}
+
+/// What an agent finds in its home, in a start that is paired with `host`.
+async fn memory_at(host: &Host, device: &Device) -> Option<String> {
+    let root = device.lock();
+    let identity = Identity::open(&root, settings(&host.url), Box::new(device.secrets())).unwrap();
+    if identity
+        .pairing()
+        .is_none_or(|pairing| pairing.origin != host.url)
+    {
+        identity.pair(&host.code()).await.unwrap();
+    }
+    let homes = root.recover().await;
+    homes.acquire("agent", Access::Writer).unwrap().release();
+    fs::read_to_string(device.root().join("agents/agent/MEMORY.md")).ok()
+}
+
+/// The same with the Host in the process of the device.
+async fn memory_in_process(tenant: &str, device: &Device) -> Option<String> {
+    let root = device.lock();
+    let identity = pairing::identity(&root, &device.keys());
+    identity.pair(tenant).await.unwrap();
+    let homes = root.recover().await;
+    homes.acquire("agent", Access::Writer).unwrap().release();
+    fs::read_to_string(device.root().join("agents/agent/MEMORY.md")).ok()
+}
+
+/// A device that an older version has paired with `host`. The home of its agent has no mark.
+async fn with_a_memory(host: &Host) -> Device {
+    let device = Device::new();
+    let identity = device.open(&host.url);
+    identity.pair(&host.code()).await.unwrap();
+    drop(identity);
+    let home = device.root().join("agents/agent");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("MEMORY.md"), "mine").unwrap();
+    device
+}
+
+/// A product with a Host of its own can move it to another port, or into its process.
+#[tokio::test]
+async fn the_homes_stay_when_a_host_moves_on_this_computer() {
+    let (here, moved) = (Host::start(), Host::start());
+    assert_ne!(here.url, moved.url);
+    let mine = Some("mine".to_owned());
+    let device = with_a_memory(&here).await;
+    assert_eq!(memory_at(&here, &device).await, mine);
+    assert_eq!(memory_at(&moved, &device).await, mine);
+    assert_eq!(memory_in_process(TENANT, &device).await, mine);
+    for in_process in [false, true] {
+        let device = with_a_memory(&here).await;
+        let found = if in_process {
+            memory_in_process(TENANT, &device).await
+        } else {
+            memory_at(&moved, &device).await
+        };
+        assert_eq!(found, mine, "the first thing after the upgrade");
+    }
+
+    // Another tenant there still gets nothing.
+    let other = Host::start();
+    other.state().tenant = Some("another");
+    for in_process in [false, true] {
+        let device = with_a_memory(&here).await;
+        let found = if in_process {
+            memory_in_process("another", &device).await
+        } else {
+            memory_at(&other, &device).await
+        };
+        assert_eq!(found, None);
+        assert_eq!(memory_at(&here, &device).await, mine);
+    }
+}
+
+/// Homes of an older version have no mark, and the new pairing is the first thing that this version
+/// does. `Fault` counts the writes of the key store: the new pairing begins with 0 and is there at 3.
+#[tokio::test]
+async fn a_killed_pairing_does_not_give_homes_without_a_mark_to_the_new_tenant() {
+    for stop in 0..=3 {
+        let (here, elsewhere) = (Host::start(), Host::start());
+        elsewhere.state().tenant = Some("another");
+        let device = with_a_memory(&here).await;
+        let code = elsewhere.code();
+        let mut process = device.pair_elsewhere(&elsewhere.url, &code, Some(stop));
+        until_stopped(&mut process);
+        process.kill().unwrap();
+        process.wait().unwrap();
+
+        let known = stored(&device.root(), &device.secrets()).unwrap();
+        let is_new = known.paired.unwrap().origin == elsewhere.url;
+        assert_eq!(is_new, stop == 3);
+        if !is_new {
+            assert_eq!(memory_at(&here, &device).await.unwrap(), "mine", "{stop}");
+        }
+        // The unfinished pairing has another code.
+        assert_eq!(memory_at(&elsewhere, &device).await, None, "{stop}");
+        assert_eq!(memory_at(&here, &device).await.unwrap(), "mine", "{stop}");
+    }
 }
 
 #[tokio::test]
