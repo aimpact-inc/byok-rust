@@ -117,7 +117,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         let (name, value) = line.split_once(':').unwrap_or_default();
         match name.to_ascii_lowercase().as_str() {
             "content-length" => length = value.trim().parse().unwrap(),
-            "authorization" | "x-api-key" => {
+            "authorization" | "x-api-key" | "x-goog-api-key" => {
                 key = value.trim().trim_start_matches("Bearer ").to_owned();
             }
             _ => {}
@@ -126,13 +126,19 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
     received.push_str(&String::from_utf8_lossy(&body));
-    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let mut body: Value = serde_json::from_slice(&body).unwrap_or_default();
 
     let protocol = match path.as_str() {
         "/v1/responses" => Protocol::OpenAi,
         "/v1/messages" => Protocol::Anthropic,
         "/v1/chat/completions" => Protocol::Chat,
-        _ if path.ends_with(CAPABILITY) && body.is_object() => {
+        _ if path.contains("enerateContent") => {
+            as_messages(&mut body);
+            Protocol::Gemini {
+                is_streamed: path.contains("stream"),
+            }
+        }
+        _ if (path.ends_with(CAPABILITY) || key == CAPABILITY) && body.is_object() => {
             if path.contains("/slow/") && body["method"] == "tools/list" {
                 std::thread::sleep(SLOW);
             }
@@ -159,6 +165,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         blocks: 0,
         used: 7,
         has_cache: false,
+        whole: Vec::new(),
     };
     match next(&body) {
         Next::Result(text) => {
@@ -178,6 +185,38 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         }
         Next::Order(order) => obey(&mut reply, &order, &body, shared),
     }
+}
+
+/// Adds to a request of the Gemini API what the others have, so that one reader does for all.
+fn as_messages(body: &mut Value) {
+    let contents = body["contents"].as_array().cloned().unwrap_or_default();
+    let messages = contents.iter().flat_map(|content| {
+        let role = if content["role"] == "model" {
+            "assistant"
+        } else {
+            "user"
+        };
+        parts(&content["parts"]).into_iter().map(move |part| {
+            let result = &part["functionResponse"]["response"];
+            if result.is_null() {
+                json!({"role": role, "content": part["text"]})
+            } else {
+                json!({"role": "tool", "content": result.to_string()})
+            }
+        })
+    });
+    body["messages"] = messages.collect();
+    body["contents"].take();
+    let tools = body["tools"].as_array().cloned().unwrap_or_default();
+    let tools = tools
+        .iter()
+        .flat_map(|tool| parts(&tool["functionDeclarations"]));
+    let tools: Vec<_> = tools.filter(|tool| tool["name"].is_string()).collect();
+    body["tools"] = if tools.is_empty() {
+        Value::Null
+    } else {
+        json!(tools)
+    };
 }
 
 fn answer(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
@@ -287,6 +326,13 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
         reply.used = rest.parse().unwrap();
     }
     reply.open()?;
+    // Some agents also ask for a title of the conversation, and offer no tools for that.
+    let is_title = matches!(reply.protocol, Protocol::Chat | Protocol::Gemini { .. })
+        && body["tools"].is_null();
+    if is_title {
+        reply.text(&["title"])?;
+        return reply.close("end_turn");
+    }
     match verb {
         "count" | "cached" => reply.text(&["counted"])?,
         "say" => reply.text(&[rest])?,
@@ -329,7 +375,8 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
             let mut call = host_tool(body, &SERVERS, "");
             match rest {
                 "" => {}
-                "nothing" => call.arguments.clear(),
+                "nothing" if call.arguments == "{}" => call.arguments.clear(),
+                "nothing" => {}
                 "fixture_question" => {
                     call.arguments = json!({
                         "ask_user": {
@@ -393,12 +440,23 @@ fn tools(body: &Value) -> Vec<(Option<String>, String)> {
 
 fn shell(body: &Value, command: &str) -> ToolCall {
     let tools = tools(body);
+    if tools.iter().any(|tool| tool.1 == "run_command") {
+        let arguments = json!({"CommandLine": command, "toolSummary": "a test",
+            "WaitMsBeforeAsync": 10000});
+        return ToolCall {
+            name: "run_command".into(),
+            namespace: None,
+            arguments: arguments.to_string(),
+        };
+    }
     let known = [
         "exec_command",
         "shell_command",
         "Bash",
         "PowerShell",
         "bash",
+        "run_terminal_command",
+        "shell",
     ];
     let mut found = known
         .iter()
@@ -414,7 +472,8 @@ fn shell(body: &Value, command: &str) -> ToolCall {
     ToolCall {
         name: (*name).into(),
         namespace: None,
-        arguments: json!({argument: command}).to_string(),
+        // Grok wants to know why.
+        arguments: json!({argument: command, "description": "a test"}).to_string(),
     }
 }
 
@@ -441,6 +500,31 @@ fn host_tool(body: &Value, servers: &[&str], tool: &str) -> ToolCall {
         (None, name.collect())
     });
     let found = tools.iter().find(of_host).cloned().or(named);
+    // Some agents keep the tools of all servers behind one of their own.
+    let is_there = |name: &str| tools.iter().any(|(_, other)| other == name);
+    // Neither of them describes such a tool before it is asked to.
+    let (server, tool) = if body.to_string().contains("byokagentresult") {
+        ("byokagentresult", "submit_result")
+    } else {
+        ("host", if tool.is_empty() { "ask" } else { tool })
+    };
+    let behind = |name: &str, arguments: Value| ToolCall {
+        name: name.into(),
+        namespace: None,
+        arguments: arguments.to_string(),
+    };
+    if found.is_none() && is_there("use_tool") {
+        let named = json!({"tool_name": format!("{server}__{tool}"), "tool_input": {}});
+        return behind("use_tool", named);
+    }
+    if found.is_none() && is_there("call_mcp_tool") {
+        let named = json!({"ServerName": server, "ToolName": tool, "Arguments": {}});
+        return behind("call_mcp_tool", named);
+    }
+    if found.is_none() && is_there("execute") {
+        let code = format!("return await tools.{server}.{tool}({{}})");
+        return behind("execute", json!({"code": code}));
+    }
     let (namespace, name) = found.unwrap_or_else(|| panic!("no tool of the host in {tools:?}"));
     ToolCall {
         name,
@@ -455,6 +539,10 @@ enum Protocol {
     OpenAi,
     Anthropic,
     Chat,
+    Gemini {
+        /// Otherwise the answer is one object.
+        is_streamed: bool,
+    },
 }
 
 /// A streamed answer in the protocol of its request.
@@ -469,12 +557,20 @@ struct Reply {
     used: u64,
     /// Then a cache has given five more tokens and taken two, which the protocols count differently.
     has_cache: bool,
+    /// The parts of an answer that is not streamed.
+    whole: Vec<Value>,
 }
 
 impl Reply {
     fn event(&mut self, event: Value) -> io::Result<()> {
         if let Some(name) = event["type"].as_str() {
             writeln!(self.stream, "event: {name}")?;
+        }
+        if let Protocol::Gemini { is_streamed } = self.protocol
+            && (!is_streamed || event.is_null())
+        {
+            self.whole.extend((!event.is_null()).then_some(event));
+            return Ok(());
         }
         write!(self.stream, "data: {event}\n\n")?;
         self.stream.flush()
@@ -485,6 +581,9 @@ impl Reply {
         if self.has_cache {
             usage["cache_read_input_tokens"] = json!(5);
             usage["cache_creation_input_tokens"] = json!(2);
+        }
+        if let Protocol::Gemini { is_streamed: false } = self.protocol {
+            return Ok(());
         }
         write!(
             self.stream,
@@ -498,6 +597,7 @@ impl Reply {
                 "usage": usage,
             }}),
             Protocol::Chat => self.chunk(&json!({"role": "assistant"}), None),
+            Protocol::Gemini { .. } => Value::Null,
         })
     }
 
@@ -518,6 +618,7 @@ impl Reply {
             Protocol::Anthropic => json!({"type": "content_block_start",
                 "index": index, "content_block": {"type": "text", "text": ""}}),
             Protocol::Chat => self.chunk(&json!({}), None),
+            Protocol::Gemini { .. } => Value::Null,
         })
     }
 
@@ -530,6 +631,7 @@ impl Reply {
             Protocol::Anthropic => json!({"type": "content_block_delta",
                 "index": index, "delta": {"type": "text_delta", "text": delta}}),
             Protocol::Chat => self.chunk(&json!({"content": delta}), None),
+            Protocol::Gemini { .. } => self.part(&json!([{"text": delta}]), None),
         })
     }
 
@@ -540,6 +642,7 @@ impl Reply {
                 "output_index": index, "item": self.message(index, text)}),
             Protocol::Anthropic => json!({"type": "content_block_stop", "index": index}),
             Protocol::Chat => self.chunk(&json!({}), None),
+            Protocol::Gemini { .. } => Value::Null,
         })
     }
 
@@ -559,6 +662,11 @@ impl Reply {
             let call = json!({"index": 0, "id": id, "type": "function",
                 "function": {"name": call.name, "arguments": arguments}});
             return self.event(self.chunk(&json!({"tool_calls": [call]}), None));
+        }
+        if let Protocol::Gemini { .. } = self.protocol {
+            let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+            let call = json!([{"functionCall": {"id": id, "name": call.name, "args": args}}]);
+            return self.event(self.part(&call, None));
         }
         self.event(
             json!({"type": "content_block_start", "index": 0, "content_block": {
@@ -594,6 +702,16 @@ impl Reply {
                 "completion_tokens": 3, "total_tokens": self.used + 3}}))?;
             return write!(self.stream, "data: [DONE]\n\n");
         }
+        if let Protocol::Gemini { is_streamed } = self.protocol {
+            self.event(self.part(&json!([{"text": ""}]), Some("STOP")))?;
+            if is_streamed {
+                return Ok(());
+            }
+            let whole = self.whole.iter();
+            let parts = whole.flat_map(|part| parts(&part["candidates"][0]["content"]["parts"]));
+            let whole = self.part(&parts.collect(), Some("STOP"));
+            return answer(&mut self.stream, 200, &whole);
+        }
         self.event(json!({"type": "message_delta",
             "delta": {"stop_reason": reason, "stop_sequence": null},
             "usage": {"output_tokens": 3}}))?;
@@ -604,6 +722,18 @@ impl Reply {
         json!({"id": format!("c{}", self.number), "object": "chat.completion.chunk",
             "created": 0, "model": "test-model",
             "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]})
+    }
+
+    fn part(&self, parts: &Value, reason: Option<&str>) -> Value {
+        let mut part = json!({
+            "candidates": [{"index": 0, "content": {"role": "model", "parts": parts}}],
+            "usageMetadata": {"promptTokenCount": self.used, "candidatesTokenCount": 3,
+                "totalTokenCount": self.used + 3},
+        });
+        if let Some(reason) = reason {
+            part["candidates"][0]["finishReason"] = json!(reason);
+        }
+        part
     }
 
     fn item(&self, index: u64) -> String {

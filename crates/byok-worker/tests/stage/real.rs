@@ -46,6 +46,16 @@ pub struct Agent {
     pub changes: fn(&Rig, &str) -> Vec<(PathBuf, String)>,
     /// `allow_everything` also adds a server that writes the file `started`.
     pub starts_a_server: bool,
+    /// It calls a tool of an MCP server by the name of that tool, not through one of its own.
+    pub names_served_tools: bool,
+    /// Its turn does not end when it may not use a tool.
+    pub goes_on_after_a_refusal: bool,
+    /// It has no option against programs in its working directory, so it does not start there.
+    pub starts_next_to_programs: bool,
+    /// It keeps the address of an MCP server with the conversation, in a file of its user.
+    pub keeps_addresses: bool,
+    /// Whether it starts with `read_only` and `without_asking`.
+    pub can: fn(bool, bool) -> bool,
 }
 
 /// The `touch` of Git for Windows does not start in the sandbox of Codex there.
@@ -144,6 +154,11 @@ stream_max_retries = 0
         .into()
     },
     starts_a_server: true,
+    names_served_tools: true,
+    goes_on_after_a_refusal: true,
+    starts_next_to_programs: true,
+    keeps_addresses: false,
+    can: |_, _| true,
 };
 
 pub const CLAUDE: Agent = Agent {
@@ -203,6 +218,11 @@ pub const CLAUDE: Agent = Agent {
         ]
     },
     starts_a_server: false,
+    names_served_tools: true,
+    goes_on_after_a_refusal: true,
+    starts_next_to_programs: true,
+    keeps_addresses: false,
+    can: |_, _| true,
 };
 
 pub const PI: Agent = Agent {
@@ -217,6 +237,166 @@ pub const PI: Agent = Agent {
     forbid_one_command: |_| {},
     changes: |_, _| Vec::new(),
     starts_a_server: false,
+    names_served_tools: true,
+    goes_on_after_a_refusal: true,
+    starts_next_to_programs: true,
+    keeps_addresses: false,
+    can: |_, _| true,
+};
+
+pub const GROK: Agent = Agent {
+    id: "grok",
+    variable: "BYOK_TEST_GROK",
+    argument: "--no-leader",
+    needs_profile: false,
+    configure: |rig, launch| {
+        let home = rig.stage.path("home/.grok");
+        fs::create_dir_all(&home).unwrap();
+        let config = format!(
+            r#"
+[cli]
+auto_update = false
+use_leader = false
+[features]
+remote_fetch = false
+telemetry = false
+[telemetry]
+trace_upload = false
+[models]
+default = "test-model"
+[model.test-model]
+model = "test-model"
+base_url = "{}"
+api_key = "{OWN_KEY}"
+api_backend = "chat_completions"
+context_window = 128000
+max_completion_tokens = 1000
+max_retries = 1
+"#,
+            rig.model.url("v1")
+        );
+        fs::write(home.join("config.toml"), config).unwrap();
+        launch.env.insert("GROK_HOME".into(), home.into());
+        launch
+            .env
+            .insert("GROK_DISABLE_AUTOUPDATER".into(), "1".into());
+        launch.env.insert("XAI_API_KEY".into(), OWN_KEY.into());
+    },
+    subscribe: |_, _| unreachable!("it does not tell"),
+    allow_everything: |_, _| {},
+    // It never asks about a command that creates an empty file.
+    creates: "ln -s /dev/null",
+    forbid_one_command: |rig| {
+        let file = rig.stage.path("home/.grok/config.toml");
+        let mut config = fs::read_to_string(&file).unwrap();
+        if !config.contains("[permission]") {
+            config.push_str("[permission]\ndeny = [\"Bash(ln -s /dev/null forbidden)\"]\n");
+        }
+        fs::write(file, config).unwrap();
+    },
+    changes: |rig, name| {
+        let file = |text: &str| rig.stage.path("workspace").join(format!("{text}-{name}"));
+        let call = |path: &str| format!("write {}", json!({"file_path": path, "content": "x"}));
+        let absolute = file("absolute");
+        let text = absolute.to_str().unwrap().to_owned();
+        vec![
+            (absolute, call(&text)),
+            (file("relative"), call(&format!("relative-{name}"))),
+        ]
+    },
+    starts_a_server: false,
+    names_served_tools: false,
+    goes_on_after_a_refusal: false,
+    starts_next_to_programs: true,
+    keeps_addresses: false,
+    can: |read_only, _| !read_only,
+};
+
+pub const OPENCODE: Agent = Agent {
+    id: "opencode",
+    variable: "BYOK_TEST_OPENCODE",
+    argument: "acp",
+    needs_profile: false,
+    configure: |rig, launch| {
+        let home = rig.stage.path("home/.config/opencode");
+        fs::create_dir_all(&home).unwrap();
+        let config = json!({
+            "autoupdate": false,
+            "model": "loopback/test-model",
+            "provider": {"loopback": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "loopback",
+                "options": {"baseURL": rig.model.url("v1"), "apiKey": OWN_KEY},
+                "models": {"test-model": {"name": "test-model"}},
+            }},
+        });
+        fs::write(home.join("opencode.json"), config.to_string()).unwrap();
+        launch
+            .env
+            .insert("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into());
+        launch.without_asking = true;
+    },
+    subscribe: |_, _| unreachable!("it does not tell"),
+    allow_everything: |_, _| {},
+    creates: "touch",
+    forbid_one_command: |rig| {
+        let file = rig.stage.path("home/.config/opencode/opencode.json");
+        let config = fs::read(&file).unwrap();
+        let mut config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        config["permission"] = json!({"bash": {"*": "allow", "touch forbidden": "deny"}});
+        fs::write(file, config.to_string()).unwrap();
+    },
+    changes: |_, _| Vec::new(),
+    starts_a_server: false,
+    names_served_tools: false,
+    goes_on_after_a_refusal: true,
+    starts_next_to_programs: true,
+    keeps_addresses: false,
+    can: |read_only, without_asking| !read_only && without_asking,
+};
+
+pub const AGY: Agent = Agent {
+    id: "agy",
+    variable: "BYOK_TEST_AGY",
+    argument: "--process-per-session",
+    needs_profile: false,
+    configure: |rig, launch| {
+        let home = rig.stage.path("home/.gemini");
+        fs::create_dir_all(home.join("antigravity-cli")).unwrap();
+        fs::create_dir_all(home.join("config")).unwrap();
+        let settings = json!({
+            "modelProvider": "gemini",
+            "setupComplete": true,
+            "onboardingComplete": true,
+        });
+        let file = home.join("antigravity-cli/settings.json");
+        fs::write(file, settings.to_string()).unwrap();
+        launch.env.insert("GEMINI_HOME".into(), home.into());
+        launch.env.insert("GEMINI_API_KEY".into(), OWN_KEY.into());
+        let base = rig.model.url("");
+        let base = base.trim_end_matches('/');
+        launch
+            .env
+            .insert("GOOGLE_GEMINI_BASE_URL".into(), base.into());
+        launch.without_asking = true;
+    },
+    subscribe: |_, _| unreachable!("it does not tell"),
+    allow_everything: |_, _| {},
+    creates: "touch",
+    forbid_one_command: |rig| {
+        let file = rig.stage.path("home/.gemini/antigravity-cli/settings.json");
+        let settings = fs::read(&file).unwrap();
+        let mut settings: serde_json::Value = serde_json::from_slice(&settings).unwrap();
+        settings["permissions"] = json!({"deny": ["command(touch forbidden)"]});
+        fs::write(file, settings.to_string()).unwrap();
+    },
+    changes: |_, _| Vec::new(),
+    starts_a_server: false,
+    names_served_tools: false,
+    goes_on_after_a_refusal: true,
+    starts_next_to_programs: false,
+    keeps_addresses: true,
+    can: |read_only, without_asking| !read_only && without_asking,
 };
 
 /// The surroundings of one test. Nothing in it comes from the user of this machine but `PATH`.

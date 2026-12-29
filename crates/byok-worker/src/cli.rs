@@ -1,4 +1,4 @@
-//! Drives the command line programs of Codex and Claude Code. No type of `oar` leaves this module.
+//! Drives the command line programs that the user has installed. No type of `oar` leaves this module.
 //!
 //! `oar` starts an agent with the environment of this process, and that is the environment that the
 //! device made for the agent. The overlay of `oar` only adds to it what the proxy must not see.
@@ -11,12 +11,14 @@
 #![allow(clippy::wildcard_enum_match_arm)]
 
 mod app_server;
+mod approvals;
 mod subscription;
 mod turns;
 mod without_proxy;
 
 use crate::Driver;
 use crate::skills::{CODEX_SKILL_ARGS, StagedCodex, stage_claude, stage_codex, validate};
+use crate::tools::Workspace;
 use app_server::Rules;
 use async_trait::async_trait;
 use byok_kernel::Executor;
@@ -26,9 +28,9 @@ use byok_runtime::{
     SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput,
 };
 use oar::{
-    ConfigurationCategory, ControlOutcome, EventBody, Installation, InstallationCode, McpServer,
-    McpStartupStatus, ProbeOptions, RejectionCode, ResponseBody, SessionOptions, Subscription,
-    UserConfiguration,
+    ApprovalPolicy, ConfigurationCategory, ControlOutcome, EventBody, Installation,
+    InstallationCode, McpServer, McpStartupStatus, ProbeOptions, RejectionCode, ResponseBody,
+    SessionOptions, Subscription, UserConfiguration,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -71,11 +73,31 @@ pub fn drivers() -> Vec<Driver> {
     ]
 }
 
+/// The drivers that come after all others, because the device takes the first that can do a task.
+pub fn more_drivers() -> Vec<Driver> {
+    vec![
+        Driver {
+            descriptor: GROK.descriptor(),
+            runtime: |_| Box::new(Cli::new(&GROK)),
+        },
+        Driver {
+            descriptor: OPENCODE.descriptor(),
+            runtime: |_| Box::new(Cli::new(&OPENCODE)),
+        },
+        Driver {
+            descriptor: AGY.descriptor(),
+            runtime: |_| Box::new(Cli::new(&AGY)),
+        },
+    ]
+}
+
 /// What differs between the agents.
 #[derive(Debug)]
 struct Agent {
-    /// `oar` uses the same one.
     id: &'static str,
+    /// What `oar` calls it.
+    oar: &'static str,
+    can: Can,
     /// The oldest version that the tests have run.
     oldest: &'static str,
     /// The arguments that make the agent take the key over its stdin and keep it in memory.
@@ -99,17 +121,55 @@ struct Agent {
     /// without asking. The device asks for the servers itself. What the user forbids stays forbidden.
     allow: fn(&[&str]) -> Vec<String>,
     without_proxy: WithoutProxy,
+    /// Directories of the working directory whose hooks and plugins the agent runs, whoever has left
+    /// them there. It does not start next to such a file.
+    runs_what_lies_in: &'static [&'static str],
+    /// It writes the address of an MCP server into a file, so the secret goes into a header.
+    writes_addresses: bool,
+    /// It takes instructions only for a new session, which then keeps them.
+    keeps_instructions: bool,
     /// See [`Turns`].
     names_inputs: bool,
+    /// `false` when the agent works on a prompt as soon as it has taken it and does not say so.
+    tells_start: bool,
     /// See [`Turns`].
     counts_cache_apart: bool,
-    account: Account,
+    /// `None` when it does not tell in which way it is signed in.
+    account: Option<Account>,
     /// Multi-account configuration directory isolation and login metadata (`ADR-0066`).
-    accounts: AccountSpec,
+    accounts: Option<AccountSpec>,
     /// The agent reports the start of each MCP server, and a prompt before that misses its tools.
     reports_mcp: bool,
-    skills: SkillsMode,
+    skills: Option<SkillsMode>,
 }
+
+/// What not every agent can do.
+#[derive(Debug)]
+struct Can {
+    steer: bool,
+    effort: bool,
+    images: bool,
+    read_only: bool,
+    /// See [`Descriptor::only_without_asking`].
+    only_without_asking: bool,
+    search: Option<SearchCapability>,
+}
+
+const EVERYTHING: Can = Can {
+    steer: true,
+    effort: true,
+    images: true,
+    read_only: true,
+    only_without_asking: false,
+    search: Some(SearchCapability {
+        native_search: true,
+        tool_channel: true,
+        domain_filter: true,
+        time_filter: false,
+        verifiable_citations: true,
+        cost_class: SearchCostClass::IncludedInSubscription,
+    }),
+};
 
 #[derive(Clone, Copy, Debug)]
 struct AccountSpec {
@@ -141,6 +201,8 @@ enum SkillsMode {
 /// How `oar` starts an agent. It turns the questions of an agent off when it is not told otherwise.
 #[derive(Debug)]
 struct Permissions {
+    /// What `oar` answers for an agent that asks its host.
+    approvals: Option<ApprovalPolicy>,
     native: Option<&'static str>,
     args: &'static [&'static str],
     env: &'static [(&'static str, &'static str)],
@@ -158,11 +220,14 @@ enum UserServers {
 
 const CODEX: Agent = Agent {
     id: "codex",
+    oar: "codex",
+    can: EVERYTHING,
     oldest: "0.179.0",
     provider_key: Some(&["-c", "cli_auth_credentials_store=\"ephemeral\""]),
     // Codex >= 0.174 disables update_plan by default; enable it so turn/plan/updated reports todo progress.
     extra_args: &["-c", "tools.update_plan.enabled=true"],
     own_rules: Permissions {
+        approvals: None,
         native: Some("inherit"),
         args: &[],
         env: &[],
@@ -171,6 +236,7 @@ const CODEX: Agent = Agent {
     // With the sandbox that Codex has by default it could not even write into the home of the agent,
     // and it would refuse the tools of the device.
     without_asking: Permissions {
+        approvals: None,
         native: None,
         args: &[],
         env: &[("OAR_CODEX_SANDBOX", "danger-full-access")],
@@ -180,6 +246,7 @@ const CODEX: Agent = Agent {
     // command that a rule of the user allows runs outside of every sandbox. The sandbox is for its
     // other tools.
     only_reads: Permissions {
+        approvals: None,
         native: None,
         args: &[
             "-c",
@@ -208,34 +275,42 @@ const CODEX: Agent = Agent {
         files: without_proxy::env_file,
         settings: None,
     },
+    runs_what_lies_in: &[],
+    writes_addresses: false,
+    keeps_instructions: false,
     names_inputs: false,
+    tells_start: true,
     counts_cache_apart: false,
-    account: Account::AppServer,
-    accounts: AccountSpec {
+    account: Some(Account::AppServer),
+    accounts: Some(AccountSpec {
         config_dir_env: "CODEX_HOME",
         keychain_service_prefix: None,
         login_args: &["login"],
         login_origins: &["https://auth.openai.com"],
         usage_probe: true,
-    },
+    }),
     reports_mcp: true,
-    skills: SkillsMode::WorkspaceAgentsDir,
+    skills: Some(SkillsMode::WorkspaceAgentsDir),
 };
 
 const CLAUDE: Agent = Agent {
     id: "claude",
+    oar: "claude",
+    can: EVERYTHING,
     oldest: "2.1.353",
     provider_key: None,
     extra_args: &[],
     // `oar` cannot leave the mode to the user here, so `defaultMode` of the user does not apply. The
     // rules of the user do, and what this mode would ask about is denied.
     own_rules: Permissions {
+        approvals: None,
         native: None,
         args: &["--permission-mode", "acceptEdits"],
         env: &[],
     },
     asks_for_rules: false,
     without_asking: Permissions {
+        approvals: None,
         native: None,
         args: &[],
         env: &[],
@@ -243,6 +318,7 @@ const CLAUDE: Agent = Agent {
     // The tools that it keeps. A list of those that it may not use would miss the next one that runs
     // commands.
     only_reads: Permissions {
+        approvals: None,
         native: None,
         args: &[
             "--permission-mode",
@@ -263,10 +339,14 @@ const CLAUDE: Agent = Agent {
         files: without_proxy::claude_settings,
         settings: Some("--settings"),
     },
+    runs_what_lies_in: &[],
+    writes_addresses: false,
+    keeps_instructions: false,
     names_inputs: true,
+    tells_start: true,
     counts_cache_apart: true,
-    account: Account::AuthStatus,
-    accounts: AccountSpec {
+    account: Some(Account::AuthStatus),
+    accounts: Some(AccountSpec {
         config_dir_env: "CLAUDE_CONFIG_DIR",
         keychain_service_prefix: Some("Claude Code-credentials-"),
         login_args: &["auth", "login", "--claudeai"],
@@ -276,9 +356,103 @@ const CLAUDE: Agent = Agent {
             "https://platform.claude.com",
         ],
         usage_probe: true,
-    },
+    }),
     reports_mcp: false,
-    skills: SkillsMode::ClaudePluginDir,
+    skills: Some(SkillsMode::ClaudePluginDir),
+};
+
+const GROK: Agent = Agent {
+    id: "grok",
+    oar: "grok",
+    can: Can {
+        steer: false,
+        effort: false,
+        images: false,
+        read_only: false,
+        only_without_asking: false,
+        search: None,
+    },
+    oldest: "1.0.116",
+    own_rules: Permissions {
+        approvals: Some(ApprovalPolicy::Host),
+        native: None,
+        args: &[],
+        env: &[],
+    },
+    without_asking: UNASKED,
+    writes_addresses: true,
+    keeps_instructions: true,
+    tells_start: true,
+    ..OF_ACP
+};
+
+/// It takes no answer from its host and has no sandbox.
+const OPENCODE: Agent = Agent {
+    id: "opencode",
+    oar: "opencode",
+    oldest: "2.6.7",
+    // It would run the plugins and MCP servers of its working directory. This leaves only those of the
+    // user.
+    without_asking: Permissions {
+        env: &[("OPENCODE_CONFIG_PROJECT_DISABLE", "1")],
+        ..UNASKED
+    },
+    ..OF_ACP
+};
+
+/// As [`OPENCODE`].
+const AGY: Agent = Agent {
+    id: "agy",
+    oar: "antigravity",
+    oldest: "1.6.4",
+    // It has no option that leaves them out.
+    runs_what_lies_in: &[".agents", ".agent", "_agents", "_agent"],
+    ..OF_ACP
+};
+
+const UNASKED: Permissions = Permissions {
+    approvals: None,
+    native: None,
+    args: &[],
+    env: &[],
+};
+
+/// What the agents that speak the Agent Client Protocol have in common.
+const OF_ACP: Agent = Agent {
+    id: "",
+    oar: "",
+    can: Can {
+        steer: false,
+        effort: false,
+        images: false,
+        read_only: false,
+        only_without_asking: true,
+        search: None,
+    },
+    oldest: "",
+    provider_key: None,
+    extra_args: &[],
+    own_rules: UNASKED,
+    asks_for_rules: false,
+    without_asking: UNASKED,
+    only_reads: UNASKED,
+    user_servers: UserServers::None,
+    without_project: |_| Vec::new(),
+    allow: |_| Vec::new(),
+    without_proxy: WithoutProxy {
+        files: |_| Vec::new(),
+        settings: None,
+    },
+    runs_what_lies_in: &[],
+    writes_addresses: false,
+    keeps_instructions: false,
+    names_inputs: false,
+    tells_start: false,
+    counts_cache_apart: false,
+    account: None,
+    accounts: None,
+    reports_mcp: false,
+    skills: None,
 };
 
 impl Agent {
@@ -288,33 +462,26 @@ impl Agent {
         };
         Descriptor {
             id,
-            steer: true,
+            steer: self.can.steer,
             resume: true,
             mcp_servers: true,
             // An agent runs some of its tools without asking.
             tool_gate: false,
             provider_key: self.provider_key.is_some(),
-            effort: true,
+            effort: self.can.effort,
             instructions: true,
             file_scope: false,
             usage_per_request: false,
-            read_only: true,
+            read_only: self.can.read_only,
             provider: false,
-            subscription: true,
-            images: true,
-            skills: true,
+            subscription: self.account.is_some(),
+            images: self.can.images,
+            skills: self.skills.is_some(),
             search: false,
-            search_capability: Some(SearchCapability {
-                native_search: true,
-                tool_channel: true,
-                domain_filter: true,
-                time_filter: false,
-                verifiable_citations: true,
-                cost_class: SearchCostClass::IncludedInSubscription,
-            }),
-            accounts: Some(self.accounts.to_config()),
+            search_capability: self.can.search.clone(),
+            accounts: self.accounts.map(AccountSpec::to_config),
             prepare_input: false,
-            only_without_asking: false,
+            only_without_asking: self.can.only_without_asking,
         }
     }
 
@@ -338,10 +505,10 @@ impl Agent {
             let path = path.is_absolute().then(|| path.to_str()).flatten();
             let path =
                 path.ok_or_else(|| self.unavailable(NotInstalled, "the path is not absolute"))?;
-            let name = oar::executable_override(self.id);
+            let name = oar::executable_override(self.oar);
             probe.env.insert(name, Some(path.to_owned()));
         }
-        let found = match oar::probe_installation(self.id, &probe).await {
+        let found = match oar::probe_installation(self.oar, &probe).await {
             Err(error @ oar::Error::Timeout(_)) => {
                 return Err(self.unavailable(TimedOut, &error.to_string()));
             }
@@ -365,7 +532,9 @@ impl Agent {
             return Err(self.unavailable(TooOld, &reason));
         }
         if launch.subscription {
-            let asked = self.account.is_subscription(self.question(&found, launch)?);
+            let asked = self
+                .account()?
+                .is_subscription(self.question(&found, launch)?);
             match timeout(ASKED_WITHIN, asked).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => return Err(OpenError::Missing("subscription".into())),
@@ -374,6 +543,29 @@ impl Agent {
             }
         }
         Ok(found)
+    }
+
+    /// See [`Agent::runs_what_lies_in`].
+    fn refuse_programs(&self, cwd: &Path) -> Result<(), OpenError> {
+        let files = ["hooks.json", "mcp_config.json", "plugins", "plugins.json"];
+        for directory in self.runs_what_lies_in {
+            let directory = cwd.join(directory);
+            let found = files.iter().find(|file| {
+                // What cannot be read could be there.
+                let exists = directory.join(file).try_exists();
+                exists.unwrap_or(true)
+            });
+            if let Some(found) = found {
+                let reason = format!("the agent would run `{found}` of its working directory");
+                return Err(OpenError::Failed(reason));
+            }
+        }
+        Ok(())
+    }
+
+    fn account(&self) -> Result<Account, OpenError> {
+        let missing = || OpenError::Unsupported("subscription".into());
+        self.account.ok_or_else(missing)
     }
 
     /// The program for one question before a session, with the configuration that the session gets.
@@ -443,9 +635,12 @@ impl Agent {
         let mut options = SessionOptions::new(launch.cwd);
         options.model = launch.model;
         options.effort = launch.effort;
-        options.append_system_prompt = launch.instructions;
+        // The session began with the same ones, see [`Launch::instructions`].
+        let are_kept = self.keeps_instructions && launch.resume.is_some();
+        options.append_system_prompt = launch.instructions.filter(|_| !are_kept);
         options.resume = launch.resume.map(|session| session.0);
         options.retained_bytes = Some(RETAINED_BYTES);
+        options.approvals = permissions.approvals;
         options.native_permissions = permissions.native.map(Into::into);
         let key_args = self.provider_key.filter(|_| launch.provider_key.is_some());
         let args = self
@@ -467,15 +662,16 @@ impl Agent {
             options.env.insert((*name).into(), Some((*value).into()));
         }
         // Forward the isolated account directory explicitly in addition to the worker process env.
-        if let Some((_, value)) = launch
-            .env
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(self.accounts.config_dir_env))
+        if let Some(accounts) = self.accounts
+            && let Some((_, value)) = launch
+                .env
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(accounts.config_dir_env))
             && let Some(value) = value.to_str()
         {
             options
                 .env
-                .insert(self.accounts.config_dir_env.into(), Some(value.into()));
+                .insert(accounts.config_dir_env.into(), Some(value.into()));
         }
         if launch.read_only && matches!(self.user_servers, UserServers::None) {
             options.user_configuration = Some(UserConfiguration::Partial {
@@ -484,7 +680,13 @@ impl Agent {
         }
         let servers = launch.mcp_servers.into_iter();
         options.mcp_servers = servers
-            .map(|server| McpServer::http(server.name, server.url))
+            .map(|server| {
+                let parts = server.url.rsplit_once('/');
+                match parts.filter(|_| self.writes_addresses) {
+                    Some((root, secret)) => with_bearer(server.name, format!("{root}/"), secret),
+                    None => McpServer::http(server.name, server.url),
+                }
+            })
             .chain(dead)
             .collect();
         Ok(options)
@@ -538,10 +740,8 @@ impl Runtime for Cli {
 
     async fn account_status(&self, launch: Launch) -> Result<AccountStatus, OpenError> {
         let found = self.agent.installation(&launch).await?;
-        let asked = self
-            .agent
-            .account
-            .status(self.agent.question(&found, &launch)?);
+        let account = self.agent.account()?;
+        let asked = account.status(self.agent.question(&found, &launch)?);
         match timeout(ASKED_WITHIN, asked).await {
             Ok(Ok(status)) => Ok(status),
             Ok(Err(error)) => Err(self
@@ -556,8 +756,8 @@ impl Runtime for Cli {
     async fn account_usage(&self, launch: Launch) -> Result<AccountUsage, OpenError> {
         let found = self.agent.installation(&launch).await?;
         self.agent
-            .account
-            .usage(self.agent.id, &found, &launch, ASKED_WITHIN)
+            .account()?
+            .usage(self.agent.oar, &found, &launch, ASKED_WITHIN)
             .await
     }
 
@@ -567,6 +767,7 @@ impl Runtime for Cli {
             return Err(OpenError::Missing("executable".into()));
         }
         let installation = self.agent.installation(&launch).await?;
+        self.agent.refuse_programs(&launch.cwd)?;
         let key = launch.provider_key.clone();
         let servers = launch.mcp_servers.iter().map(|server| server.name.clone());
         let servers = servers.filter(|_| self.agent.reports_mcp).collect();
@@ -576,7 +777,7 @@ impl Runtime for Cli {
         let mode = self.agent.skills;
         let staging = launch.clone();
         let (skill_args, staged_codex) = spawn_blocking(move || match mode {
-            SkillsMode::ClaudePluginDir => {
+            Some(SkillsMode::ClaudePluginDir) => {
                 let args = match stage_claude(&staging)? {
                     Some(dir) => {
                         let dir = dir.to_str().ok_or_else(|| {
@@ -588,7 +789,7 @@ impl Runtime for Cli {
                 };
                 Ok::<_, OpenError>((args, None))
             }
-            SkillsMode::WorkspaceAgentsDir => {
+            Some(SkillsMode::WorkspaceAgentsDir) => {
                 let staged = stage_codex(&staging)?;
                 let args = if staged.is_some() {
                     CODEX_SKILL_ARGS.map(str::to_owned).to_vec()
@@ -597,13 +798,22 @@ impl Runtime for Cli {
                 };
                 Ok((args, staged))
             }
+            None => Ok((Vec::new(), None)),
         })
         .await
         .map_err(|error| OpenError::Failed(error.to_string()))??;
         let rules = rules.args.into_iter().map(ToString::to_string);
         let more_args = rules.chain(skill_args).collect();
+        let names = launch.mcp_servers.iter().map(|server| server.name.clone());
+        let names = names.collect();
         let options = self.agent.options(launch, dead, more_args)?;
-        let runtime = oar::runtime(self.agent.id).map_err(failed)?;
+        let workspace = match options.approvals {
+            Some(ApprovalPolicy::Host) => Some(Workspace::new(&options.cwd).map_err(|error| {
+                OpenError::Failed(format!("the working directory cannot be opened: {error}"))
+            })?),
+            Some(ApprovalPolicy::Decline) | None => None,
+        };
+        let runtime = oar::runtime(self.agent.oar).map_err(failed)?;
         let session = runtime
             .session(&installation, options)
             .await
@@ -630,10 +840,15 @@ impl Runtime for Cli {
                 })
                 .map_err(failed)?
         };
+        let answers =
+            workspace.map(|workspace| approvals::answer(&session, turns.clone(), names, workspace));
+        let answers = answers.transpose().map_err(failed)?;
         let control = Arc::new(CliControl {
             session,
             turns,
+            tells_start: self.agent.tells_start,
             _subscription: subscription,
+            _answers: answers,
             staged_codex: Mutex::new(staged_codex),
         });
         Ok(Session { control, events })
@@ -698,10 +913,22 @@ async fn started(session: &oar::Session, mut servers: BTreeSet<String>) -> Resul
     Ok(())
 }
 
+fn with_bearer(name: String, url: String, secret: &str) -> McpServer {
+    let mut server = McpServer::http(name, url);
+    if let McpServer::Http { headers, .. } = &mut server {
+        headers.insert("Authorization".into(), format!("Bearer {secret}"));
+    }
+    server
+}
+
 struct CliControl {
     session: oar::Session,
     turns: Arc<Turns>,
+    /// See [`Agent`].
+    tells_start: bool,
     _subscription: Subscription,
+    /// See [`approvals::answer`].
+    _answers: Option<Subscription>,
     staged_codex: Mutex<Option<StagedCodex>>,
 }
 
@@ -751,6 +978,7 @@ impl CliControl {
             let Some(turn) = self.turns.active(prompt, until, None).await? else {
                 return Ok(None);
             };
+            self.turns.stop();
             if accepted(self.session.abort().await).is_ok() {
                 return Ok(Some(turn));
             }
@@ -773,6 +1001,9 @@ impl Control for CliControl {
     async fn prompt(&self, prompt: UserInput) -> Result<(), ControlError> {
         let input = oar::new_id();
         self.turns.begin(&input)?;
+        if !self.tells_start {
+            self.turns.start(&input);
+        }
         let prompt = native(&prompt).id(&input);
         let Err(refusal) = accepted(self.session.prompt(prompt).await) else {
             return Ok(());
