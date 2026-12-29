@@ -419,7 +419,7 @@ pub(crate) fn candidates(
             if held.iter().any(|candidate| id(candidate) == named.id) {
                 let why = format!("the agent `{}` cannot ask before it acts", named.id);
                 return Err(Failure::new(Exit::Usage, why)
-                    .hint("Set `runWithoutAsking` in the config file, or leave the agent out"));
+                    .hint("Set `run-without-asking` in the config file, or leave the agent out"));
             }
             let names: Vec<_> = known.iter().map(id).collect();
             let (name, names) = (&named.id, names.join(", "));

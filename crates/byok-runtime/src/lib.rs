@@ -1570,6 +1570,9 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
     if can.provider && launch.provider.is_none() {
         return Err(OpenError::Missing("provider".into()));
     }
+    if can.only_without_asking && launch.read_only {
+        return Err(OpenError::Unsupported("read_only".into()));
+    }
     if can.only_without_asking && !launch.without_asking {
         return Err(OpenError::Missing(WITHOUT_ASKING.into()));
     }

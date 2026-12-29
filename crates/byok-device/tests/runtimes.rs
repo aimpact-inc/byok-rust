@@ -481,7 +481,7 @@ async fn an_agent_that_cannot_ask_runs_only_with_consent() {
             ..launch()
         };
         let refused = runtimes.choose(&target, read_only, false).await;
-        assert_eq!(why(refused), lasting("tool_authorization_unsupported"));
+        assert_eq!(why(refused), lasting("coordinator_unsupported"));
     }
 }
 

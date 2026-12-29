@@ -388,7 +388,8 @@ impl Runtimes {
     }
 
     /// `launch` has everything that does not come from the `target`. It has no tool gate: when
-    /// `host_approves`, the gate comes with the claim, and a runtime that takes none is refused here.
+    /// `host_approves`, the gate comes with the claim, and a runtime that takes none is refused here,
+    /// except for a named one of [`with_own_rules`](Self::with_own_rules).
     ///
     /// With [`Launch::images`] the offer brings images. In the chosen launch it says whether the model
     /// sees any, also when this offer has none, because the session has to keep it.

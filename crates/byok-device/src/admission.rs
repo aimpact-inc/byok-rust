@@ -41,8 +41,9 @@ pub struct TaskAdmission {
 
 impl TaskAdmission {
     /// `env` is the environment of every agent. With `host_approves` the Host decides about each
-    /// use of a tool, and a runtime that cannot wait for it takes no task. `outbox` is the one of the
-    /// executions: what opens a sealed offer also seals the report.
+    /// use of a tool, and a runtime that cannot wait for it takes no task, except for those of
+    /// [`Runtimes::with_own_rules`]. `outbox` is the one of the executions: what opens a sealed offer
+    /// also seals the report.
     pub fn new(
         runtimes: Runtimes,
         env: BTreeMap<OsString, OsString>,
