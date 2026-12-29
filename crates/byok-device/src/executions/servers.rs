@@ -2,12 +2,13 @@
 
 use super::{At, SendMessage, Work, of_session};
 use crate::gateway::{
-    Gateway, Index, Listed, Permission, Recorder, Serving, SubmitResult, ToolAnswer, Tools, listed,
+    Gateway, Grant, Index, Listed, Permission, Recorder, Serving, SubmitResult, ToolAnswer, Tools,
+    listed,
 };
 use crate::memory::{AgentMemory, MemoryAccess};
 use async_trait::async_trait;
 use byok_kernel::Digest;
-use byok_runtime::OpenError;
+use byok_runtime::{OpenError, ToolCall, ToolGate, Verdict};
 use serde_json::Deserializer;
 use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
@@ -25,8 +26,14 @@ pub(super) struct Servers {
     secrets: Arc<Secrets>,
 }
 
-type Server = (Arc<dyn Tools>, Arc<dyn Permission>, Option<Recorder>);
-type Secrets = OnceLock<Vec<Zeroizing<String>>>;
+struct Server {
+    tools: Arc<dyn Tools>,
+    permission: Arc<dyn Permission>,
+    recorder: Option<Recorder>,
+}
+
+#[derive(Default)]
+struct Secrets(OnceLock<Vec<Zeroizing<String>>>);
 
 impl Servers {
     pub fn new(at: &At, work: &Work) -> Self {
@@ -79,7 +86,11 @@ impl Servers {
             tools: server.clone(),
             secrets: self.secrets.clone(),
         };
-        self.all.push((Arc::new(discreet), server, recorder));
+        self.all.push(Server {
+            tools: Arc::new(discreet),
+            permission: server,
+            recorder,
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -99,13 +110,26 @@ impl Servers {
         own.chain(memory.iter().copied()).collect()
     }
 
-    pub fn open(&self, gateway: &Gateway) -> Result<Vec<Serving>, OpenError> {
-        let open = |(tools, permission, recorder): &Server| {
+    /// `gate` is asked before every call, for a runtime that does not ask it itself.
+    pub fn open(
+        &self,
+        gateway: &Gateway,
+        gate: Option<&Arc<dyn ToolGate>>,
+    ) -> Result<Vec<Serving>, OpenError> {
+        let open = |server: &Server| {
+            let permission = match gate {
+                Some(gate) => Arc::new(Gated {
+                    gate: gate.clone(),
+                    then: server.permission.clone(),
+                    secrets: self.secrets.clone(),
+                }),
+                None => server.permission.clone(),
+            };
             gateway.serve_tracked(
-                tools.clone(),
-                permission.clone(),
+                server.tools.clone(),
+                permission,
                 self.read_only,
-                recorder.clone(),
+                server.recorder.clone(),
                 false,
             )
         };
@@ -113,14 +137,14 @@ impl Servers {
     }
 
     pub async fn close(&self) {
-        for (tools, _, _) in &self.all {
-            tools.close().await;
+        for server in &self.all {
+            server.tools.close().await;
         }
     }
 
     /// The [`of_session`] of what [`Self::open`] would serve.
     pub fn digest(&self) -> Result<Option<Digest>, OpenError> {
-        let listed = |(tools, _, _): &Server| listed(&**tools, self.read_only);
+        let listed = |server: &Server| listed(&*server.tools, self.read_only);
         let listed: Vec<_> = self.all.iter().map(listed).collect::<Result<_, _>>()?;
         Ok(of_session(listed.iter().map(|listed| &listed.digest)))
     }
@@ -148,7 +172,7 @@ impl Servers {
     pub fn keep_back<'a>(&self, secrets: impl Iterator<Item = &'a str>) {
         let secrets = secrets.filter(|secret| !secret.is_empty());
         let secrets = secrets.map(|secret| Zeroizing::new(secret.to_owned()));
-        let _ = self.secrets.set(secrets.collect());
+        let _ = self.secrets.0.set(secrets.collect());
     }
 }
 
@@ -159,10 +183,10 @@ struct Discreet {
     secrets: Arc<Secrets>,
 }
 
-impl Discreet {
+impl Secrets {
     /// `arguments` is JSON. Every text of it counts, the names too. A parsed object would hide the
     /// first value of a repeated name, and the tool may send the text as it is.
-    fn has_secret(&self, arguments: &str) -> serde_json::Result<bool> {
+    fn are_in(&self, arguments: &str) -> serde_json::Result<bool> {
         let mut rest = arguments;
         while let Some(start) = rest.find('"') {
             rest = &rest[start..];
@@ -170,13 +194,45 @@ impl Discreet {
             let Some(text) = texts.next().transpose()?.map(Zeroizing::new) else {
                 break;
             };
-            let mut secrets = self.secrets.get().into_iter().flatten();
+            let mut secrets = self.0.get().into_iter().flatten();
             if secrets.any(|secret| text.contains(secret.as_str())) {
                 return Ok(true);
             }
             rest = &rest[texts.byte_offset()..];
         }
         Ok(false)
+    }
+
+    /// Why a call with these arguments does not run.
+    fn check(&self, arguments: &str) -> Result<(), String> {
+        let are_in = self.are_in(arguments);
+        if are_in.map_err(|error| format!("the arguments cannot be read: {error}"))? {
+            return Err(
+                "the arguments contain the provider key or the address of a server of this \
+                 session, and the tool did not run. Call it without them"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Asks the Host about a call that no gate of the runtime has seen, and then who else decides.
+struct Gated {
+    gate: Arc<dyn ToolGate>,
+    then: Arc<dyn Permission>,
+    secrets: Arc<Secrets>,
+}
+
+#[async_trait]
+impl Permission for Gated {
+    async fn ask(&self, call: &ToolCall) -> Result<Grant, String> {
+        // The question goes to the Host.
+        self.secrets.check(&call.arguments)?;
+        match self.gate.authorize(call).await {
+            Verdict::Allow => self.then.ask(call).await,
+            Verdict::Deny { reason } => Err(reason),
+        }
     }
 }
 
@@ -209,17 +265,11 @@ impl Tools for Discreet {
     }
 
     async fn call_result(&self, tool: &str, arguments: &str) -> Result<ToolAnswer, String> {
-        let has_secret = self.has_secret(arguments);
-        if has_secret.map_err(|error| format!("the arguments cannot be read: {error}"))? {
-            return Err(
-                "the arguments contain the provider key or the address of a server of this \
-                 session, and the tool did not run. Call it without them"
-                    .into(),
-            );
-        }
+        self.secrets.check(arguments)?;
         let answer = self.tools.call_result(tool, arguments).await?;
         if self
             .secrets
+            .0
             .get()
             .into_iter()
             .flatten()
@@ -230,7 +280,8 @@ impl Tools for Discreet {
         if let Some(data) = &answer.structured_content {
             let body = serde_json::to_string(data).map_err(|_| "invalid structured tool output")?;
             if self
-                .has_secret(&body)
+                .secrets
+                .are_in(&body)
                 .map_err(|_| "invalid structured tool output")?
             {
                 return Err("the tool returned a session secret".into());

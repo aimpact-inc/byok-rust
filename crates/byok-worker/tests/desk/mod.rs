@@ -104,6 +104,7 @@ impl Admission for Admit {
             launch,
             prompt: prompt.into(),
             host_approves: false,
+            own_rules: false,
             time_limit: None,
             result: None,
             tools: None,

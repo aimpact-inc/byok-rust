@@ -217,7 +217,7 @@ impl Rig {
         let remote = self.tasks.remote[server].clone();
         let tools = Discreet {
             tools: remote.clone(),
-            secrets: Arc::new(Secrets::from(vec![Zeroizing::new(SECRET.to_owned())])),
+            secrets: Arc::new(Secrets(vec![Zeroizing::new(SECRET.to_owned())].into())),
         };
         self.gateway
             .serve_tracked(

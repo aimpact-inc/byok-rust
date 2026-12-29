@@ -49,7 +49,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 - Claude Code 用 `acceptEdits`，另外放行 `WebFetch` 和 `WebSearch`。它只读用户自己的设置（`--setting-sources=user`），不读工作目录里的 `.claude`、`.mcp.json` 和 `CLAUDE.md`。用户的 `allow`、`ask` 和 `deny` 规则仍然有效，`defaultMode` 不生效，要等 `oar` 支持沿用才能补上。它读不了工作目录以外的文件，所以在自己目录里跑的读者看不到 home 里的其他文件，记忆要用 `memory_recall` 读。
 - 内置 Pi 没有自己的配置，也没有沙箱，所以由 worker 拒绝：命令一条都不跑，`write` 和 `edit` 只写工作目录，也不写里面的 `.git` 和 `.agents`，见[内置 agent 的工具](#内置-agent-的工具)。已知的不同：它能写工作目录里的 `.codex`，Codex 把它设成只读；理由见 [ADR-0004](adr/0004-runtime-contract-and-worker.md)。
 
-用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`TaskAdmission::with_consent` 收下这个开关，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
+用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`Runtimes::with_consent` 收下这个开关，可以只对指定的 agent 打开，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
 
 **只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行；远端 MCP server 的 `readOnlyHint` 不可信（`Tools::trusts_read_only_hint` 返回 `false`），只读会话拿不到任何远端工具（[ADR-0013](adr/0013-plugin-package.md)）：
 

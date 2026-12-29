@@ -12,7 +12,7 @@ use byok_device::identity::{Identity, IdentityError, Secrets, StoredPairing, sto
 use byok_device::mailbox::{Connection, Halt};
 use byok_device::providers::Providers;
 use byok_device::restart::RestartNeeded;
-use byok_device::runtimes::{Candidate, Runtimes};
+use byok_device::runtimes::{Candidate, Consent, Runtimes};
 use byok_device::sealed::{MemberError, Membership};
 use byok_device::search::Search;
 use byok_device::tasks::{TaskOutbox, Tasks};
@@ -278,10 +278,11 @@ async fn begin(
     let env = environment::of_agents(std::env::vars_os());
     let workers = homes.workers(worker);
     let known = workers.runtimes(env.clone()).await.map_err(failed)?;
-    let candidates = candidates(known, allowed.agents)?;
+    let candidates = candidates(known, allowed.agents, allowed.without_asking)?;
     let names: Vec<_> = candidates.iter().map(|one| id(one).to_owned()).collect();
     let runtimes = Runtimes::new(candidates, providers)
         .with_search(search)
+        .with_consent(consent(allowed.without_asking))
         .with_device_accounts(&homes)
         .map_err(failed)?;
     let scan = runtimes
@@ -327,8 +328,7 @@ async fn begin(
     if allowed.without_asking {
         say("the agents work without asking you, as the config file says");
     }
-    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, blobs, outbox.clone())
-        .with_consent(watch::channel(allowed.without_asking).1);
+    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, blobs, outbox.clone());
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;
@@ -387,21 +387,40 @@ fn id(candidate: &Candidate) -> &str {
     candidate.runtime.descriptor().id.as_str()
 }
 
-/// The `known` runtimes, or those that `named` says, in its order.
+pub(crate) fn consent(without_asking: bool) -> watch::Receiver<Consent> {
+    let consent = if without_asking {
+        Consent::Everybody
+    } else {
+        Consent::Nobody
+    };
+    watch::channel(consent).1
+}
+
+/// The `known` runtimes, or those that `named` says, in its order. One that cannot ask is left out
+/// when the user has not let the agents work without asking.
 pub(crate) fn candidates(
     known: Vec<WorkerRuntime>,
     named: &[Agent],
+    without_asking: bool,
 ) -> Result<Vec<Candidate>, Failure> {
     let known = known.into_iter().map(|runtime| Candidate {
         runtime: Arc::new(runtime),
         executable: None,
     });
-    let known: Vec<_> = known.collect();
+    let may_run = |candidate: &Candidate| {
+        without_asking || !candidate.runtime.descriptor().only_without_asking
+    };
+    let (known, held): (Vec<_>, Vec<_>) = known.partition(may_run);
     if named.is_empty() {
         return Ok(known);
     }
     let of_name = |named: &Agent| {
         let Some(candidate) = known.iter().find(|candidate| id(candidate) == named.id) else {
+            if held.iter().any(|candidate| id(candidate) == named.id) {
+                let why = format!("the agent `{}` cannot ask before it acts", named.id);
+                return Err(Failure::new(Exit::Usage, why)
+                    .hint("Set `runWithoutAsking` in the config file, or leave the agent out"));
+            }
             let names: Vec<_> = known.iter().map(id).collect();
             let (name, names) = (&named.id, names.join(", "));
             let why = format!("byok knows no agent `{name}`, only {names}");

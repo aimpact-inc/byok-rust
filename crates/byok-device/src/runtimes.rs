@@ -12,9 +12,10 @@ use crate::search::{ResolvedSearch, Search, SearchError, SearchPoolTools, Search
 use crate::tasks::capabilities;
 use crate::workspaces::Place;
 use async_trait::async_trait;
+use byok_kernel::Executor;
 use byok_runtime::{
     Descriptor, Found, Launch, OpenError, Provider, Runtime, ToolCall, ToolGate, Unavailable,
-    UnavailableCause, Verdict, probe,
+    UnavailableCause, Verdict, WITHOUT_ASKING, probe,
 };
 use byok_wire::v9::common::{HarnessId, RuntimeUnavailableCause};
 use byok_wire::v9::conn::{
@@ -24,19 +25,39 @@ use byok_wire::v9::conn::{
 use byok_wire::v9::lifecycle::DeclineCode;
 use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget};
 use byok_wire::v9::{Checked, PayloadError, UniqueList};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout_at};
 
 /// How long a start waits for the agents. One that is slower is not in the hello of this start.
 const LOOK_WITHIN: Duration = Duration::from_secs(60);
+
+/// The agents that the user of this device lets work without asking, see [`Launch::without_asking`].
+/// Only the user may change it, so nothing that comes from the Host may reach it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Consent {
+    #[default]
+    Nobody,
+    Everybody,
+    Only(BTreeSet<Executor>),
+}
+
+impl Consent {
+    pub fn covers(&self, runtime: &Executor) -> bool {
+        match self {
+            Self::Nobody => false,
+            Self::Everybody => true,
+            Self::Only(runtimes) => runtimes.contains(runtime),
+        }
+    }
+}
 
 /// A runtime that the product offers on this device.
 #[derive(Clone)]
@@ -62,6 +83,8 @@ pub struct Runtimes {
     providers: Arc<Providers>,
     search: Option<Arc<Search>>,
     accounts: Option<Arc<Accounts>>,
+    consent: watch::Receiver<Consent>,
+    own_rules: BTreeSet<Executor>,
 }
 
 impl fmt::Debug for Runtimes {
@@ -75,6 +98,8 @@ impl fmt::Debug for Runtimes {
 pub struct Chosen {
     pub runtime: Arc<dyn Runtime>,
     pub launch: Launch,
+    /// See [`Work::own_rules`](crate::executions::Work::own_rules).
+    pub own_rules: bool,
 }
 
 impl fmt::Debug for Chosen {
@@ -82,6 +107,7 @@ impl fmt::Debug for Chosen {
         f.debug_struct("Chosen")
             .field("runtime", self.runtime.descriptor())
             .field("launch", &self.launch)
+            .field("own_rules", &self.own_rules)
             .finish()
     }
 }
@@ -149,6 +175,7 @@ impl Runtimes {
             .iter()
             .map(|candidate| {
                 let mut launch = launch.clone();
+                launch.without_asking = self.consents(&launch, candidate.runtime.descriptor());
                 let search_policy = search_policy.clone();
                 let (candidate, services) = (candidate.clone(), services.clone());
                 tokio::spawn(async move {
@@ -204,7 +231,30 @@ impl Runtimes {
             providers,
             search: None,
             accounts: None,
+            consent: watch::channel(Consent::Nobody).1,
+            own_rules: BTreeSet::new(),
         }
+    }
+
+    /// Every offer reads it again, and a task that runs keeps what it began with. Without this the
+    /// agents follow the configuration of their user.
+    pub fn with_consent(mut self, consent: watch::Receiver<Consent>) -> Self {
+        self.consent = consent;
+        self
+    }
+
+    /// The product of this device lets these agents decide about their own tools, under the rules of
+    /// their user, although the Host approves every call of the others. The Host still approves each
+    /// call of a tool that the device serves them. It holds only for an offer that names the agent:
+    /// one that leaves the choice to the device gets no agent that the Host cannot stop.
+    pub fn with_own_rules(mut self, runtimes: BTreeSet<Executor>) -> Self {
+        self.own_rules = runtimes;
+        self
+    }
+
+    /// See [`Launch::without_asking`]. An agent that only reads gets no consent.
+    pub(crate) fn consents(&self, launch: &Launch, descriptor: &Descriptor) -> bool {
+        !launch.read_only && self.consent.borrow().covers(&descriptor.id)
     }
 
     /// Attaches device-local BYOK web search configuration for search-capable runtimes.
@@ -379,8 +429,13 @@ impl Runtimes {
                 "the runtime supports neither native web search nor MCP search tools".into(),
             ));
         }
-        let chosen = candidate.probe(launch, host_approves).await;
+        let descriptor = candidate.runtime.descriptor();
+        launch.without_asking = self.consents(&launch, descriptor);
+        let own_rules =
+            host_approves && !descriptor.tool_gate && self.own_rules.contains(&descriptor.id);
+        let chosen = candidate.probe(launch, host_approves && !own_rules).await;
         let mut chosen = chosen.map_err(|error| Refusal::of(&error))?;
+        chosen.own_rules = own_rules;
         chosen.launch.images &= sees_images;
         Ok(chosen)
     }
@@ -399,6 +454,7 @@ impl Runtimes {
         };
         for candidate in &self.candidates {
             let mut candidate_launch = launch.clone();
+            candidate_launch.without_asking = self.consents(launch, candidate.runtime.descriptor());
             if candidate.runtime.descriptor().search {
                 match &search {
                     Some(Ok(Some(resolved))) => {
@@ -579,6 +635,7 @@ impl Candidate {
         Ok(Chosen {
             runtime: self.runtime.clone(),
             launch,
+            own_rules: false,
         })
     }
 }
@@ -643,6 +700,11 @@ impl Refusal {
             OpenError::Missing(what) if what == "subscription" => Self {
                 reason: "the agent does not use a subscription of its user".into(),
                 code: Some(DeclineCode::InvalidRequest),
+                ..unable
+            },
+            OpenError::Missing(what) if what == WITHOUT_ASKING => Self {
+                reason: "the user of the device has not let this agent work without asking".into(),
+                code: Some(DeclineCode::ToolAuthorizationUnsupported),
                 ..unable
             },
             OpenError::Unsupported(what) if what == "tool_gate" => Self {

@@ -99,6 +99,9 @@ pub struct Work {
     pub prompt: String,
     /// Every tool call waits for the Host. This replaces [`Launch::tool_gate`].
     pub host_approves: bool,
+    /// With `host_approves`, the runtime still decides about its own tools, under the rules of its
+    /// user, and gets no gate. The Host approves the calls of [`Self::tools`].
+    pub own_rules: bool,
     /// `None` when the model sees no images.
     pub images: Option<Images>,
     /// The execution fails when it is not over this long after its start.
@@ -139,6 +142,7 @@ impl fmt::Debug for Work {
         f.debug_struct("Work")
             .field("runtime", self.runtime.descriptor())
             .field("host_approves", &self.host_approves)
+            .field("own_rules", &self.own_rules)
             .finish_non_exhaustive()
     }
 }
@@ -750,6 +754,7 @@ impl Shared {
     async fn serve(
         &self,
         servers: &Servers,
+        of_served: Option<Arc<dyn ToolGate>>,
         key: Option<&ProviderKey>,
         search_keys: &SearchKeys,
     ) -> Result<Vec<Serving>, OpenError> {
@@ -759,7 +764,7 @@ impl Shared {
         let open = || Gateway::open_in(&self.homes, Limits::default());
         let gateway = self.gateway.get_or_try_init(open).await;
         let gateway = gateway.map_err(|error| OpenError::Failed(error.to_string()))?;
-        let servings = servers.open(gateway)?;
+        let servings = servers.open(gateway, of_served.as_ref())?;
         let key = key.map(ProviderKey::expose);
         let addresses = servings.iter().map(Serving::secret);
         servers.keep_back(
@@ -1413,6 +1418,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         mut launch,
         prompt,
         host_approves,
+        own_rules,
         images,
         time_limit: _,
         result: _,
@@ -1432,7 +1438,10 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         .map(|provider| provider.context_tokens);
     let began = Instant::now();
     let usage_per_request = runtime.descriptor().usage_per_request;
-    if host_approves {
+    let mut of_served = None;
+    if host_approves && own_rules {
+        of_served = Some(Arc::new(Served(gate)) as Arc<dyn ToolGate>);
+    } else if host_approves {
         launch.tool_gate = Some(gate);
     }
     let files = async {
@@ -1471,7 +1480,12 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
     };
     let opened = match at
         .shared
-        .serve(&servers, launch.provider_key.as_ref(), &launch.search_keys)
+        .serve(
+            &servers,
+            of_served,
+            launch.provider_key.as_ref(),
+            &launch.search_keys,
+        )
         .await
     {
         Ok(served) => {
@@ -1985,6 +1999,23 @@ impl Tools {
 impl ToolGate for Tools {
     async fn authorize(&self, call: &ToolCall) -> Verdict {
         self.request(call, Caller::Runtime).await
+    }
+}
+
+/// Asks about the tools that the device serves when the runtime has no gate. A question that nobody
+/// waits for any more goes away.
+#[derive(Debug)]
+struct Served(Arc<Tools>);
+
+#[async_trait]
+impl ToolGate for Served {
+    async fn authorize(&self, call: &ToolCall) -> Verdict {
+        let caller = if self.0.own.contains(&&*call.name) {
+            Caller::Runtime
+        } else {
+            Caller::ProductMcp
+        };
+        self.0.request(call, caller).await
     }
 }
 

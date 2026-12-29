@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{Capabilities, KeyChange, Providers};
-use byok_device::runtimes::{Candidate, Chosen, Refusal, Runtimes};
+use byok_device::runtimes::{Candidate, Chosen, Consent, Refusal, Runtimes};
 use byok_kernel::Executor;
 use byok_platform::key_store::KeyStoreError;
 use byok_runtime::testing::ScriptedRuntime;
@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
+use tokio::sync::watch;
 
 const MARKER: &str = "sk-marker-91ad";
 /// The probe of an agent with this model has no end.
@@ -209,6 +210,11 @@ fn of(id: &str, selection: HarnessSelection) -> HarnessTarget {
         service_tier_fallback: None,
         account: None,
     }
+}
+
+fn device_default(id: &str) -> ExecutionTarget {
+    let target = of(id, HarnessSelection::DeviceDefault {});
+    ExecutionTarget::Harness(Checked::new(target).unwrap())
 }
 
 fn model(name: &str) -> ModelId {
@@ -411,6 +417,72 @@ async fn an_option_that_the_runtime_would_ignore_is_refused() {
     };
     let refused = runtimes.choose(&target, read_only, false).await;
     assert_eq!(why(refused), lasting("coordinator_unsupported"));
+}
+
+/// The product lets `cli` decide about its own tools, and the offer has to name it.
+#[tokio::test]
+async fn an_agent_with_rules_of_its_own_is_only_chosen_by_name() {
+    let device = Device::new();
+    let own = [Executor::new("cli").unwrap()];
+    let runtimes = device
+        .runtimes(vec![cli("cli", None), cli("other", None)])
+        .with_own_rules(own.into());
+    let choose = async |target, host_approves| {
+        let chosen = runtimes.choose(&target, launch(), host_approves).await;
+        chosen.map(|chosen| (chosen.own_rules, chosen.launch.tool_gate.is_some()))
+    };
+    let refused = || lasting("tool_authorization_unsupported");
+    assert_eq!(choose(device_default("cli"), true).await, Ok((true, false)));
+    assert_eq!(
+        choose(device_default("cli"), false).await,
+        Ok((false, false))
+    );
+    let other = choose(device_default("other"), true).await.unwrap_err();
+    assert_eq!(why(Err(other)), refused());
+    let auto = choose(ExecutionTarget::Auto, true).await.unwrap_err();
+    assert_eq!(auto.code.unwrap().as_str(), "offer_capability_missing");
+}
+
+/// Without the consent of the user for this very agent it takes no task and is not offered.
+#[tokio::test]
+async fn an_agent_that_cannot_ask_runs_only_with_consent() {
+    let device = Device::new();
+    let descriptor = Descriptor {
+        only_without_asking: true,
+        read_only: true,
+        ..cli("cli", None).runtime.descriptor().clone()
+    };
+    let agent = Candidate {
+        runtime: Arc::new(Agent {
+            descriptor,
+            lacks: None,
+        }),
+        executable: None,
+    };
+    let (consent, consented) = watch::channel(Consent::Nobody);
+    let runtimes = device.runtimes(vec![agent]).with_consent(consented);
+    let only = |id: &str| Consent::Only([Executor::new(id).unwrap()].into());
+    let target = device_default("cli");
+    for (given, may_run) in [
+        (Consent::Nobody, false),
+        (only("other"), false),
+        (only("cli"), true),
+        (Consent::Everybody, true),
+    ] {
+        consent.send_replace(given);
+        let chosen = runtimes.choose(&target, launch(), false).await;
+        if may_run {
+            assert!(chosen.unwrap().launch.without_asking);
+        } else {
+            assert_eq!(why(chosen), lasting("tool_authorization_unsupported"));
+        }
+        let read_only = Launch {
+            read_only: true,
+            ..launch()
+        };
+        let refused = runtimes.choose(&target, read_only, false).await;
+        assert_eq!(why(refused), lasting("tool_authorization_unsupported"));
+    }
 }
 
 fn unavailable(cause: UnavailableCause) -> Option<OpenError> {
