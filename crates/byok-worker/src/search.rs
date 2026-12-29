@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use byok_runtime::{
     SearchChannelKind, SearchCitation, SearchProvenance, SearchQuery, SearchResponse,
 };
-use oar::{EventBody, Input, ProbeOptions, ResponseBody, SessionOptions};
+use oar::{ProbeOptions, PromptRun, SessionOptions, TurnOutcome};
 use reqwest::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::redirect::Policy;
@@ -910,33 +910,24 @@ impl CliFallback for OarCodexFallback {
             query.query
         );
         let result = timeout(deadline, async {
-            let mut records = session
-                .raw_events(Some(&session.start()))
-                .map_err(|_| err("codex_cli_stream_failed"))?;
-            session
-                .prompt(Input::new(&prompt))
+            let run = session
+                .prompt_and_wait(prompt)
                 .await
                 .map_err(|_| err("codex_cli_prompt_failed"))?;
-            let mut text = String::new();
-            let mut done = false;
-            while let Some(record) = records.recv().await {
-                for event in record.events() {
-                    if let EventBody::TextDelta { text: delta, .. } = event {
-                        if text.len() < MAX_RESPONSE_BYTES {
-                            text.push_str(delta);
-                        }
-                    } else if matches!(event, EventBody::TurnEnded { .. }) {
-                        done = true;
-                    }
-                }
-                if done || matches!(record.response(), Some(ResponseBody::Exited { .. })) {
-                    break;
-                }
-            }
+            let PromptRun::Ended {
+                outcome: TurnOutcome::Completed { .. },
+                text_parts,
+                ..
+            } = run
+            else {
+                return Err(err("codex_cli_turn_failed"));
+            };
+            // Codex may first say in messages of their own what it is about to do.
+            let text = text_parts.last().map_or("", |part| &part.text);
             let secret = read_codex_auth(codex_home)
                 .map(|auth| auth.access_token)
                 .unwrap_or_else(|_| Zeroizing::new(String::new()));
-            parse_cli_answer(&text, query, secret.as_str())
+            parse_cli_answer(text, query, secret.as_str())
                 .map_err(SearchDelegateError::UpstreamError)
         })
         .await;
@@ -1540,6 +1531,113 @@ mod tests {
                 Err("codex_cli_shape_mismatch")
             );
         }
+    }
+
+    /// Answers as Codex 0.180.0 did to a search with the domains `docs.rs` and `tokio.rs`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_answer_of_the_cli_is_its_last_message() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const ANSWER: &str = r#"{
+  "summary": "Tokio is an asynchronous Rust runtime.",
+  "results": [
+    {
+      "url": "https://docs.rs/tokio/latest/tokio/runtime/index.html",
+      "title": "tokio::runtime - Rust",
+      "snippet": "Official runtime module documentation covering scheduler selection."
+    },
+    {
+      "url": "https://tokio.rs/tokio/topics/bridging",
+      "title": "Bridging with sync code | Tokio - An asynchronous Rust runtime",
+      "snippet": "Official guide to integrating asynchronous Tokio operations."
+    }
+  ]
+}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let codex = dir.path().join("codex");
+        let script = r#"#!/bin/sh
+case "$*" in
+--version) echo 'codex-cli 0.180.0'; exit ;;
+'app-server --help') echo 'Usage: codex app-server'; exit ;;
+esac
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -E 's/^.*"id":([0-9]+).*$/\1/')
+    case "$line" in
+    *'"method":"initialize"'*) echo "{\"id\":$id,\"result\":{}}" ;;
+    *'"method":"thread/start"'*)
+        echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"thread\"},\"model\":\"test\"}}" ;;
+    *'"method":"turn/start"'*)
+        echo "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"turn\"}}}"
+        cat "${0%/*}/turn" ;;
+    esac
+done
+"#;
+        std::fs::write(&codex, script).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let message = |id: &str, phase: &str, text: &str| {
+            let item = |text: &str| json!({"type": "agentMessage", "id": id, "text": text, "phase": phase});
+            [
+                ("item/started", json!({"item": item("")})),
+                (
+                    "item/agentMessage/delta",
+                    json!({"itemId": id, "delta": text}),
+                ),
+                ("item/completed", json!({"item": item(text)})),
+            ]
+        };
+        let announcement = message(
+            "msg_1",
+            "commentary",
+            "I’ll search for Tokio’s official runtime documentation and check the links.",
+        );
+        let search = async |status: &str| {
+            let started = json!({"turn": {"id": "turn", "status": "inProgress", "items": []}});
+            let ended = json!({"turn": {"id": "turn", "status": status, "items": []}});
+            let frames = [("turn/started", started)]
+                .into_iter()
+                .chain(announcement.clone())
+                .chain(message("msg_2", "final_answer", ANSWER))
+                .chain([("turn/completed", ended)])
+                .map(|(method, mut params)| {
+                    params["threadId"] = json!("thread");
+                    params["turnId"] = json!("turn");
+                    format!("{}\n", json!({"method": method, "params": params}))
+                });
+            std::fs::write(dir.path().join("turn"), frames.collect::<String>()).unwrap();
+            let query = SearchQuery {
+                allowed_domains: vec!["docs.rs".into(), "tokio.rs".into()],
+                ..cli_query()
+            };
+            OarCodexFallback
+                .search(
+                    dir.path(),
+                    dir.path(),
+                    Some(&codex),
+                    &query,
+                    CLI_FALLBACK_TIMEOUT,
+                )
+                .await
+        };
+
+        let response = search("completed").await.unwrap();
+        assert_eq!(
+            response.summary.as_deref(),
+            Some("Tokio is an asynchronous Rust runtime.")
+        );
+        let citations = response.provenance.citations.iter();
+        assert_eq!(
+            citations.map(|citation| &*citation.url).collect::<Vec<_>>(),
+            [
+                "https://docs.rs/tokio/latest/tokio/runtime/index.html",
+                "https://tokio.rs/tokio/topics/bridging",
+            ]
+        );
+        assert_eq!(
+            search("failed").await,
+            Err(SearchDelegateError::Unavailable("codex_cli_turn_failed"))
+        );
     }
 
     #[test]
