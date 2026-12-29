@@ -163,6 +163,13 @@ async fn a_dead_connection_is_left_and_a_lost_session_begins_again() {
     line.say(json!({"op": 9, "d": false})).await;
     let mut line = world.line(HOUR).await;
     assert_eq!(line.hears().await.unwrap()["op"], 2);
+
+    // The session timed out, which Discord says with this code.
+    line.say(world.ready()).await;
+    world.open();
+    line.close(4009).await;
+    let mut line = world.line(HOUR).await;
+    assert_eq!(line.hears().await.unwrap()["op"], 2);
     listener.abort();
 }
 

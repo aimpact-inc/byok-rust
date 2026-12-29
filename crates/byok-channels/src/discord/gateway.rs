@@ -26,8 +26,9 @@ const HELLO_IN: Duration = Duration::from_secs(60);
 const READY_IN: Duration = Duration::from_secs(30);
 /// Discord takes one new session in this time.
 const BETWEEN_SESSIONS: Duration = Duration::from_secs(5);
-/// About two minutes. Discord forgets a session after a few.
-const MAX_UNOPENED: u32 = 7;
+/// Connections in a row that brought no event, for about two minutes. Discord forgets a session
+/// after a few.
+const MAX_FAILURES: u32 = 7;
 /// 1000 and 1001 would end the session.
 const RESUME_LATER: u16 = 4200;
 
@@ -71,7 +72,7 @@ pub(super) async fn listen(bot: &Inner, hear: &(dyn Fn(&Value) + Sync)) -> Stopp
     let mut session = None;
     let mut backoff = Backoff::default();
     let mut identified: Option<Instant> = None;
-    let mut unopened = 0;
+    let mut failures = 0;
     loop {
         let url = match &session {
             Some(Session { url, .. }) => Some(url.clone()),
@@ -89,29 +90,25 @@ pub(super) async fn listen(bot: &Inner, hear: &(dyn Fn(&Value) + Sync)) -> Stopp
             Some(url) => timeout(OPEN_IN, open(bot, url)).await.ok().flatten(),
             None => None,
         };
+        let mut is_live = false;
         if let Some(socket) = socket {
-            unopened = 0;
             if session.is_none() {
                 identified = Some(Instant::now());
             }
-            let was = session.as_ref().map(|session| session.seq);
-            match talk(bot, socket, &mut session, hear).await {
+            match talk(bot, socket, &mut session, &mut is_live, hear).await {
                 Next::Stop(stopped) => return stopped,
                 Next::Fresh => session = None,
                 Next::Resume => {}
             }
-            // It brought something, so this is not one failure after the other.
-            if session
-                .as_ref()
-                .is_some_and(|it| was.is_none_or(|was| it.seq > was))
-            {
-                backoff.reset();
-            }
+        }
+        if is_live {
+            failures = 0;
+            backoff.reset();
         } else {
             // A computer that wakes up has no network for a moment, and the session still knows
-            // what was missed. But its address can also be gone.
-            unopened += 1;
-            if unopened == MAX_UNOPENED {
+            // what was missed. But Discord can also refuse it for good.
+            failures += 1;
+            if failures >= MAX_FAILURES {
                 session = None;
             }
         }
@@ -217,7 +214,7 @@ fn closed(code: Option<u16>) -> Next {
     match code {
         Some(4004) => Next::Stop(Stopped::Unauthorized),
         Some(code @ 4010..=4014) => Next::Stop(Stopped::Closed(code)),
-        Some(1000 | 4003 | 4005 | 4007 | 4008) => Next::Fresh,
+        Some(1000 | 4003 | 4005 | 4007..=4009) => Next::Fresh,
         Some(_) | None => Next::Resume,
     }
 }
@@ -226,6 +223,7 @@ async fn talk(
     bot: &Inner,
     mut socket: Socket,
     session: &mut Option<Session>,
+    is_live: &mut bool,
     hear: &(dyn Fn(&Value) + Sync),
 ) -> Next {
     let every = match timeout(HELLO_IN, next(&mut socket)).await {
@@ -285,6 +283,7 @@ async fn talk(
         match op {
             DISPATCH => {
                 ready_by = None;
+                *is_live = true;
                 match t.as_deref() {
                     Some("READY") => {
                         let text = |name: &str| d[name].as_str().map(str::to_owned);
