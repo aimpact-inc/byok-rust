@@ -364,6 +364,39 @@ impl Files {
     }
 }
 
+/// The files that an agent with tools of its own may change when nobody is asked. They are those of
+/// the built-in agent.
+pub(crate) struct Workspace {
+    files: Files,
+    real: PathBuf,
+}
+
+impl Workspace {
+    pub(crate) fn new(cwd: &Path) -> io::Result<Self> {
+        let cwd = std::path::absolute(cwd)?;
+        let root = FileRoot {
+            path: cwd.clone(),
+            writable: true,
+        };
+        Ok(Self {
+            real: cwd.canonicalize()?,
+            files: Files::new(cwd, &BTreeMap::new(), Some((By::User, &[root])))?,
+        })
+    }
+
+    pub(crate) fn may_change(&self, given: &str) -> bool {
+        let Ok(path) = self.files.resolve(given) else {
+            return false;
+        };
+        // The agent opens the path itself and would follow a link.
+        let existing = path
+            .ancestors()
+            .find(|path| path.symlink_metadata().is_ok());
+        let real = existing.and_then(|path| path.canonicalize().ok());
+        real.is_some_and(|real| real.starts_with(&self.real)) && self.files.target(&path).is_ok()
+    }
+}
+
 impl Limit {
     /// The deepest root above the path decides.
     fn target(

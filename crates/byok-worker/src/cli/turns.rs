@@ -49,6 +49,8 @@ struct State {
     used: TokenTotals,
     /// The names of the calls whose input is not known yet.
     calls: BTreeMap<String, String>,
+    /// The tool that the agent did not get, which can be the end of its turn.
+    refused: Option<String>,
     closing: bool,
 }
 
@@ -91,6 +93,7 @@ impl Turns {
             end: None,
             used: TokenTotals::default(),
             calls: BTreeMap::new(),
+            refused: None,
             closing: false,
         };
         let turns = Self {
@@ -117,7 +120,21 @@ impl Turns {
         }
         state.inputs.insert(input.into(), false);
         state.now.prompt += 1;
+        state.refused = None;
         Ok(())
+    }
+
+    /// Nobody has allowed the agent to use the tool.
+    pub(super) fn refuse(&self, tool: &str) {
+        self.state().refused = Some(tool.into());
+    }
+
+    /// The agent works on the input, unless that has already ended.
+    pub(super) fn start(&self, input: &str) {
+        if let Some(started) = self.state().inputs.get_mut(input) {
+            *started = true;
+            self.changed.notify_waiters();
+        }
     }
 
     async fn wait<T>(&self, mut ready: impl FnMut(&mut State) -> Option<T>) -> T {
@@ -367,9 +384,13 @@ impl Turns {
                 }
                 state.now.turn += 1;
                 self.changed.notify_waiters();
+                let refused = state.refused.take();
                 state.note(match outcome {
                     TurnOutcome::Completed { .. } => TurnEnd::Completed,
-                    TurnOutcome::Aborted => TurnEnd::Interrupted,
+                    TurnOutcome::Aborted => refused.map_or(TurnEnd::Interrupted, |tool| {
+                        let reason = format!("nobody has allowed the agent to use `{tool}`");
+                        failed(reason, FailureClass::Unknown)
+                    }),
                     TurnOutcome::Failed {
                         reason,
                         failure,
