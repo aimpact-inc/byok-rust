@@ -1,6 +1,6 @@
 # ADR-0025 分层记忆单一权威、无向量检索索引与安全 Sleep 整理
 
-状态：已批准（owner，2026-12-26），代码已合入。检索（§3.2、§3.4）已接入 `memory_recall`，夜间整理只读记忆并保存报告（§3.6，owner 于 2026-12-28 批准）。来源核验、确认、去重、结构化计划、应用和回滚（§3.3、§3.5、§3.6）尚未接入运行时。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`。
+状态：已批准（owner，2026-12-26）。检索（§3.2、§3.4）已接入 `memory_recall`；夜间整理默认关闭且回合本身仍只读记忆并保存报告（§3.6，owner 于 2026-12-28 批准）。结构化整理编译（`byok_bot_collaboration::dream::compile_consolidation_plan`）、设备侧批量应用（`HomeLease::memory_backups()`、`MemoryBackupStore::apply_consolidation`）与 CAS 回滚（`rollback_snapshot`）已在库契约和跨 crate 端到端测试中接通（§3.3、§3.5、§3.6）。模型回复的结构化提议解析、产品确认界面以及夜间回合自动调用应用路径仍未接入，手动 `memory_save` 维持现有行为。对应 [ADR-0020](0020-chief-outbox-routing-and-memory.md) 的工作包 `P8`。
 
 遵守 [docs/spec.md](../spec.md) `I1–I12`、[architecture.toml](../../architecture.toml) 依赖方向与 [ADR-0008](0008-bot-collaboration-crate.md)、[ADR-0012](0012-placement-of-remaining-features.md)、[ADR-0020](0020-chief-outbox-routing-and-memory.md)、[ADR-0021](0021-unified-outbox-and-working-state.md)。
 
@@ -99,7 +99,7 @@ pub enum VerifiedOrigin {
 
 自动提炼的候选能否写入项目级或 `Global` 记忆，由 `rules::memory::can_promote` 判定。出处核验通过只得到 `NeedsConfirmation`。`PromotionConfirmation` 绑定确认人、分区、条目原文和当时展示的来源锚点（线程、回合、消息和引文位置），任何一项变了都要重新确认，同样的话出现在另一条消息里也不例外。`ThreadLocal` 不是长期记忆，不能写入。
 
-`can_promote` 只是判定，目前没有运行时调用方，也不拦截 `memory_save`。在写入路径接上它之前，不能声称未经确认的候选不会落库。
+`compile_consolidation_plan` 已在整理编译路径调用 `can_promote` 拦截未经确认或来源不符的蒸馏候选（`NeedsConfirmation` 进入 `pending_confirmations`，`UnverifiedCandidate` 进入 `blocked_candidates`，二者均为零写入）。普通 `ReadWrite` 回合的手动 `memory_save` 不受影响，仍可直接写入；模型回复到结构化提议的解析和产品确认界面仍由产品接入。
 
 ### 3.4 `(tenant, bot_id, scope)` 严格分区隔离
 
@@ -140,7 +140,7 @@ pub enum MemoryScope {
 
 ### 3.6 基于既有 `dream.rs` 的渐进演进、预览与回滚
 
-**现在的做法（owner，2026-12-28）。** 整理回合只能读记忆：offer 固定是 `AgentMemory::Read`，设备不给它 `memory_save`。它的回复是一份报告，存进这一晚的行，由 `DreamRecord::report` 读出，没有人应用。所以在第 3、4 条接上之前，夜里不整理任何内容，逐字节相同的重复项也不合并。第 2 条的规则约束的是报告里提议什么。
+**现在的做法（owner，2026-12-28；#418 库契约已接通）。** 整理回合本身仍只能读记忆：offer 固定是 `AgentMemory::Read`，设备不给它 `memory_save`。它的回复存进这一晚的行，由 `DreamRecord::report` 读出（`Attention::L0` / `DeliveryPolicy::RecordOnly`，静默记录）。结构化编译、预检、快照应用和 CAS 回滚已由 `compile_consolidation_plan`（`byok-bot-collaboration`）与 `HomeLease::memory_backups()`、`MemoryBackupStore::apply_consolidation`、`rollback_snapshot`（`byok-device`）接通，并由跨 crate 端到端测试验证。模型输出到结构化候选的解析、产品确认界面、以及由运行时自动将夜间报告交给 `compile_consolidation_plan` / `apply_consolidation` 尚未接入，所以在这些接通前，打开夜间整理的 Bot 不会自动修改设备记忆文件。第 2 条的规则约束的是报告里提议什么。
 
 先观察既有 PR #299 与 `crates/byok-bot-collaboration/src/dream.rs` 的实际使用效果，在此基础上做增量强化，不推翻重来：
 
@@ -163,8 +163,8 @@ pub enum MemoryScope {
 
 | 模块 | 职责 |
 | --- | --- |
-| `byok-device` | `MEMORY.md` / `notes/*` 唯一文件权威（`memory.rs`、`8 KiB` 常驻上限）；可重建词法/CJK 双字检索索引（缓存目录与 `notes/` 分离）；本地整理快照与 CAS 回滚 |
-| `byok-bot-collaboration`（`wasm = true`） | `MemoryOriginAnchor` 与 `VerifiedOrigin` 来源核验纯规则（识别真实 `Source::Owner` 与非引用段）；`MemoryScope` 分区与逐字节精确去重规则；既有 `dream.rs` / `rules/dream.rs` 收紧提示与 `ConsolidationPlan` 契约 |
+| `byok-device` | `MEMORY.md` / `notes/*` 唯一文件权威（`memory.rs`、`8 KiB` 常驻上限）；可重建词法/CJK 双字检索索引（缓存目录与 `notes/` 分离）；`list_memory_files`、`memory_revision`、`HomeLease::memory_backups()`（仅 `Writer` 租约，位于 `state/<agentId>/memory-backups`）、`apply_consolidation`（全量预检、先写后删、原子快照、中途停写）、`inspect_progress` 与 `rollback_snapshot` CAS 回滚 |
+| `byok-bot-collaboration`（`wasm = true`） | `MemoryOriginAnchor` 与 `VerifiedOrigin` 来源核验纯规则（识别真实 `Source::Owner` 与非引用段）；`MemoryScope` 分区与逐字节精确去重规则；既有 `dream.rs` / `rules/dream.rs` 收紧提示、`ConsolidationPlan` 契约与 `compile_consolidation_plan` 纯编译（门控 `can_promote` 与逐字 `CompactResident`） |
 | `byok-kernel` / `byok-store` / `byok-host` | 不变；不把设备文件记忆复制进 Host DB。例外是整理报告里引用的原文（§3.6）：它是那一晚的记录，不能当记忆编辑，也不会同步回设备 |
 
 ## 5. 测试要求

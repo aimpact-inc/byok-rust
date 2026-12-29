@@ -8,14 +8,15 @@
 
 use super::memory::{
     DedupDecision, MOST_RESIDENT_BYTES, MemoryEntryRef, MemoryOriginAnchor, MemoryPartition,
-    MemoryScope, ReviewCandidate, ReviewCandidateKind, VerifiedOrigin, can_auto_merge,
-    exact_dedup_key, normalized_comparison_key, sha256_bytes,
+    MemoryScope, PromotionConfirmation, PromotionDecision, ReviewCandidate, ReviewCandidateKind,
+    VerifiedOrigin, can_auto_merge, can_promote, exact_dedup_key, normalized_comparison_key,
+    sha256_bytes,
 };
-use super::{Bot, Refusal, Standing};
-use crate::{BotId, TurnId};
+use super::{Bot, Refusal, Standing, Turn};
+use crate::{BotId, PersonId, TurnId};
 use byok_host::schedule::{Fields, Schedule, Unfit};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Default local hour for nightly memory consolidation (03:00).
@@ -748,6 +749,52 @@ pub fn plan_rollback(
     RollbackOutcome { restore, conflicts }
 }
 
+/// One ordered file write produced by [`compile_consolidation_plan`].
+///
+/// Non-empty `content` writes or updates `path`; an empty string deletes a duplicate file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedMemoryWrite {
+    pub path: String,
+    pub expected_revision: String,
+    pub content: String,
+}
+
+/// One distilled or reworded memory entry candidate gated by [`can_promote`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DistilledMemoryCandidate {
+    pub partition: MemoryPartition,
+    pub path: String,
+    pub expected_revision: String,
+    pub content: String,
+    pub anchor: Option<MemoryOriginAnchor>,
+    pub turn: Turn,
+    pub confirmation: Option<PromotionConfirmation>,
+}
+
+/// Proposed move of verbatim lines from `MEMORY.md` into a detail note under `notes/`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerbatimResidentCompaction {
+    pub expected_resident_revision: String,
+    pub before_resident: String,
+    pub after_resident: String,
+    pub target_path: String,
+    pub expected_target_revision: String,
+    pub before_target: String,
+    pub after_target: String,
+}
+
+/// Dry-run preview paired with the ordered writes that passed all safety gates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledConsolidation {
+    pub plan: ConsolidationPlan,
+    pub writes: Vec<PlannedMemoryWrite>,
+    pub pending_confirmations: Vec<DistilledMemoryCandidate>,
+}
+
 /// Builds a dry-run [`ConsolidationPlan`] scoped strictly to `partition`.
 ///
 /// Only UTF-8 byte-identical entries within the same `(tenant, bot_id, scope)` and without
@@ -760,8 +807,25 @@ pub fn build_consolidation_plan(
     entries: &[MemoryEntryRef],
     resident: Option<(&str, &str)>,
 ) -> ConsolidationPlan {
+    build_consolidation_parts(night, partition, entries, resident).0
+}
+
+fn build_consolidation_parts(
+    night: Night,
+    partition: &MemoryPartition,
+    entries: &[MemoryEntryRef],
+    resident: Option<(&str, &str)>,
+) -> (
+    ConsolidationPlan,
+    BTreeSet<String>,
+    Vec<PlannedMemoryWrite>,
+    Vec<PlannedMemoryWrite>,
+) {
     let mut ops = Vec::new();
     let mut blocked_candidates = Vec::new();
+    let mut claimed_paths = BTreeSet::new();
+    let mut retain_writes = Vec::new();
+    let mut delete_writes = Vec::new();
     let mut groups: BTreeMap<String, Vec<&MemoryEntryRef>> = BTreeMap::new();
     let mut near_groups: BTreeMap<String, Vec<&MemoryEntryRef>> = BTreeMap::new();
 
@@ -823,11 +887,37 @@ pub fn build_consolidation_plan(
             });
             continue;
         }
+        let mut group_paths = BTreeSet::new();
+        let mut collides = rep.path.trim().is_empty()
+            || !group_paths.insert(rep.path.as_str())
+            || claimed_paths.contains(rep.path.as_str());
+        for dup in &mergeable {
+            if dup.path.trim().is_empty()
+                || !group_paths.insert(dup.path.as_str())
+                || claimed_paths.contains(dup.path.as_str())
+            {
+                collides = true;
+            }
+        }
+        if collides {
+            blocked_candidates.push(ReviewCandidate {
+                kind: ReviewCandidateKind::PossibleConflict,
+                entry_revisions: group.iter().map(|entry| entry.revision.clone()).collect(),
+                reason: "exact-merge group contains duplicate or empty target paths".into(),
+            });
+            continue;
+        }
         let anchors: Vec<MemoryOriginAnchor> = group
             .iter()
             .filter_map(|entry| entry.anchor.clone())
             .collect();
         let after_sha256 = sha256_bytes(rep.text.as_bytes());
+        claimed_paths.insert(rep.path.clone());
+        retain_writes.push(PlannedMemoryWrite {
+            path: rep.path.clone(),
+            expected_revision: rep.revision.clone(),
+            content: rep.text.clone(),
+        });
         for dup in mergeable {
             ops.push(ConsolidationOp {
                 path: dup.path.clone(),
@@ -837,6 +927,12 @@ pub fn build_consolidation_plan(
                 after_sha256,
                 diff_summary: format!("merge exact duplicate in {} into {}", dup.path, rep.path),
                 anchors: anchors.clone(),
+            });
+            claimed_paths.insert(dup.path.clone());
+            delete_writes.push(PlannedMemoryWrite {
+                path: dup.path.clone(),
+                expected_revision: dup.revision.clone(),
+                content: String::new(),
             });
         }
     }
@@ -870,12 +966,242 @@ pub fn build_consolidation_plan(
         });
     }
 
-    ConsolidationPlan {
-        night,
-        scope: partition.scope.clone(),
-        ops,
-        blocked_candidates,
+    (
+        ConsolidationPlan {
+            night,
+            scope: partition.scope.clone(),
+            ops,
+            blocked_candidates,
+        },
+        claimed_paths,
+        retain_writes,
+        delete_writes,
+    )
+}
+
+/// Compiles a dry-run [`ConsolidationPlan`] together with ordered, gate-checked file writes.
+///
+/// Write ordering always emits retained/updated content before duplicate deletions:
+/// 1. `MergeExact` representative retains (only within `partition`, byte-exact, non-conflicting);
+/// 2. [`DistilledMemoryCandidate`] entries approved by [`can_promote`] (`Confirmed`);
+/// 3. [`VerbatimResidentCompaction`] writes (`target_path` first, then `MEMORY.md`) when every
+///    non-blank output line already exists verbatim in the pre-compaction files and
+///    `after_resident` stays within [`MOST_RESIDENT_BYTES`];
+/// 4. `MergeExact` duplicate removals (`content: ""`).
+///
+/// Unconfirmed, cross-partition, unverified, rewritten, oversized, or path-colliding items never
+/// enter `writes`.
+pub fn compile_consolidation_plan(
+    night: Night,
+    partition: &MemoryPartition,
+    owner: &PersonId,
+    entries: &[MemoryEntryRef],
+    distilled: &[DistilledMemoryCandidate],
+    compaction: Option<&VerbatimResidentCompaction>,
+) -> CompiledConsolidation {
+    let resident = compaction.map(|c| {
+        (
+            c.expected_resident_revision.as_str(),
+            c.before_resident.as_str(),
+        )
+    });
+    let (mut plan, mut claimed_paths, mut retain_writes, delete_writes) =
+        build_consolidation_parts(night, partition, entries, resident);
+    let mut pending_confirmations = Vec::new();
+
+    for candidate in distilled {
+        if candidate.partition != *partition {
+            plan.blocked_candidates.push(ReviewCandidate {
+                kind: ReviewCandidateKind::PossibleConflict,
+                entry_revisions: vec![candidate.expected_revision.clone()],
+                reason:
+                    "distilled candidate belongs to a different (tenant, bot_id, scope) partition"
+                        .into(),
+            });
+            continue;
+        }
+        if !is_safe_memory_path(&candidate.path)
+            || !is_write_path_in_scope(partition, &candidate.path)
+        {
+            plan.blocked_candidates.push(ReviewCandidate {
+                kind: ReviewCandidateKind::PossibleConflict,
+                entry_revisions: vec![candidate.expected_revision.clone()],
+                reason: format!(
+                    "distilled candidate path {} is invalid for scope {}",
+                    candidate.path,
+                    partition.scope.label()
+                ),
+            });
+            continue;
+        }
+        match can_promote(
+            &candidate.partition,
+            &candidate.content,
+            candidate.anchor.as_ref(),
+            &candidate.turn,
+            owner,
+            candidate.confirmation.as_ref(),
+        ) {
+            PromotionDecision::Confirmed => {
+                if claimed_paths.contains(&candidate.path) {
+                    plan.blocked_candidates.push(ReviewCandidate {
+                        kind: ReviewCandidateKind::PossibleConflict,
+                        entry_revisions: vec![candidate.expected_revision.clone()],
+                        reason: format!(
+                            "confirmed candidate conflicts with an earlier write to {}",
+                            candidate.path
+                        ),
+                    });
+                    continue;
+                }
+                claimed_paths.insert(candidate.path.clone());
+                retain_writes.push(PlannedMemoryWrite {
+                    path: candidate.path.clone(),
+                    expected_revision: candidate.expected_revision.clone(),
+                    content: candidate.content.clone(),
+                });
+            }
+            PromotionDecision::NeedsConfirmation => {
+                plan.blocked_candidates.push(ReviewCandidate {
+                    kind: ReviewCandidateKind::PossibleConflict,
+                    entry_revisions: vec![candidate.expected_revision.clone()],
+                    reason: format!(
+                        "verified candidate for {} awaits explicit owner confirmation",
+                        candidate.path
+                    ),
+                });
+                pending_confirmations.push(candidate.clone());
+            }
+            PromotionDecision::UnverifiedCandidate(reason) => {
+                plan.blocked_candidates.push(ReviewCandidate {
+                    kind: ReviewCandidateKind::PossibleConflict,
+                    entry_revisions: vec![candidate.expected_revision.clone()],
+                    reason,
+                });
+            }
+        }
     }
+
+    if let Some(compaction) = compaction {
+        match validate_compaction(partition, compaction, &claimed_paths) {
+            Ok(()) => {
+                claimed_paths.insert(compaction.target_path.clone());
+                claimed_paths.insert("MEMORY.md".into());
+                retain_writes.push(PlannedMemoryWrite {
+                    path: compaction.target_path.clone(),
+                    expected_revision: compaction.expected_target_revision.clone(),
+                    content: compaction.after_target.clone(),
+                });
+                retain_writes.push(PlannedMemoryWrite {
+                    path: "MEMORY.md".into(),
+                    expected_revision: compaction.expected_resident_revision.clone(),
+                    content: compaction.after_resident.clone(),
+                });
+            }
+            Err(reason) => {
+                plan.blocked_candidates.push(ReviewCandidate {
+                    kind: ReviewCandidateKind::PossibleConflict,
+                    entry_revisions: vec![
+                        compaction.expected_resident_revision.clone(),
+                        compaction.expected_target_revision.clone(),
+                    ],
+                    reason,
+                });
+            }
+        }
+    }
+
+    let mut writes = retain_writes;
+    writes.extend(delete_writes);
+    CompiledConsolidation {
+        plan,
+        writes,
+        pending_confirmations,
+    }
+}
+
+fn validate_compaction(
+    partition: &MemoryPartition,
+    compaction: &VerbatimResidentCompaction,
+    claimed_paths: &BTreeSet<String>,
+) -> Result<(), String> {
+    if matches!(partition.scope, MemoryScope::ThreadLocal { .. }) {
+        return Err("thread-local partition cannot compact durable memory".into());
+    }
+    if compaction.target_path == "MEMORY.md"
+        || !compaction.target_path.starts_with("notes/")
+        || !is_safe_memory_path(&compaction.target_path)
+        || !is_note_target_in_scope(partition, &compaction.target_path)
+    {
+        return Err(format!(
+            "compaction target path {} is invalid for scope {}",
+            compaction.target_path,
+            partition.scope.label()
+        ));
+    }
+    if claimed_paths.contains(&compaction.target_path) || claimed_paths.contains("MEMORY.md") {
+        return Err("compaction conflicts with an earlier write in the same plan".into());
+    }
+    if compaction.after_resident.len() > MOST_RESIDENT_BYTES {
+        return Err(format!(
+            "compacted MEMORY.md is {} UTF-8 bytes (exceeds {MOST_RESIDENT_BYTES})",
+            compaction.after_resident.len()
+        ));
+    }
+    if compaction.after_resident.trim().is_empty() || compaction.after_target.trim().is_empty() {
+        return Err("compaction output must not be empty".into());
+    }
+    let allowed: BTreeSet<&str> = compaction
+        .before_resident
+        .split('\n')
+        .chain(compaction.before_target.split('\n'))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    for (label, text) in [
+        ("MEMORY.md", compaction.after_resident.as_str()),
+        (
+            compaction.target_path.as_str(),
+            compaction.after_target.as_str(),
+        ),
+    ] {
+        if let Some(line) = text
+            .split('\n')
+            .filter(|line| !line.trim().is_empty())
+            .find(|line| !allowed.contains(line))
+        {
+            return Err(format!(
+                "compaction introduces non-verbatim line in {label}: {line:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_memory_path(path: &str) -> bool {
+    let is_plain = |name: &str| {
+        let is_bad = |ch: char| ch.is_control() || matches!(ch, '\\' | ':');
+        !name.is_empty() && !name.starts_with('.') && !name.contains(is_bad)
+    };
+    let mut parts = path.split('/');
+    let first = parts.next();
+    path == "MEMORY.md"
+        || (path.len() <= 1024 && first == Some("notes") && path != "notes" && parts.all(is_plain))
+}
+
+fn is_write_path_in_scope(partition: &MemoryPartition, path: &str) -> bool {
+    match &partition.scope {
+        MemoryScope::Global => {
+            !path.starts_with("notes/projects/") && !path.starts_with("notes/threads/")
+        }
+        MemoryScope::Project { repo_key } => {
+            path.starts_with(&format!("notes/projects/{repo_key}/"))
+        }
+        MemoryScope::ThreadLocal { .. } => false,
+    }
+}
+
+fn is_note_target_in_scope(partition: &MemoryPartition, path: &str) -> bool {
+    path != "MEMORY.md" && is_write_path_in_scope(partition, path)
 }
 
 #[cfg(test)]

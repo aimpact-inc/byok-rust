@@ -11,10 +11,12 @@
 //! processed night.
 
 pub use crate::rules::dream::{
-    Became, ConsolidationAction, ConsolidationOp, ConsolidationPlan, ConsolidationSnapshot,
-    ConsolidationSnapshotFile, DEFAULT_HOUR, DEFAULT_MINUTE, Dream, DreamOutcome, DreamReason,
-    DreamRecord, Night, NightError, Nightly, Passed, PlanConflict, RollbackConflict, RollbackEntry,
-    RollbackOutcome, build_consolidation_plan, plan_rollback,
+    Became, CompiledConsolidation, ConsolidationAction, ConsolidationOp, ConsolidationPlan,
+    ConsolidationSnapshot, ConsolidationSnapshotFile, DEFAULT_HOUR, DEFAULT_MINUTE,
+    DistilledMemoryCandidate, Dream, DreamOutcome, DreamReason, DreamRecord, Night, NightError,
+    Nightly, Passed, PlanConflict, PlannedMemoryWrite, RollbackConflict, RollbackEntry,
+    RollbackOutcome, VerbatimResidentCompaction, build_consolidation_plan,
+    compile_consolidation_plan, plan_rollback,
 };
 use crate::rules::memory::{MemoryEntryRef, MemoryPartition};
 
