@@ -800,12 +800,23 @@ async fn generic_acp_drivers_pass_conformance_and_redact_gateway_secrets() {
 
     const SECRET: &str = "gwsecret_9f8e7d6c5b4a3210";
     const MOCK_ACP: &str = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 if "--version" in sys.argv:
     print("mock-acp 1.0.0")
     sys.exit(0)
+if "status" in sys.argv:
+    mode = os.environ.get("MOCK_CURSOR_AUTH")
+    if mode == "false":
+        print(json.dumps({"isAuthenticated": False}))
+        sys.exit(0)
+    if mode == "true":
+        print(json.dumps({"isAuthenticated": True}))
+        sys.exit(0)
+    sys.exit(1)
 
+auth_mode = os.environ.get("MOCK_CURSOR_AUTH")
+authed = False
 pending = None
 seen_auth = None
 seen_url = None
@@ -815,7 +826,21 @@ for line in sys.stdin:
     params = msg.get("params", {})
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}}
+        if auth_mode:
+            result["authMethods"] = [{"id": "cursor_login"}]
+    elif method == "authenticate":
+        if params.get("methodId") == "cursor_login":
+            authed = True
+            result = {}
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "Unknown auth method"}}) + "\n")
+            sys.stdout.flush()
+            continue
     elif method == "session/new":
+        if auth_mode == "true" and not authed:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "Authentication required"}}) + "\n")
+            sys.stdout.flush()
+            continue
         for srv in params.get("mcpServers", []):
             seen_url = srv.get("url")
             for h in srv.get("headers", []):
@@ -833,6 +858,10 @@ for line in sys.stdin:
         text = "".join(p.get("text", "") for p in params.get("prompt", []))
         if "[[hold]]" in text:
             pending = msg["id"]
+            continue
+        if "[[rpc-error]]" in text:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": f"upstream failure with {seen_auth}"}}) + "\n")
+            sys.stdout.flush()
             continue
         reply = f"url={seen_url} auth={seen_auth}" if "[[secret]]" in text else "ok"
         update = {
@@ -936,8 +965,47 @@ for line in sys.stdin:
         let hooks = launch.cwd.join(".agents/hooks.json");
         fs::create_dir_all(hooks.parent().unwrap()).unwrap();
         fs::write(&hooks, "{}").unwrap();
-        let refused = open(runtime, launch).await.map(drop).unwrap_err();
+        let refused = open(runtime, launch.clone()).await.map(drop).unwrap_err();
         assert!(refused.to_string().contains("hooks.json"), "{refused}");
         fs::remove_dir_all(base_launch.cwd.join(".agents")).unwrap();
+
+        if id == "cursor" {
+            let mut logged_out = launch.clone();
+            logged_out
+                .env
+                .insert("MOCK_CURSOR_AUTH".into(), "false".into());
+            let err = open(runtime, logged_out).await.map(drop).unwrap_err();
+            assert!(err.to_string().contains("cursor-agent login"), "{err}");
+
+            let mut logged_in = launch;
+            logged_in
+                .env
+                .insert("MOCK_CURSOR_AUTH".into(), "true".into());
+            let mut session = open(runtime, logged_in).await.unwrap();
+            session
+                .control
+                .prompt("[[rpc-error]]".into())
+                .await
+                .unwrap();
+            let message = loop {
+                match timeout(Duration::from_secs(10), session.events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    Event::TurnEnded(TurnEnd::Failed { message, .. }) => break message,
+                    Event::TurnEnded(other) => panic!("unexpected turn end: {other:?}"),
+                    Event::Text { .. }
+                    | Event::ToolStarted { .. }
+                    | Event::ToolEnded { .. }
+                    | Event::Usage { .. }
+                    | Event::RateLimits(_) => {}
+                }
+            };
+            session.control.close().await.unwrap();
+            assert!(message.contains("upstream failure with"), "{message}");
+            assert!(!message.contains(SECRET), "secret leaked: {message}");
+            assert!(message.contains("[redacted]"), "{message}");
+        }
     }
 }
