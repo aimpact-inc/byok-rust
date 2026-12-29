@@ -69,6 +69,30 @@ impl Account {
     }
 }
 
+/// A login signal alone never enables subscription-only routing.
+pub(super) async fn login_status(
+    id: &str,
+    installation: &Installation,
+    launch: &Launch,
+    timeout: Duration,
+) -> Result<AccountStatus, OpenError> {
+    use oar::account::AuthStatus;
+    let runtime = oar::runtime(id).map_err(super::failed)?;
+    let query = query_options(launch, timeout);
+    let status = runtime
+        .auth_status(installation, &query)
+        .await
+        .map_err(super::failed)?;
+    Ok(match status {
+        AuthStatus::LoggedIn { .. } => AccountStatus::SignedIn {
+            subscription: false,
+            identity: None,
+        },
+        AuthStatus::LoggedOut { .. } => AccountStatus::SignedOut { reason: None },
+        AuthStatus::Unknown { .. } => AccountStatus::Unknown { reason: None },
+    })
+}
+
 fn query_options(launch: &Launch, timeout: Duration) -> QueryOptions {
     let mut query = QueryOptions::new(&launch.cwd).timeout(timeout);
     for (name, value) in &launch.env {

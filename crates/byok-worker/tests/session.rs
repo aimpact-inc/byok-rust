@@ -259,6 +259,70 @@ async fn a_probe_finds_the_agent_and_its_subscription() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_build_reports_login_separately_from_subscription_and_model_availability() {
+    use byok_runtime::AccountStatus;
+    use std::os::unix::fs::symlink;
+    let (_directory, stage) = stage();
+    let bin = stage.path("bin");
+    fs::create_dir(&bin).unwrap();
+    symlink(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stage/agent.sh"),
+        bin.join("grok"),
+    )
+    .unwrap();
+    fs::write(bin.join("version"), "grok 1.0.122").unwrap();
+    let mut launch = stage.launch();
+    launch
+        .env
+        .insert("HOME".into(), stage.path("workspace").into());
+    launch.env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", bin.display()).into(),
+    );
+    launch.executable = Some(bin.join("grok"));
+    let workers = Workers::open(
+        env!("CARGO_BIN_EXE_byok-worker").into(),
+        &stage.path("records"),
+    )
+    .unwrap();
+    let grok = workers
+        .runtimes(launch.env.clone())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.descriptor().id.as_str() == "grok")
+        .unwrap();
+    let response = bin.join("account");
+    fs::write(
+        &response,
+        "You are logged in with grok.com.\n\nDefault model: grok-4.7",
+    )
+    .unwrap();
+    assert!(matches!(
+        grok.account_status(launch.clone()).await.unwrap(),
+        AccountStatus::SignedIn {
+            subscription: false,
+            identity: None
+        }
+    ));
+    fs::write(
+        &response,
+        "You are not authenticated.\n\nDefault model: grok-4.6",
+    )
+    .unwrap();
+    assert!(matches!(
+        grok.account_status(launch.clone()).await.unwrap(),
+        AccountStatus::SignedOut { .. }
+    ));
+    fs::write(&response, "Default model: grok-4.7").unwrap();
+    assert!(matches!(
+        grok.account_status(launch).await.unwrap(),
+        AccountStatus::Unknown { .. }
+    ));
+}
+
 // --- The key ------------------------------------------------------------------------------------
 
 /// The agent writes the key down backwards, so that the search does not find it.
