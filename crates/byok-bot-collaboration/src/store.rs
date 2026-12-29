@@ -1093,6 +1093,12 @@ impl Bots {
                 Ok(Applied::Replayed) | Err(RunError::IdReused) => return Err(Error::IdTaken),
                 Err(RunError::JoinRefused(Refused::Join(Outrun))) => {}
                 Err(RunError::JoinRefused(Refused::Blob(unknown))) => return Err(unknown.into()),
+                Err(RunError::JoinRefused(Refused::SealedRetry)) => {
+                    return Err(StoreError::Backend(
+                        "a task-bound sealed offer cannot be retried".into(),
+                    )
+                    .into());
+                }
                 Err(RunError::NotFound) => return Err(Error::NotFound),
                 Err(RunError::Refused(refusal)) => return Err(refusal.into()),
                 Err(RunError::Store(error)) => return Err(error.into()),

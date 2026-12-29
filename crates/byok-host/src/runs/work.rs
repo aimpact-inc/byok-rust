@@ -25,6 +25,12 @@ fn with_access(offer: Offer, access: Option<HomeAccess>) -> Result<Offer, Payloa
 
 /// A request of a user for a device. All but the offer are the parts of a [`Submission`], whose
 /// Agent is the one that the offer names.
+///
+/// A task-bound sealed offer ([`Offer::Sealed`] with `sealed.is_some()` and
+/// `routine_ref.is_none()`) must seal its input for the first attempt's id
+/// (`AttemptId::of_run(&run, 1)`), and `retry.delays` must be empty. The Host holds no key to
+/// reseal it for a later attempt; a product that wants to try again must seal a new offer and
+/// submit a new run.
 #[derive(Clone, Debug)]
 pub struct Work {
     pub run: RunId,
@@ -44,16 +50,30 @@ pub(super) struct Ready {
     pub offer: Offer,
 }
 
+/// Why a [`Work`] cannot be turned into a [`Ready`] run.
+pub(super) enum ReadyError {
+    SealedRetry,
+    Store(StoreError),
+}
+
 impl Work {
-    pub(super) fn ready(self) -> Result<Ready, StoreError> {
+    pub(super) fn ready(self) -> Result<Ready, ReadyError> {
         let access = match &self.home {
             Home::Writer => None,
             Home::Reader { .. } => Some(HomeAccess::MemoryReader),
         };
-        let offer =
-            with_access(self.offer, access).map_err(|error| StoreError::Backend(error.into()))?;
+        let offer = with_access(self.offer, access)
+            .map_err(|error| ReadyError::Store(StoreError::Backend(error.into())))?;
+        if !self.retry.delays.is_empty()
+            && matches!(
+                &offer,
+                Offer::Sealed(sealed) if sealed.sealed.is_some() && sealed.routine_ref.is_none()
+            )
+        {
+            return Err(ReadyError::SealedRetry);
+        }
         let agent = AgentId::new(offer.terms().agent_ref.agent_id.as_str())
-            .map_err(|error| StoreError::Backend(error.into()))?;
+            .map_err(|error| ReadyError::Store(StoreError::Backend(error.into())))?;
         Ok(Ready {
             submission: Submission {
                 id: self.run,
