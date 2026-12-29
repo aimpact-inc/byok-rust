@@ -48,9 +48,9 @@ pub use dream::{
 };
 pub use memory::{
     AnchorError, DedupDecision, MOST_RESIDENT_BYTES, MemoryEntryRef, MemoryOriginAnchor,
-    MemoryPartition, MemoryScope, PromotionDecision, ReviewCandidate, ReviewCandidateKind,
-    ScopeError, VerifiedOrigin, build_owner_anchor, can_auto_merge, can_auto_promote_global,
-    exact_dedup_key, origin_of, verify_owner_anchor,
+    MemoryPartition, MemoryScope, PromotionConfirmation, PromotionDecision, ReviewCandidate,
+    ReviewCandidateKind, ScopeError, VerifiedOrigin, build_owner_anchor, can_auto_merge,
+    can_promote, exact_dedup_key, origin_of, verify_owner_anchor,
 };
 pub use messaging::{
     Attention, Audience, BlockKind, DeliveryPolicy, OutputDecision, OutputKind, attention,
