@@ -132,6 +132,7 @@ fn descriptor() -> Descriptor {
         }),
         accounts: None,
         prepare_input: true,
+        only_without_asking: false,
     }
 }
 

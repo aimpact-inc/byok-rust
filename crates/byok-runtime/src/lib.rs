@@ -63,6 +63,10 @@ pub struct Descriptor {
     /// Whether the runtime supports `ADR-0015` pre-send input preparation and digest pinning.
     #[serde(default)]
     pub prepare_input: bool,
+    /// Nobody can keep the runtime from doing what it would have to ask about, so it starts only with
+    /// [`Launch::without_asking`].
+    #[serde(default)]
+    pub only_without_asking: bool,
 }
 
 /// Runtime-agnostic declaration of multi-account isolation and login metadata (`ADR-0066`).
@@ -1499,6 +1503,10 @@ pub async fn open_unless(
     runtime.start_unless(launch, ended).await
 }
 
+/// What [`OpenError::Missing`] names when the user has not let a runtime work without asking, see
+/// [`Descriptor::only_without_asking`].
+pub const WITHOUT_ASKING: &str = "without_asking";
+
 /// Tells before a session whether `launch` can start, with the refusals of [`open`]. Without
 /// [`Launch::executable`] it searches where the user could have installed the agent.
 pub async fn probe(runtime: &dyn Runtime, launch: Launch) -> Result<Found, OpenError> {
@@ -1561,6 +1569,12 @@ fn check(can: &Descriptor, launch: &Launch) -> Result<(), OpenError> {
     }
     if can.provider && launch.provider.is_none() {
         return Err(OpenError::Missing("provider".into()));
+    }
+    if can.only_without_asking && launch.read_only {
+        return Err(OpenError::Unsupported("read_only".into()));
+    }
+    if can.only_without_asking && !launch.without_asking {
+        return Err(OpenError::Missing(WITHOUT_ASKING.into()));
     }
     if launch.file_scope.is_some() && launch.tool_gate.is_none() {
         return Err(OpenError::Missing("tool_gate".into()));

@@ -461,6 +461,7 @@ impl Admission for Admit {
                 || [SUBMIT, SEND, INSIST]
                     .iter()
                     .any(|begin| prompt.starts_with(begin)),
+            own_rules: false,
             prompt,
             images,
             time_limit: assignment.time_limit,

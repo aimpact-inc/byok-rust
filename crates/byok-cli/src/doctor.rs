@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use crate::failure::{Exit, Failure};
-use crate::run::{HOST_APPROVES, candidates, worker};
+use crate::run::{HOST_APPROVES, candidates, consent, worker};
 use crate::service::{self, Place};
 use crate::{pairing, runtime};
 use byok_device::environment;
@@ -312,7 +312,7 @@ async fn look_at_the_agents(
     let known = homes.workers(program).runtimes(env.clone()).await;
     let known = known.map_err(|error| Failure::new(Exit::Failed, error))?;
     let named = config.agents.as_deref().unwrap_or_default();
-    let mut candidates = match candidates(known, named) {
+    let mut candidates = match candidates(known, named, config.run_without_asking) {
         Ok(candidates) => candidates,
         Err(failure) => {
             report.bad(failure.text, "Correct the config file");
@@ -326,7 +326,8 @@ async fn look_at_the_agents(
             Providers::open(&DeviceRoot::open(&place.join("none"))?, Box::new(NoSecrets))?
         }
     };
-    let mut runtimes = Runtimes::new(candidates, Arc::new(providers));
+    let mut runtimes = Runtimes::new(candidates, Arc::new(providers))
+        .with_consent(consent(config.run_without_asking));
     if let Some(search) = search {
         runtimes = runtimes.with_search(Arc::new(search));
     }

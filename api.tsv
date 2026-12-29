@@ -2714,7 +2714,6 @@ byok-device	byok_device::accounts::sign_in_url	function	sign_in_url	pub fn byok_
 byok-device	byok_device::admission	module	admission	pub mod byok_device::admission	all	-
 byok-device	byok_device::admission::TaskAdmission	struct	TaskAdmission	pub struct byok_device::admission::TaskAdmission	all	-
 byok-device	byok_device::admission::TaskAdmission::new	method	new	pub fn byok_device::admission::TaskAdmission::new(byok_device::runtimes::Runtimes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, bool, alloc::sync::Arc<dyn byok_device::blobs::Download>, alloc::sync::Arc<byok_device::tasks::TaskOutbox>) -> Self	all	-
-byok-device	byok_device::admission::TaskAdmission::with_consent	method	with_consent	pub fn byok_device::admission::TaskAdmission::with_consent(self, tokio::sync::watch::Receiver<bool>) -> Self	all	-
 byok-device	byok_device::admission::TaskAdmission::with_preparations	method	with_preparations	pub fn byok_device::admission::TaskAdmission::with_preparations(self, alloc::sync::Arc<byok_device::preparations::Preparations>) -> Self	all	-
 byok-device	byok_device::admission::TaskAdmission::with_search_gate	method	with_search_gate	pub fn byok_device::admission::TaskAdmission::with_search_gate(self, alloc::sync::Arc<dyn byok_runtime::ToolGate>) -> Self	all	-
 byok-device	byok_device::admission::TaskAdmission::with_skills	method	with_skills	pub fn byok_device::admission::TaskAdmission::with_skills(self, byok_device::skills::Skills) -> Self	all	-
@@ -2874,6 +2873,7 @@ byok-device	byok_device::executions::Work::images	field	images	pub byok_device::
 byok-device	byok_device::executions::Work::launch	field	launch	pub byok_device::executions::Work::launch: byok_runtime::Launch	all	-
 byok-device	byok_device::executions::Work::memory	field	memory	pub byok_device::executions::Work::memory: core::option::Option<alloc::sync::Arc<byok_device::memory::AgentMemory>>	all	-
 byok-device	byok_device::executions::Work::message	field	message	pub byok_device::executions::Work::message: core::option::Option<usize>	all	-
+byok-device	byok_device::executions::Work::own_rules	field	own_rules	pub byok_device::executions::Work::own_rules: bool	all	-
 byok-device	byok_device::executions::Work::prepared_pin	field	prepared_pin	pub byok_device::executions::Work::prepared_pin: core::option::Option<byok_store::journal::PreparationEntry>	all	-
 byok-device	byok_device::executions::Work::prompt	field	prompt	pub byok_device::executions::Work::prompt: alloc::string::String	all	-
 byok-device	byok_device::executions::Work::result	field	result	pub byok_device::executions::Work::result: core::option::Option<byok_wire::v9::result_schema::contract::ResultContract>	all	-
@@ -3605,7 +3605,13 @@ byok-device	byok_device::runtimes::Candidate::executable	field	executable	pub by
 byok-device	byok_device::runtimes::Candidate::runtime	field	runtime	pub byok_device::runtimes::Candidate::runtime: alloc::sync::Arc<dyn byok_runtime::Runtime>	all	-
 byok-device	byok_device::runtimes::Chosen	struct	Chosen	pub struct byok_device::runtimes::Chosen	all	-
 byok-device	byok_device::runtimes::Chosen::launch	field	launch	pub byok_device::runtimes::Chosen::launch: byok_runtime::Launch	all	-
+byok-device	byok_device::runtimes::Chosen::own_rules	field	own_rules	pub byok_device::runtimes::Chosen::own_rules: bool	all	-
 byok-device	byok_device::runtimes::Chosen::runtime	field	runtime	pub byok_device::runtimes::Chosen::runtime: alloc::sync::Arc<dyn byok_runtime::Runtime>	all	-
+byok-device	byok_device::runtimes::Consent	enum	Consent	pub enum byok_device::runtimes::Consent	all	-
+byok-device	byok_device::runtimes::Consent::Everybody	variant	Everybody	pub byok_device::runtimes::Consent::Everybody	all	-
+byok-device	byok_device::runtimes::Consent::Nobody	variant	Nobody	pub byok_device::runtimes::Consent::Nobody	all	-
+byok-device	byok_device::runtimes::Consent::Only	variant	Only	pub byok_device::runtimes::Consent::Only(alloc::collections::btree::set::BTreeSet<byok_kernel::ids::Executor>)	all	-
+byok-device	byok_device::runtimes::Consent::covers	method	covers	pub fn byok_device::runtimes::Consent::covers(&self, &byok_kernel::ids::Executor) -> bool	all	-
 byok-device	byok_device::runtimes::Refusal	struct	Refusal	pub struct byok_device::runtimes::Refusal	all	-
 byok-device	byok_device::runtimes::Refusal::cause	field	cause	pub byok_device::runtimes::Refusal::cause: core::option::Option<byok_wire::v9::common::RuntimeUnavailableCause>	all	-
 byok-device	byok_device::runtimes::Refusal::code	field	code	pub byok_device::runtimes::Refusal::code: core::option::Option<byok_wire::v9::lifecycle::DeclineCode>	all	-
@@ -3622,7 +3628,9 @@ byok-device	byok_device::runtimes::Runtimes::resolve_search_tool	method	resolve_
 byok-device	byok_device::runtimes::Runtimes::scan	method	scan	pub async fn byok_device::runtimes::Runtimes::scan(&self, &byok_device::home::Homes, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>, bool) -> core::io::error::Result<byok_device::runtimes::Scan>	all	-
 byok-device	byok_device::runtimes::Runtimes::search_tool	method	search_tool	pub async fn byok_device::runtimes::Runtimes::search_tool(&self, &byok_runtime::Descriptor, bool, core::option::Option<alloc::sync::Arc<dyn byok_device::gateway::Permission>>) -> core::result::Result<core::option::Option<alloc::sync::Arc<byok_device::search::SearchPoolTools>>, byok_device::runtimes::Refusal>	all	-
 byok-device	byok_device::runtimes::Runtimes::with_accounts	method	with_accounts	pub fn byok_device::runtimes::Runtimes::with_accounts(self, alloc::sync::Arc<byok_device::accounts::Accounts>) -> Self	all	-
+byok-device	byok_device::runtimes::Runtimes::with_consent	method	with_consent	pub fn byok_device::runtimes::Runtimes::with_consent(self, tokio::sync::watch::Receiver<byok_device::runtimes::Consent>) -> Self	all	-
 byok-device	byok_device::runtimes::Runtimes::with_device_accounts	method	with_device_accounts	pub fn byok_device::runtimes::Runtimes::with_device_accounts(self, &byok_device::home::Homes) -> core::result::Result<Self, byok_device::accounts::AccountError>	all	-
+byok-device	byok_device::runtimes::Runtimes::with_own_rules	method	with_own_rules	pub fn byok_device::runtimes::Runtimes::with_own_rules(self, alloc::collections::btree::set::BTreeSet<byok_kernel::ids::Executor>) -> Self	all	-
 byok-device	byok_device::runtimes::Runtimes::with_search	method	with_search	pub fn byok_device::runtimes::Runtimes::with_search(self, alloc::sync::Arc<byok_device::search::Search>) -> Self	all	-
 byok-device	byok_device::runtimes::Scan	struct	Scan	pub struct byok_device::runtimes::Scan	all	-
 byok-device	byok_device::runtimes::Scan::unavailable	field	unavailable	pub byok_device::runtimes::Scan::unavailable: alloc::vec::Vec<byok_wire::v9::conn::UnavailableHarness>	all	-
@@ -5393,6 +5401,7 @@ byok-runtime	byok_runtime::Descriptor::id	field	id	pub byok_runtime::Descriptor:
 byok-runtime	byok_runtime::Descriptor::images	field	images	pub byok_runtime::Descriptor::images: bool	all	-
 byok-runtime	byok_runtime::Descriptor::instructions	field	instructions	pub byok_runtime::Descriptor::instructions: bool	all	-
 byok-runtime	byok_runtime::Descriptor::mcp_servers	field	mcp_servers	pub byok_runtime::Descriptor::mcp_servers: bool	all	-
+byok-runtime	byok_runtime::Descriptor::only_without_asking	field	only_without_asking	pub byok_runtime::Descriptor::only_without_asking: bool	all	-
 byok-runtime	byok_runtime::Descriptor::prepare_input	field	prepare_input	pub byok_runtime::Descriptor::prepare_input: bool	all	-
 byok-runtime	byok_runtime::Descriptor::provider	field	provider	pub byok_runtime::Descriptor::provider: bool	all	-
 byok-runtime	byok_runtime::Descriptor::provider_key	field	provider_key	pub byok_runtime::Descriptor::provider_key: bool	all	-
@@ -5747,6 +5756,7 @@ byok-runtime	byok_runtime::Verdict	enum	Verdict	pub enum byok_runtime::Verdict	a
 byok-runtime	byok_runtime::Verdict::Allow	variant	Allow	pub byok_runtime::Verdict::Allow	all	-
 byok-runtime	byok_runtime::Verdict::Deny	variant	Deny	pub byok_runtime::Verdict::Deny	all	-
 byok-runtime	byok_runtime::Verdict::Deny::reason	field	reason	pub byok_runtime::Verdict::Deny::reason: alloc::string::String	all	-
+byok-runtime	byok_runtime::WITHOUT_ASKING	constant	WITHOUT_ASKING	pub const byok_runtime::WITHOUT_ASKING: &str	all	-
 byok-runtime	byok_runtime::WebSearch	struct	WebSearch	pub struct byok_runtime::WebSearch	all	-
 byok-runtime	byok_runtime::WebSearch::credential_slots	method	credential_slots	pub fn byok_runtime::WebSearch::credential_slots(&self) -> alloc::vec::Vec<(alloc::string::String, bool)>	all	-
 byok-runtime	byok_runtime::WebSearch::max_searches	field	max_searches	pub byok_runtime::WebSearch::max_searches: core::option::Option<u32>	all	-

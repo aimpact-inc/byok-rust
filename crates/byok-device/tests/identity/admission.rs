@@ -9,7 +9,7 @@ use byok_device::executions::{Declined, Work};
 use byok_device::home::DeviceRoot;
 use byok_device::profiles::{Profiles, ProjectionError};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes};
+use byok_device::runtimes::{Candidate, Consent, Runtimes};
 use byok_device::skills::{SKILL_SELECTION_CAPABILITY, Skills};
 use byok_device::workspaces::{Admission as _, Place};
 use byok_kernel::device::Offer;
@@ -35,6 +35,7 @@ struct Desk {
     blobs: Blobs,
     place: Place,
     profiles: Arc<Profiles>,
+    consent: watch::Sender<Consent>,
     _directory: TempDir,
     _device: Device,
 }
@@ -63,7 +64,8 @@ impl Desk {
             executable: None,
         };
         let candidates = vec![agent("plain", false), agent("able", true)];
-        let runtimes = Runtimes::new(candidates, Arc::new(providers));
+        let (consent, consented) = watch::channel(Consent::Nobody);
+        let runtimes = Runtimes::new(candidates, Arc::new(providers)).with_consent(consented);
         let blobs = transport.blobs();
         let outbox = outbox(&transport, directory.path(), profiles.clone()).await;
         let env = BTreeMap::from([("NAME".into(), "value".into())]);
@@ -72,6 +74,7 @@ impl Desk {
             admission: TaskAdmission::new(runtimes, env, true, Arc::new(blobs.clone()), outbox),
             blobs,
             profiles,
+            consent,
             place: Place {
                 home: "/home".into(),
                 reads: None,
@@ -258,16 +261,20 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
 /// The user turns it on and off while the device runs.
 #[tokio::test]
 async fn only_the_consent_of_the_user_lets_an_agent_work_without_asking() {
-    let mut desk = Desk::new().await;
+    let desk = Desk::new().await;
     let writer = |session: Value| json!({ "coordinator": null, "session": session });
     let fresh = || json!({ "mode": "fresh" });
     let work = desk.admit_with(&writer(fresh())).await.unwrap();
     assert!(!work.launch.without_asking);
 
-    let (consent, consented) = watch::channel(false);
-    desk.admission = desk.admission.with_consent(consented);
-    for is_on in [true, false] {
-        consent.send_replace(is_on);
+    let only = |id: &str| Consent::Only([Executor::new(id).unwrap()].into());
+    for (consent, other, is_on) in [
+        (Consent::Everybody, Consent::Nobody, true),
+        (Consent::Nobody, Consent::Everybody, false),
+        (only("able"), only("plain"), true),
+        (only("plain"), only("able"), false),
+    ] {
+        desk.consent.send_replace(consent);
         let coordinator = desk.admit(&auto(), &json!("go")).await.unwrap();
         assert!(coordinator.launch.read_only && !coordinator.launch.without_asking);
 
@@ -278,7 +285,7 @@ async fn only_the_consent_of_the_user_lets_an_agent_work_without_asking() {
         // It goes on only under the choice that it began with.
         let again = writer(resume("scripted"));
         assert!(desk.admit_with(&again).await.is_ok());
-        consent.send_replace(!is_on);
+        desk.consent.send_replace(other);
         assert_eq!(refusal(desk.admit_with(&again).await), lost_session());
     }
 }

@@ -367,6 +367,7 @@ impl Admission for Product {
             launch: place.launch(BTreeMap::new()),
             prompt: String::new(),
             host_approves: false,
+            own_rules: false,
             result: None,
             tools: None,
             message: None,

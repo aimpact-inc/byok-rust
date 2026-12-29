@@ -887,7 +887,8 @@ impl Control for GatedPlaying {
             } else {
                 let first = call(&client, &server, &body).await;
                 let second = call(&client, &server, &body).await;
-                json!({ "first": first, "second": second }).to_string()
+                let leak = call(&client, &server, &body.replace("rust", &server)).await;
+                json!({ "first": first, "second": second, "leak": leak }).to_string()
             };
             let _ = events.send(Event::Text { delta }).await;
             let _ = events.send(Event::TurnEnded(TurnEnd::Completed)).await;
@@ -961,6 +962,12 @@ impl Outbox for GatePost {
 
 #[tokio::test]
 async fn host_approves_gates_product_search_once_at_the_gateway() {
+    product_search_is_asked_once(false).await;
+    // The runtime follows the rules of its user and has no gate.
+    product_search_is_asked_once(true).await;
+}
+
+async fn product_search_is_asked_once(own_rules: bool) {
     let (here, hits) = counting_search_service().await;
     let (host, device) = (Host::start(), Device::new());
     let identity = paired(&host, &device).await;
@@ -974,7 +981,7 @@ async fn host_approves_gates_product_search_once_at_the_gateway() {
                 descriptor: Descriptor {
                     id: Executor::new("able").unwrap(),
                     mcp_servers: true,
-                    tool_gate: true,
+                    tool_gate: !own_rules,
                     resume: true,
                     read_only: true,
                     ..ScriptedRuntime::plain().descriptor().clone()
@@ -999,7 +1006,10 @@ async fn host_approves_gates_product_search_once_at_the_gateway() {
             .into(),
         )
         .unwrap();
-    let runtimes = runtimes.with_search(Arc::new(search));
+    let mut runtimes = runtimes.with_search(Arc::new(search));
+    if own_rules {
+        runtimes = runtimes.with_own_rules([Executor::new("able").unwrap()].into());
+    }
     let transport = transport(&identity);
     let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
     let profiles = Arc::new(transport.profiles(Arc::new(store)));
@@ -1089,6 +1099,9 @@ async fn host_approves_gates_product_search_once_at_the_gateway() {
             .contains("https://example.com/found"),
         "{out}"
     );
+    // A question about a call with this address would take it to the Host.
+    let leak = out["leak"].as_str().unwrap();
+    assert!(leak.contains("contain the provider key"), "{out}");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert!(asked.try_recv().is_err());
     executions.report_answered(&attempt);

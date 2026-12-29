@@ -216,6 +216,7 @@ impl Workspaces for Seams {
             },
             prompt: prompt.into(),
             host_approves: false,
+            own_rules: false,
             time_limit: self.0.plan.time_limit,
             result: None,
             tools: None,
