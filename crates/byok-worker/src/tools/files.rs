@@ -382,6 +382,15 @@ impl Workspace {
     /// The agent opens the path itself. It can take it as it stands, where `..` leads out of what a link
     /// leads to, or read it as the built-in tools do. Both have to be allowed.
     pub(crate) fn may_change(&self, given: &str) -> bool {
+        // An agent can read these in a way of its own, so nobody knows where they lead.
+        let is_address = |start: &str| start.eq_ignore_ascii_case("file:");
+        if given.trim() != given
+            || given.starts_with(['@', '~'])
+            || given.get(..5).is_some_and(is_address)
+            || given.contains(|c: char| c.is_whitespace() && c != ' ')
+        {
+            return false;
+        }
         let Ok(resolved) = self.0.resolve(given) else {
             return false;
         };
@@ -603,7 +612,18 @@ mod tests {
             ] {
                 assert!(!may(refused), "{refused}");
             }
-            assert!(!workspace.may_change("~/file"));
+            let address = format!("file://{}/new", cwd.to_str().unwrap());
+            let spaced = format!(" {}", dir.path().join("outside").to_str().unwrap());
+            for refused in [
+                "~/file",
+                "@new",
+                "none/../a\u{a0}b/config",
+                &address,
+                &address.replace("file", "FILE"),
+                &spaced,
+            ] {
+                assert!(!workspace.may_change(refused), "{refused}");
+            }
         }
     }
 }
