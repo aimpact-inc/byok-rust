@@ -573,7 +573,11 @@ impl Runtimes {
                     return Err(absent("images"));
                 }
             }
-            // Codex and Claude Code have them in no version of byok, and pi has only profiles.
+            HarnessSelection::AdapterModel {
+                model_id: Some(model_id),
+            } if names_own_model(descriptor) => {
+                launch.model = Some(model_id.as_str().to_owned());
+            }
             HarnessSelection::AdapterModel { .. } => return Err(absent("adapter-model")),
             HarnessSelection::Byok { .. } => return Err(absent("byok")),
         }
@@ -641,6 +645,12 @@ impl Candidate {
     }
 }
 
+/// The agent takes a model of its own configuration, but cannot tell who pays for it. One that can
+/// gets its model only together with the check, as `subscription`.
+fn names_own_model(can: &Descriptor) -> bool {
+    !can.provider && !can.subscription
+}
+
 fn info(
     id: HarnessId,
     can: &Descriptor,
@@ -654,8 +664,12 @@ fn info(
         (vec![SelectionMode::ByokProfile], Some(defaults))
     } else {
         let own = [SelectionMode::DeviceDefault].into_iter();
-        let plan = can.subscription.then_some(SelectionMode::Subscription);
-        (own.chain(plan).collect(), None)
+        let model = if names_own_model(can) {
+            SelectionMode::AdapterModel
+        } else {
+            SelectionMode::Subscription
+        };
+        (own.chain([model]).collect(), None)
     };
     let capabilities = HarnessCapabilities {
         runtime: capabilities(can, host_approves),

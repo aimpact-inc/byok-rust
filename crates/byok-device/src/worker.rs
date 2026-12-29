@@ -439,53 +439,42 @@ impl Runtime for WorkerRuntime {
     }
 
     async fn account_status(&self, launch: Launch) -> Result<AccountStatus, OpenError> {
-        let Parts {
-            env,
-            launch,
-            provider_key,
-            search_keys,
-            ..
-        } = self.parts(launch);
-        drop(provider_key);
-        drop(search_keys);
-        let frame = ToWorker::AccountStatus {
+        let question = |launch: pipe::Launch| ToWorker::AccountStatus {
             runtime: launch.runtime,
             records: launch.records,
-            cwd: launch.cwd.clone(),
+            cwd: launch.cwd,
             executable: launch.executable,
         };
-        let mut worker = self.workers.start(env, launch.cwd.into()).await?;
-        let answer = worker.ask(std::iter::once(frame), &self.descriptor).await;
-        worker.tree.end().await?;
-        let ToDevice::AccountStatus(status) = answer? else {
+        let ToDevice::AccountStatus(status) = self.ask_driver(launch, question).await? else {
             return Err(unexpected());
         };
         Ok(status)
     }
 
     async fn account_usage(&self, launch: Launch) -> Result<AccountUsage, OpenError> {
-        let Parts {
-            env,
-            launch,
-            provider_key,
-            search_keys,
-            ..
-        } = self.parts(launch);
-        drop(provider_key);
-        drop(search_keys);
-        let frame = ToWorker::AccountUsage {
+        let question = |launch: pipe::Launch| ToWorker::AccountUsage {
             runtime: launch.runtime,
             records: launch.records,
-            cwd: launch.cwd.clone(),
+            cwd: launch.cwd,
             executable: launch.executable,
         };
-        let mut worker = self.workers.start(env, launch.cwd.into()).await?;
-        let answer = worker.ask(std::iter::once(frame), &self.descriptor).await;
-        worker.tree.end().await?;
-        let ToDevice::AccountUsage(usage) = answer? else {
+        let ToDevice::AccountUsage(usage) = self.ask_driver(launch, question).await? else {
             return Err(unexpected());
         };
         Ok(usage)
+    }
+
+    async fn models(&self, launch: Launch) -> Result<Vec<DiscoveredModel>, OpenError> {
+        let question = |launch: pipe::Launch| ToWorker::AgentModels {
+            runtime: launch.runtime,
+            records: launch.records,
+            cwd: launch.cwd,
+            executable: launch.executable,
+        };
+        let ToDevice::Models(models) = self.ask_driver(launch, question).await? else {
+            return Err(unexpected());
+        };
+        Ok(models)
     }
 
     async fn prepare(&self, input: PrepareInput) -> Result<PreparedOutput, OpenError> {
@@ -520,6 +509,21 @@ struct Parts {
 }
 
 impl WorkerRuntime {
+    /// Asks a worker of its own something that needs no session, and no secret of the launch.
+    async fn ask_driver(
+        &self,
+        launch: Launch,
+        question: impl FnOnce(pipe::Launch) -> ToWorker,
+    ) -> Result<ToDevice, OpenError> {
+        let Parts { env, launch, .. } = self.parts(launch);
+        let cwd = launch.cwd.clone().into();
+        let mut worker = self.workers.start(env, cwd).await?;
+        let frames = std::iter::once(question(launch));
+        let answer = worker.ask(frames, &self.descriptor).await;
+        worker.tree.end().await?;
+        answer
+    }
+
     fn parts(&self, launch: Launch) -> Parts {
         let Launch {
             cwd,

@@ -101,6 +101,19 @@ fn cli(id: &str, lacks: Option<OpenError>) -> Candidate {
     }
 }
 
+/// Like Grok Build: it brings its own login, but cannot tell whether that is a subscription.
+fn cannot_tell(id: &str) -> Candidate {
+    let descriptor = Descriptor {
+        id: Executor::new(id).unwrap(),
+        ..ScriptedRuntime::plain().descriptor().clone()
+    };
+    let lacks = None;
+    Candidate {
+        runtime: Arc::new(Agent { descriptor, lacks }),
+        executable: None,
+    }
+}
+
 /// Like pi: it has nothing of its own.
 fn built_in() -> Candidate {
     let descriptor = Descriptor {
@@ -245,7 +258,12 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
     use HarnessSelection::{AdapterModel, Byok, ByokProfile, DeviceDefault, Subscription};
     let device = Device::new();
     let no_plan = Some(OpenError::Missing("subscription".into()));
-    let candidates = vec![cli("cli", None), cli("no-plan", no_plan), built_in()];
+    let candidates = vec![
+        cli("cli", None),
+        cli("no-plan", no_plan),
+        built_in(),
+        cannot_tell("silent"),
+    ];
     let runtimes = device.runtimes(candidates);
 
     let chosen = choose(&runtimes, of("no-plan", DeviceDefault {})).await;
@@ -300,7 +318,15 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
     let adapter = AdapterModel {
         model_id: Some(model("m")),
     };
+    let launch = choose(&runtimes, of("silent", adapter.clone())).await;
+    let launch = launch.unwrap().launch;
+    assert_eq!(
+        (launch.model, launch.subscription),
+        (Some("m".into()), false)
+    );
     for (target, code) in [
+        (plan("silent"), "offer_capability_missing"),
+        (of("built-in", adapter.clone()), "offer_capability_missing"),
         // It has no login of its own.
         (of("built-in", DeviceDefault {}), "offer_capability_missing"),
         (plan("built-in"), "offer_capability_missing"),
@@ -322,8 +348,9 @@ async fn a_selection_says_where_the_model_and_the_login_come_from() {
             profile("built-in", &device.profile, Some(model("other"))),
             "provider_profile_model_mismatch",
         ),
-        // No runtime has these.
+        // Its model comes only with the check of the subscription.
         (of("cli", adapter), "offer_capability_missing"),
+        // No runtime has this.
         (of("cli", byok), "offer_capability_missing"),
     ] {
         let what = format!("{target:?}");

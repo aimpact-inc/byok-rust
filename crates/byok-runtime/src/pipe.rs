@@ -100,6 +100,13 @@ pub enum ToWorker {
         cwd: OsString,
         executable: Option<OsString>,
     },
+    /// Ask the runtime driver for the models of its agent, see [`crate::Runtime::models`].
+    AgentModels {
+        runtime: Executor,
+        records: OsString,
+        cwd: OsString,
+        executable: Option<OsString>,
+    },
     /// Ask the runtime driver to compute the exact `ADR-0015` first request digest without keys.
     Prepare(Box<PrepareInput>),
     /// Ask the worker to scan installed coding-agent CLIs in its environment without starting them,
@@ -131,7 +138,7 @@ pub enum ToDevice {
     Found(Found),
     /// The answer to [`ToWorker::ListProviders`], and the last frame then.
     Providers(Vec<ProviderPreset>),
-    /// The answer to [`ToWorker::ListModels`], and the last frame then.
+    /// The answer to [`ToWorker::ListModels`] or [`ToWorker::AgentModels`], and the last frame then.
     Models(Vec<DiscoveredModel>),
     /// The answer to [`ToWorker::AccountStatus`], and the last frame then.
     AccountStatus(AccountStatus),

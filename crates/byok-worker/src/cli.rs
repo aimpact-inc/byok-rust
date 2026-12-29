@@ -23,14 +23,14 @@ use app_server::Rules;
 use async_trait::async_trait;
 use byok_kernel::Executor;
 use byok_runtime::{
-    AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, FailureClass,
-    Found, Launch, OpenError, ProviderKey, Runtime, SearchCapability, SearchCostClass, Session,
-    SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput,
+    AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, DiscoveredModel,
+    FailureClass, Found, Launch, OpenError, ProviderKey, Runtime, SearchCapability,
+    SearchCostClass, Session, SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput,
 };
 use oar::{
     ApprovalPolicy, ConfigurationCategory, ControlOutcome, EventBody, Installation,
-    InstallationCode, McpServer, McpStartupStatus, ProbeOptions, RejectionCode, ResponseBody,
-    SessionOptions, Subscription, UserConfiguration,
+    InstallationCode, ListModelsResult, McpServer, McpStartupStatus, ModelEntry, ProbeOptions,
+    RejectionCode, ResponseBody, SessionOptions, Subscription, UserConfiguration,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -56,6 +56,8 @@ const DISPOSE_WITHIN: Duration = Duration::from_secs(4);
 const BEGIN_WITHIN: Duration = Duration::from_secs(60);
 /// How long the agent may take to tell what it is signed in with, or what the user has configured.
 const ASKED_WITHIN: Duration = Duration::from_secs(25);
+/// How long the agent may take to list its models. Some start a session of their own for it.
+const LISTED_WITHIN: Duration = Duration::from_secs(60);
 /// Between two tries to reach a turn.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 
@@ -700,6 +702,25 @@ impl Cli {
     }
 }
 
+/// An agent can list its default under that name, which is what a launch without a model gets.
+fn selectable(models: Vec<ModelEntry>) -> Vec<DiscoveredModel> {
+    let models = models.into_iter();
+    models
+        .filter(|model| model.disabled.is_none() && model.id != "default")
+        .map(|model| DiscoveredModel {
+            id: model.id,
+            name: model.display_name,
+            context_window: None,
+            max_tokens: None,
+            supports_tools: None,
+            input_modalities: None,
+            supports_reasoning: None,
+            native_apis: Vec::new(),
+            recommended: None,
+        })
+        .collect()
+}
+
 fn command(found: &Installation) -> Result<&Path, OpenError> {
     found.command().map_err(failed)
 }
@@ -754,6 +775,17 @@ impl Runtime for Cli {
             .account()?
             .usage(self.agent.oar, &found, &launch, ASKED_WITHIN)
             .await
+    }
+
+    async fn models(&self, launch: Launch) -> Result<Vec<DiscoveredModel>, OpenError> {
+        let found = self.agent.installation(&launch).await?;
+        let query = subscription::query_options(&launch, LISTED_WITHIN);
+        let agent = oar::runtime(self.agent.oar).map_err(failed)?;
+        match agent.list_models(&found, &query).await.map_err(failed)? {
+            ListModelsResult::Ok { models } => Ok(selectable(models)),
+            ListModelsResult::Unauthenticated { .. } => Err(OpenError::Missing("login".into())),
+            ListModelsResult::Unsupported { .. } => Err(OpenError::Unsupported("models".into())),
+        }
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {

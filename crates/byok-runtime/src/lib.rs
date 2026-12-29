@@ -711,7 +711,7 @@ pub struct ProviderPreset {
     pub routes: Vec<ProviderRoute>,
 }
 
-/// A model row returned by live endpoint discovery.
+/// A model that a service or an agent offers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredModel {
@@ -1467,6 +1467,12 @@ pub trait Runtime: Send + Sync {
         Ok(AccountUsage::Unsupported {
             reason: "capability_unavailable".into(),
         })
+    }
+
+    /// The models that a [`Launch::model`] can name with the sign-in of `launch.env`, in the order of
+    /// the agent and without those that it has turned off. Starts no session.
+    async fn models(&self, _launch: Launch) -> Result<Vec<DiscoveredModel>, OpenError> {
+        Err(OpenError::Unsupported("models".into()))
     }
 
     /// Computes the exact first-request body digest and tool definitions without keys, network,
