@@ -704,28 +704,81 @@ async fn blocked_domains_reach_the_providers_that_take_one_list() {
     }
 }
 
+async fn dropping_provider() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (format!("http://{address}/search"), hits)
+}
+
 #[tokio::test]
-async fn an_ignored_filter_or_another_shape_is_an_error_and_the_pool_goes_on() {
+async fn only_pre_send_filter_gaps_and_capacity_codes_advance_to_the_next_provider() {
     let good = SearchToolProvider::Exa;
+    let asked = json!({ "query": "rust", "allowedDomains": ["example.com"] });
     for provider in PROVIDERS {
         let elsewhere = answer_of(provider, "https://notexample.com/").to_string();
         for body in [
             elsewhere,
             json!({ "results": {}, "data": [], "web": [] }).to_string(),
         ] {
-            let asked = json!({ "query": "rust", "allowedDomains": ["example.com"] });
             let (bad, hits) = mock_provider(body).await;
-            let alone = ask(vec![target_at(provider, bad.clone())], asked.clone()).await;
-            assert!(alone.is_err(), "{provider:?}: {alone:?}");
-
             let next = answer_of(good, "https://example.com/").to_string();
-            let (next, _) = mock_provider(next).await;
+            let (next, next_hits) = mock_provider(next).await;
             let pool = vec![target_at(provider, bad), target_at(good, next)];
-            let found = ask(pool, asked).await.unwrap();
-            assert_eq!(found["results"][0]["url"], "https://example.com/");
-            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            let err = ask(pool, asked.clone()).await;
+            assert!(err.is_err(), "{provider:?}: {err:?}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{provider:?}");
+            assert_eq!(next_hits.load(Ordering::SeqCst), 0, "{provider:?}");
         }
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let (bad, hits, _) = provider_response(status, String::new()).await;
+            let next = answer_of(good, "https://example.com/").to_string();
+            let (next, next_hits) = mock_provider(next).await;
+            let pool = vec![target_at(provider, bad), target_at(good, next)];
+            let err = ask(pool, asked.clone()).await;
+            assert!(err.is_err(), "{provider:?} {status}: {err:?}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{provider:?} {status}");
+            assert_eq!(next_hits.load(Ordering::SeqCst), 0, "{provider:?} {status}");
+        }
+        let (bad, hits) = dropping_provider().await;
+        let next = answer_of(good, "https://example.com/").to_string();
+        let (next, next_hits) = mock_provider(next).await;
+        let pool = vec![target_at(provider, bad), target_at(good, next)];
+        let err = ask(pool, asked.clone()).await;
+        assert!(err.is_err(), "{provider:?} drop: {err:?}");
+        assert!(hits.load(Ordering::SeqCst) >= 1, "{provider:?} drop");
+        assert_eq!(next_hits.load(Ordering::SeqCst), 0, "{provider:?} drop");
     }
+
+    let (searxng, searxng_hits) =
+        mock_provider(answer_of(SearchToolProvider::Searxng, "https://example.com/").to_string())
+            .await;
+    let (exa, exa_hits) = mock_provider(answer_of(good, "https://example.com/").to_string()).await;
+    let found = ask(
+        vec![
+            target_at(SearchToolProvider::Searxng, searxng),
+            target_at(good, exa),
+        ],
+        json!({ "query": "rust", "recencyDays": 7 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(found["results"][0]["url"], "https://example.com/");
+    assert_eq!(searxng_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(exa_hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

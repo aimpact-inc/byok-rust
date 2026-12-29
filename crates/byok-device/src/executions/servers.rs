@@ -13,11 +13,14 @@ use serde_json::Deserializer;
 use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
 
+const SEARCH_TOOL_FULL_NAME: &str = "mcp__byokwebsearch__byok_web_search";
+
 /// In the order in which the session has them. What is compared before the claim, stored with the
 /// session and opened for it comes from the one list here.
 pub(super) struct Servers {
     pub message: Option<Arc<SendMessage>>,
     pub submit: Option<Arc<SubmitResult>>,
+    host_gates_search: bool,
     memory: Option<MemoryAccess>,
     all: Vec<Server>,
     pub index: Index,
@@ -40,6 +43,7 @@ impl Servers {
         let mut servers = Self {
             message: None,
             submit: None,
+            host_gates_search: false,
             memory: work.memory.as_ref().map(|memory| memory.access()),
             all: Vec::new(),
             index: Index::default(),
@@ -59,7 +63,22 @@ impl Servers {
             servers.push(tools.clone(), Some(servers.index.bind(tools.id.clone())));
         }
         if let Some(search) = work.tools.as_ref().and_then(|tools| tools.search.clone()) {
-            servers.push(search, None);
+            let has_custom_gate = work
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.search_has_gate);
+            // With its own rules the runtime has no gate, and the gateway asks for every server.
+            if work.host_approves && !work.own_rules && !has_custom_gate {
+                servers.host_gates_search = true;
+                let permission = Arc::new(HostSearchPermission {
+                    at: at.clone(),
+                    inner: search.clone(),
+                    secrets: servers.secrets.clone(),
+                });
+                servers.push_with_permission(search, permission, None);
+            } else {
+                servers.push(search, None);
+            }
         }
         if let Some(most_bytes) = work.message {
             let message = Arc::new(SendMessage::new(at.clone(), most_bytes));
@@ -82,13 +101,22 @@ impl Servers {
     }
 
     fn push(&mut self, server: Arc<impl Tools + Permission + 'static>, recorder: Option<Recorder>) {
+        self.push_with_permission(server.clone(), server, recorder);
+    }
+
+    fn push_with_permission(
+        &mut self,
+        tools: Arc<dyn Tools>,
+        permission: Arc<dyn Permission>,
+        recorder: Option<Recorder>,
+    ) {
         let discreet = Discreet {
-            tools: server.clone(),
+            tools,
             secrets: self.secrets.clone(),
         };
         self.all.push(Server {
             tools: Arc::new(discreet),
-            permission: server,
+            permission,
             recorder,
         });
     }
@@ -101,12 +129,13 @@ impl Servers {
     pub fn own_tools(&self) -> Vec<&'static str> {
         let message = self.message.as_ref().map(|_| SendMessage::NAME);
         let submit = self.submit.as_ref().map(|_| SubmitResult::NAME);
+        let search = self.host_gates_search.then_some(SEARCH_TOOL_FULL_NAME);
         let memory: &[_] = match self.memory {
             Some(MemoryAccess::ReadWrite) => &[AgentMemory::RECALL, AgentMemory::SAVE],
             Some(MemoryAccess::Read) => &[AgentMemory::RECALL],
             None => &[],
         };
-        let own = message.into_iter().chain(submit);
+        let own = message.into_iter().chain(submit).chain(search);
         own.chain(memory.iter().copied()).collect()
     }
 
@@ -173,6 +202,24 @@ impl Servers {
         let secrets = secrets.filter(|secret| !secret.is_empty());
         let secrets = secrets.map(|secret| Zeroizing::new(secret.to_owned()));
         let _ = self.secrets.0.set(secrets.collect());
+    }
+}
+
+struct HostSearchPermission {
+    at: At,
+    inner: Arc<dyn Permission>,
+    secrets: Arc<Secrets>,
+}
+
+#[async_trait]
+impl Permission for HostSearchPermission {
+    async fn ask(&self, call: &ToolCall) -> Result<Grant, String> {
+        // The question goes to the Host.
+        self.secrets.check(&call.arguments)?;
+        match super::authorize_gateway_tool(&self.at, call).await {
+            Verdict::Allow => self.inner.ask(call).await,
+            Verdict::Deny { reason } => Err(reason),
+        }
     }
 }
 

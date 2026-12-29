@@ -6113,6 +6113,27 @@ mod host_search {
         text(&events)
     }
 
+    async fn search_events(session: &mut Session, arguments: &str) -> (String, Vec<Value>) {
+        let (events, end) = ask(session, format!("use web_search {arguments}")).await;
+        assert_eq!(end, TurnEnd::Completed);
+        let obs = events
+            .iter()
+            .filter_map(|event| {
+                let Event::ToolEnded {
+                    output: Some(byok_runtime::ToolText::Whole(raw)),
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                assert!(!raw.contains(TOKEN), "{raw}");
+                let parsed: Value = serde_json::from_str(raw).ok()?;
+                parsed.pointer("/result/details/hostSearch").cloned()
+            })
+            .collect();
+        (text(&events), obs)
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn every_filter_reaches_the_service_and_the_answer_names_its_sources() {
         let rig = Rig::new();
@@ -6121,7 +6142,14 @@ mod host_search {
         let mut session = rig.open(launch(&rig, &service, FAKE.into())).await.unwrap();
         let arguments = r#"{"query":"rust","count":2,"allowedDomains":["rust-lang.org"],
             "blockedDomains":["spam.example"],"recencyDays":7}"#;
-        assert_eq!(search(&mut session, arguments).await, "a language");
+        let (answer_text, obs) = search_events(&mut session, arguments).await;
+        assert_eq!(answer_text, "a language");
+        assert_eq!(obs.len(), 1, "{obs:?}");
+        assert_eq!(obs[0]["sentCount"], 1);
+        assert_eq!(obs[0]["channel"], "delegated_native");
+        assert_eq!(obs[0]["extraFeePossible"], false);
+        assert_eq!(obs[0]["error"], Value::Null);
+        assert_eq!(obs[0]["citations"].as_array().unwrap().len(), 2);
 
         let asked = service.asked();
         assert_eq!(asked.len(), 1);
@@ -6187,11 +6215,15 @@ mod host_search {
         assert_eq!(answer["structuredContent"]["sources"], expected_sources);
         assert_eq!(answer["details"]["results"], expected_sources);
 
-        let rejected = search(&mut session, arguments).await;
+        let (rejected, obs) = search_events(&mut session, arguments).await;
         assert!(
             rejected.contains("fast_path_domain_filter_ignored"),
             "{rejected}"
         );
+        assert_eq!(obs.len(), 1, "{obs:?}");
+        assert_eq!(obs[0]["sentCount"], 1);
+        assert_eq!(obs[0]["error"], "fast_path_domain_filter_ignored");
+        assert_eq!(obs[0]["citations"], json!([]));
         assert_eq!(service.asked().len(), 2);
         session.control.close().await.unwrap();
         assert_eq!(runs(&rig), Vec::<String>::new());
@@ -6212,27 +6244,39 @@ mod host_search {
             (None, "fast_path_network_error"),
         ] {
             service.replies.lock().unwrap().push_back(reply);
-            let answer = search(&mut session, QUERY).await;
+            let (answer, obs) = search_events(&mut session, QUERY).await;
             assert!(answer.contains(why), "{answer}");
+            assert_eq!(obs.len(), 1, "{why}: {obs:?}");
+            assert_eq!(obs[0]["sentCount"], 1, "{why}: {obs:?}");
+            assert_eq!(obs[0]["error"], why, "{why}: {obs:?}");
             sent += 1;
             assert_eq!(service.asked().len(), sent, "{why}");
         }
 
         // Codex would take the query then, but it has no such filter.
         fs::remove_file(rig.stage.path("codex/config.toml")).unwrap();
-        for (arguments, why) in [
+        for (arguments, why, code) in [
             (
                 r#"{"query":"rust","blockedDomains":["spam.example"]}"#,
+                "cli_filters_unsupported",
                 "cli_filters_unsupported",
             ),
             (
                 r#"{"query":"rust","recencyDays":7}"#,
                 "cli_filters_unsupported",
+                "cli_filters_unsupported",
             ),
-            (r#"{"query":"rust","region":"ch"}"#, "unknown field"),
+            (
+                r#"{"query":"rust","region":"ch"}"#,
+                "unknown field",
+                "invalid_arguments",
+            ),
         ] {
-            let answer = search(&mut session, arguments).await;
+            let (answer, obs) = search_events(&mut session, arguments).await;
             assert!(answer.contains(why), "{answer}");
+            assert_eq!(obs.len(), 1, "{why}: {obs:?}");
+            assert_eq!(obs[0]["sentCount"], 0, "{why}: {obs:?}");
+            assert_eq!(obs[0]["error"], code, "{why}: {obs:?}");
         }
         assert_eq!(service.asked().len(), sent);
 

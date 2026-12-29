@@ -221,42 +221,8 @@ impl PiTools {
             }
             return Err("there is no such tool".into());
         }
-        if name == "web_search"
-            && let Some(config) = &self.host_search
-        {
-            let query: SearchQuery = serde_json::from_value(arguments)
-                .map_err(|error| format!("invalid web_search arguments: {error}"))?;
-            let response = tokio::select! {
-                biased;
-                () = cancelled => return Err("the call was cancelled".into()),
-                res = crate::search::execute_delegated_search(
-                    config,
-                    &query,
-                    &crate::search::OarCodexFallback,
-                    None,
-                ) => res,
-            }
-            .map_err(|error| error.to_string())?;
-            let mut text = response.summary.clone().unwrap_or_default();
-            if text.is_empty() && !response.provenance.citations.is_empty() {
-                text = response
-                    .provenance
-                    .citations
-                    .iter()
-                    .map(|citation| citation.url.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-            let details = json!({
-                "results": response.provenance.citations,
-                "provenance": response.provenance,
-            });
-            return Ok(json!({
-                "content": [{"type": "text", "text": text}],
-                "isError": false,
-                "structuredContent": host_search_structured_content(&response),
-                "details": details,
-            }));
+        if name == "web_search" && self.host_search.is_some() {
+            return self.call_host_search(arguments, cancelled).await.0;
         }
         if self.definitions_of_built_in().any(|tool| tool.name == name) {
             return Ok(result(
@@ -275,6 +241,101 @@ impl PiTools {
             } => result,
         }
     }
+    pub(super) async fn call_host_search(
+        &self,
+        arguments: Value,
+        cancelled: impl Future<Output = ()> + Send,
+    ) -> (Result<Value, String>, Value) {
+        let Some(config) = &self.host_search else {
+            return (
+                Err("there is no such tool".into()),
+                host_search_failure_observation(0, "disabled"),
+            );
+        };
+        let query: SearchQuery = match serde_json::from_value(arguments) {
+            Ok(query) => query,
+            Err(error) => {
+                return (
+                    Err(format!("invalid web_search arguments: {error}")),
+                    host_search_failure_observation(0, "invalid_arguments"),
+                );
+            }
+        };
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let (res, obs) = tokio::select! {
+            biased;
+            () = cancelled => {
+                return (
+                    Err("the call was cancelled".into()),
+                    host_search_failure_observation(
+                        sent.load(std::sync::atomic::Ordering::SeqCst),
+                        "cancelled",
+                    ),
+                );
+            }
+            pair = crate::search::execute_delegated_search_observed(
+                config,
+                &query,
+                &crate::search::OarCodexFallback,
+                None,
+                &sent,
+            ) => pair,
+        };
+        let observation = host_search_observation_json(&obs);
+        let response = match res {
+            Ok(response) => response,
+            Err(error) => return (Err(error.to_string()), observation),
+        };
+        let mut text = response.summary.clone().unwrap_or_default();
+        if text.is_empty() && !response.provenance.citations.is_empty() {
+            text = response
+                .provenance
+                .citations
+                .iter()
+                .map(|citation| citation.url.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        let details = json!({
+            "results": response.provenance.citations,
+            "provenance": response.provenance,
+        });
+        let value = json!({
+            "content": [{"type": "text", "text": text}],
+            "isError": false,
+            "structuredContent": host_search_structured_content(&response),
+            "details": details,
+        });
+        (Ok(value), observation)
+    }
+
+    pub(super) fn has_host_search(&self) -> bool {
+        self.host_search.is_some()
+    }
+}
+
+pub(super) fn host_search_failure_observation(sent_count: usize, error: &str) -> Value {
+    json!({
+        "sentCount": sent_count,
+        "channel": Value::Null,
+        "extraFeePossible": Value::Null,
+        "degradedFrom": Value::Null,
+        "degradedReason": Value::Null,
+        "citations": [],
+        "error": error,
+    })
+}
+
+fn host_search_observation_json(obs: &crate::search::DelegatedSearchObservation) -> Value {
+    json!({
+        "sentCount": obs.sent_count,
+        "channel": obs.channel,
+        "extraFeePossible": obs.extra_fee_possible,
+        "degradedFrom": obs.degraded_from,
+        "degradedReason": obs.degraded_reason,
+        "citations": obs.citations,
+        "error": obs.error,
+    })
 }
 
 impl Image {

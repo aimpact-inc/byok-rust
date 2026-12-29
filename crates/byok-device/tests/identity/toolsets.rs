@@ -21,12 +21,12 @@ use byok_device::search::{
 };
 use byok_device::toolsets::{BadToolset, TaskTools, Toolset, Toolsets};
 use byok_device::workspaces::{Admission as _, AgentWorkspaces, Place};
-use byok_kernel::device::{Execution, Message, Offer, Report};
+use byok_kernel::device::{self, Execution, Message, Offer, Report};
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, TurnEnd, UserInput,
+    SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, UserInput, Verdict,
 };
 use byok_store::{SqliteJournal, SqliteProfileStore};
 use byok_wire::proof::{DeviceKeyRow, Envelope, ExpectedBinding, TaskAssertionClaims};
@@ -34,6 +34,7 @@ use byok_wire::v9::common::ToolsetId;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
@@ -623,6 +624,488 @@ async fn an_agent_searches_through_the_pool_that_the_user_configured() {
     let paid = pool(SearchToolProvider::Tavily, "https://search.invalid/");
     let failed = searched(SearchRoute::Tool(paid)).await;
     assert_eq!(failed, "search provider request failed");
+}
+
+#[derive(Debug)]
+struct RecordingSearchGate {
+    allow: Arc<AtomicBool>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl ToolGate for RecordingSearchGate {
+    async fn authorize(&self, call: &ToolCall) -> Verdict {
+        self.calls.lock().unwrap().push(call.name.clone());
+        if self.allow.load(Ordering::SeqCst) {
+            Verdict::Allow
+        } else {
+            Verdict::Deny {
+                reason: "denied by search gate".into(),
+            }
+        }
+    }
+}
+
+async fn counting_search_service() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let body = json!({ "results": [
+        { "url": "https://example.com/found", "title": "Found", "content": "It is here." },
+    ] })
+    .to_string();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buffer = [0; 4096];
+            let _ = socket.read(&mut buffer).await;
+            count.fetch_add(1, Ordering::SeqCst);
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(answer.as_bytes()).await;
+        }
+    });
+    (format!("http://{address}/search"), hits)
+}
+
+#[tokio::test]
+async fn search_gate_blocks_denied_calls_when_host_does_not_approve() {
+    let (here, hits) = counting_search_service().await;
+    let allow = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(RecordingSearchGate {
+        allow: allow.clone(),
+        calls: calls.clone(),
+    });
+    let run_once = |gate: Arc<RecordingSearchGate>, here: String| async move {
+        let (host, device) = (Host::start(), Device::new());
+        let identity = paired(&host, &device).await;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("root");
+        let root = DeviceRoot::open(&root).unwrap();
+        let providers = Providers::open(&root, Box::new(Nothing)).unwrap();
+        let runtimes = Runtimes::new(
+            vec![Candidate {
+                runtime: Arc::new(GatedAgent {
+                    descriptor: Descriptor {
+                        id: Executor::new("searches").unwrap(),
+                        mcp_servers: true,
+                        resume: true,
+                        read_only: true,
+                        search_capability: Some(SearchCapability {
+                            native_search: true,
+                            ..SearchCapability::default()
+                        }),
+                        ..ScriptedRuntime::plain().descriptor().clone()
+                    },
+                    calls: 1,
+                }),
+                executable: None,
+            }],
+            Arc::new(providers),
+        );
+        let search = Search::open(&root, Box::new(device.secrets())).unwrap();
+        search
+            .put(
+                WebSearch {
+                    route: SearchRoute::Tool(pool(SearchToolProvider::Searxng, &here)),
+                    max_searches: None,
+                },
+                [(
+                    "key".into(),
+                    SlotChange::Set(vec![ProviderKey::new("search-key".into())]),
+                )]
+                .into(),
+            )
+            .unwrap();
+        let runtimes = runtimes.with_search(Arc::new(search));
+        let transport = transport(&identity);
+        let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
+        let profiles = Arc::new(transport.profiles(Arc::new(store)));
+        let admission = TaskAdmission::new(
+            runtimes,
+            BTreeMap::new(),
+            false,
+            Arc::new(transport.blobs()),
+            outbox(&transport, directory.path(), profiles).await,
+        )
+        .with_search_gate(gate);
+        let (post, mut arrived) = mpsc::unbounded_channel();
+        let homes = root.recover().await;
+        let workspaces = AgentWorkspaces::new(&homes, Arc::new(admission));
+        let journal = SqliteJournal::open(&directory.path().join("journal")).unwrap();
+        let (journal, outbox) = (Arc::new(journal), Arc::new(Post(post)));
+        let executions = Executions::open(homes, journal, Arc::new(workspaces), outbox)
+            .await
+            .unwrap();
+        let content = content("task-1", "fresh", &[], &harness("searches"));
+        let mut content: Value = serde_json::from_str(&content).unwrap();
+        content["payload"]["instruction"] = json!(r#"{"query":"rust"}"#);
+        content["payload"]["coordinator"] = json!(true);
+        let offer = offer("task-1");
+        let attempt = offer.attempt.clone();
+        executions.offer(offer, content.to_string()).await.unwrap();
+        let (claim, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+        assert!(matches!(claim, Message::Claim { .. }), "{claim:?}");
+        executions.claim_accepted(&attempt);
+        let (start, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+        assert_eq!(start, Message::Start);
+        let (message, said) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                message,
+                Message::Settle {
+                    report: Report::Completed,
+                    ..
+                }
+            ),
+            "{message:?}"
+        );
+        executions.report_answered(&attempt);
+        timeout(LONG, executions.stop()).await.unwrap();
+        said.unwrap()
+    };
+
+    let denied = run_once(gate.clone(), here.clone()).await;
+    assert!(denied.contains("denied by search gate"), "{denied}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["mcp__byokwebsearch__byok_web_search".to_owned()]
+    );
+
+    allow.store(true, Ordering::SeqCst);
+    let allowed = run_once(gate, here).await;
+    assert!(allowed.contains("https://example.com/found"), "{allowed}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[derive(Debug)]
+struct GatedAgent {
+    descriptor: Descriptor,
+    calls: usize,
+}
+
+#[derive(Debug)]
+struct GatedPlaying {
+    server: String,
+    tool_gate: Option<Arc<dyn ToolGate>>,
+    calls: usize,
+    events: Mutex<Option<mpsc::Sender<Event>>>,
+}
+
+#[async_trait]
+impl Runtime for GatedAgent {
+    fn descriptor(&self) -> &Descriptor {
+        &self.descriptor
+    }
+
+    async fn probe(&self, _: Launch) -> Result<Found, OpenError> {
+        Ok(Found {
+            executable: "/agent".into(),
+            version: None,
+        })
+    }
+
+    async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
+        let (sender, events) = mpsc::channel(8);
+        let control = Arc::new(GatedPlaying {
+            server: launch.mcp_servers[0].url.clone(),
+            tool_gate: launch.tool_gate,
+            calls: self.calls,
+            events: Mutex::new(Some(sender)),
+        });
+        Ok(Session { control, events })
+    }
+}
+
+#[async_trait]
+impl Control for GatedPlaying {
+    fn session_ref(&self) -> SessionRef {
+        SessionRef("session-gated".into())
+    }
+
+    async fn prompt(&self, _prompt: UserInput) -> Result<(), ControlError> {
+        let events = self.events.lock().unwrap().clone().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let server = self.server.clone();
+        let gate = self.tool_gate.clone();
+        let calls = self.calls;
+        tokio::spawn(async move {
+            if let Some(gate) = gate {
+                // Runtime gate exempts the gateway-gated product search tool so Host is asked once.
+                let runtime_verdict = gate
+                    .authorize(&ToolCall {
+                        name: "mcp__byokwebsearch__byok_web_search".into(),
+                        arguments: r#"{"query":"rust"}"#.into(),
+                    })
+                    .await;
+                assert!(
+                    matches!(runtime_verdict, Verdict::Allow),
+                    "{runtime_verdict:?}"
+                );
+            }
+            // Listing tools under ToolGate stays unchanged and triggers neither approval nor HTTP.
+            let list_body =
+                json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/list" }).to_string();
+            let list_raw = client
+                .post(&server)
+                .body(list_body)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let list: Value = serde_json::from_str(&list_raw).unwrap();
+            assert_eq!(
+                list["result"]["tools"][0]["name"], BYOK_WEB_SEARCH_TOOL,
+                "{list}"
+            );
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": BYOK_WEB_SEARCH_TOOL, "arguments": { "query": "rust" } }
+            })
+            .to_string();
+            let call = async |client: &reqwest::Client, server: &str, body: &str| {
+                let answer = client.post(server).body(body.to_owned()).send().await;
+                let answer = answer.unwrap().text().await.unwrap();
+                let answer: Value = serde_json::from_str(&answer).unwrap();
+                answer["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let delta = if calls == 1 {
+                call(&client, &server, &body).await
+            } else {
+                let first = call(&client, &server, &body).await;
+                let second = call(&client, &server, &body).await;
+                let leak = call(&client, &server, &body.replace("rust", &server)).await;
+                json!({ "first": first, "second": second, "leak": leak }).to_string()
+            };
+            let _ = events.send(Event::Text { delta }).await;
+            let _ = events.send(Event::TurnEnded(TurnEnd::Completed)).await;
+        });
+        Ok(())
+    }
+
+    async fn steer(&self, _: UserInput) -> Result<(), ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    async fn interrupt(&self) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), StillRunning> {
+        self.events.lock().unwrap().take();
+        Ok(())
+    }
+}
+
+struct GatePost {
+    messages: mpsc::UnboundedSender<(Message, Option<String>)>,
+    asks: mpsc::UnboundedSender<(AttemptId, ApprovalId, ToolCall)>,
+}
+
+impl Outbox for GatePost {
+    fn encode(
+        &self,
+        _: &Execution,
+        _: &str,
+        turn: Option<&Turn>,
+        _: Option<&NoTurn>,
+        _: Option<&str>,
+    ) -> Result<String, Unsealable> {
+        Ok(turn.map(|turn| turn.text.clone()).unwrap_or_default())
+    }
+
+    fn encode_closed(&self, _: &Execution, _: &str) -> String {
+        unreachable!("no execution here is sealed")
+    }
+
+    fn ask(
+        &self,
+        attempt: &AttemptId,
+        _offer: &str,
+        approval: ApprovalId,
+        call: ToolCall,
+    ) -> Result<(), Unsealable> {
+        let _ = self.asks.send((attempt.clone(), approval, call));
+        Ok(())
+    }
+
+    fn encode_message(
+        &self,
+        _: &AttemptId,
+        _: &str,
+        _: &SessionRef,
+        _: &MessageId,
+        _: &str,
+    ) -> Option<String> {
+        unreachable!("no offer here asks for a message")
+    }
+
+    fn send(&self, _: &AttemptId, outgoing: Outgoing) {
+        if let Outgoing::Execution { message, bytes, .. } = outgoing {
+            let _ = self.messages.send((message, bytes));
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_approves_gates_product_search_once_at_the_gateway() {
+    product_search_is_asked_once(false).await;
+    // The runtime follows the rules of its user and has no gate.
+    product_search_is_asked_once(true).await;
+}
+
+async fn product_search_is_asked_once(own_rules: bool) {
+    let (here, hits) = counting_search_service().await;
+    let (host, device) = (Host::start(), Device::new());
+    let identity = paired(&host, &device).await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap().join("root");
+    let root = DeviceRoot::open(&root).unwrap();
+    let providers = Providers::open(&root, Box::new(Nothing)).unwrap();
+    let runtimes = Runtimes::new(
+        vec![Candidate {
+            runtime: Arc::new(GatedAgent {
+                descriptor: Descriptor {
+                    id: Executor::new("able").unwrap(),
+                    mcp_servers: true,
+                    tool_gate: !own_rules,
+                    resume: true,
+                    read_only: true,
+                    ..ScriptedRuntime::plain().descriptor().clone()
+                },
+                calls: 2,
+            }),
+            executable: None,
+        }],
+        Arc::new(providers),
+    );
+    let search = Search::open(&root, Box::new(device.secrets())).unwrap();
+    search
+        .put(
+            WebSearch {
+                route: SearchRoute::Tool(pool(SearchToolProvider::Searxng, &here)),
+                max_searches: None,
+            },
+            [(
+                "key".into(),
+                SlotChange::Set(vec![ProviderKey::new("search-key".into())]),
+            )]
+            .into(),
+        )
+        .unwrap();
+    let mut runtimes = runtimes.with_search(Arc::new(search));
+    if own_rules {
+        runtimes = runtimes.with_own_rules([Executor::new("able").unwrap()].into());
+    }
+    let transport = transport(&identity);
+    let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
+    let profiles = Arc::new(transport.profiles(Arc::new(store)));
+    let admission = TaskAdmission::new(
+        runtimes,
+        BTreeMap::new(),
+        true,
+        Arc::new(transport.blobs()),
+        outbox(&transport, directory.path(), profiles).await,
+    );
+    let (post, mut arrived) = mpsc::unbounded_channel();
+    let (ask_tx, mut asked) = mpsc::unbounded_channel();
+    let homes = root.recover().await;
+    let workspaces = AgentWorkspaces::new(&homes, Arc::new(admission));
+    let journal = SqliteJournal::open(&directory.path().join("journal")).unwrap();
+    let executions = Executions::open(
+        homes,
+        Arc::new(journal),
+        Arc::new(workspaces),
+        Arc::new(GatePost {
+            messages: post,
+            asks: ask_tx,
+        }),
+    )
+    .await
+    .unwrap();
+    let content = content("task-1", "fresh", &[], &harness("able"));
+    let mut content: Value = serde_json::from_str(&content).unwrap();
+    content["payload"]["instruction"] = json!(r#"{"query":"rust"}"#);
+    let offer = offer("task-1");
+    let attempt = offer.attempt.clone();
+    executions.offer(offer, content.to_string()).await.unwrap();
+    let (claim, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+    assert!(matches!(claim, Message::Claim { .. }), "{claim:?}");
+    executions.claim_accepted(&attempt);
+    let (start, _) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+    assert_eq!(start, Message::Start);
+
+    // First call: Host denies -> 0 HTTP requests sent.
+    let (req_attempt, approval, call) = timeout(LONG, asked.recv()).await.unwrap().unwrap();
+    assert_eq!(req_attempt, attempt);
+    assert_eq!(call.name, "mcp__byokwebsearch__byok_web_search");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    executions
+        .host_decided(
+            &attempt,
+            approval,
+            device::Verdict::Deny {
+                reason: "host refused search".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Second call: Host allows -> 1 HTTP request sent.
+    let (_, approval, call) = timeout(LONG, asked.recv()).await.unwrap().unwrap();
+    assert_eq!(call.name, "mcp__byokwebsearch__byok_web_search");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    executions
+        .host_decided(&attempt, approval, device::Verdict::Allow)
+        .await
+        .unwrap();
+
+    let (message, said) = timeout(LONG, arrived.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(
+            message,
+            Message::Settle {
+                report: Report::Completed,
+                ..
+            }
+        ),
+        "{message:?}"
+    );
+    let out: Value = serde_json::from_str(&said.unwrap()).unwrap();
+    assert!(
+        out["first"]
+            .as_str()
+            .unwrap()
+            .contains("host refused search"),
+        "{out}"
+    );
+    assert!(
+        out["second"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.com/found"),
+        "{out}"
+    );
+    // A question about a call with this address would take it to the Host.
+    let leak = out["leak"].as_str().unwrap();
+    assert!(leak.contains("contain the provider key"), "{out}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(asked.try_recv().is_err());
+    executions.report_answered(&attempt);
+    timeout(LONG, executions.stop()).await.unwrap();
 }
 
 #[tokio::test]

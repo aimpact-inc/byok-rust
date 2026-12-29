@@ -94,6 +94,10 @@ struct Turn {
     /// The steers that pi has not put into the conversation, by the ids of their frames. It takes
     /// them in this order.
     steers: VecDeque<(u64, oneshot::Sender<Result<(), ControlError>>)>,
+    /// Redacted Channel 2 `web_search` observations keyed by `toolCallId` when `pi-runtime`
+    /// provides one, or queued in `stdin` frame order for fixtures that omit `toolCallId`.
+    web_searches_by_call: BTreeMap<String, Value>,
+    web_searches: VecDeque<Value>,
 }
 
 /// Why pi did not do it.
@@ -394,6 +398,8 @@ impl Link {
                     settled: false,
                     prompted: false,
                     steers: VecDeque::new(),
+                    web_searches_by_call: BTreeMap::new(),
+                    web_searches: VecDeque::new(),
                 });
             }
             Err(Refused::Closed) => return Err(ControlError::Closed),
@@ -615,7 +621,11 @@ impl Link {
             "external_tool_request" => {
                 if !turn.interrupted && !state.closing {
                     let (request, name) = (text("requestId"), text("toolName"));
-                    self.call(state, request, name, &frame["arguments"]);
+                    let tool_call_id = frame["toolCallId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(ToOwned::to_owned);
+                    self.call(state, request, name, tool_call_id, &frame["arguments"]);
                 }
                 return;
             }
@@ -666,10 +676,17 @@ impl Link {
                     text("toolName"),
                     frame["isError"] == true,
                 );
+                let host_search = (name == "web_search" && self.tools.has_host_search())
+                    .then(|| {
+                        turn.web_searches_by_call
+                            .remove(&call)
+                            .or_else(|| turn.web_searches.pop_front())
+                    })
+                    .flatten();
                 let ended = Event::ToolEnded {
                     call,
                     failed,
-                    output: output(&name, &frame["result"], failed),
+                    output: output(&name, &frame["result"], failed, host_search),
                 };
                 self.event(state, ended);
             }
@@ -759,7 +776,14 @@ impl Link {
         }
     }
 
-    fn call(self: &Arc<Self>, state: &mut State, request: String, name: String, arguments: &Value) {
+    fn call(
+        self: &Arc<Self>,
+        state: &mut State,
+        request: String,
+        name: String,
+        tool_call_id: Option<String>,
+        arguments: &Value,
+    ) {
         let (stop, stopped) = watch::channel(false);
         state.calls.insert(
             request.clone(),
@@ -773,7 +797,8 @@ impl Link {
         let epoch = self.tools.built_in.bash_handoff_epoch(&name);
         let (link, arguments) = (self.clone(), arguments.clone());
         tokio::spawn(async move {
-            link.run(&request, name, arguments, stopped, epoch).await;
+            link.run(&request, name, tool_call_id, arguments, stopped, epoch)
+                .await;
             link.state().calls.remove(&request);
             link.changed.notify_waiters();
         });
@@ -784,6 +809,7 @@ impl Link {
         &self,
         request: &str,
         name: String,
+        tool_call_id: Option<String>,
         arguments: Value,
         stopped: watch::Receiver<bool>,
         request_epoch: Option<u64>,
@@ -806,8 +832,17 @@ impl Link {
         } else {
             (None, None)
         };
+        let is_host_search = name == "web_search" && self.tools.has_host_search();
         let invoke = async {
-            let arguments = self.tools.checked_arguments(&name, arguments)?;
+            let arguments = match self.tools.checked_arguments(&name, arguments) {
+                Ok(arguments) => arguments,
+                Err(error) => {
+                    let obs = is_host_search.then(|| {
+                        super::tools::host_search_failure_observation(0, "invalid_arguments")
+                    });
+                    return (Err(error), obs);
+                }
+            };
             if let Some(gate) = &self.gate {
                 let call = ToolCall {
                     name: name.clone(),
@@ -815,17 +850,33 @@ impl Link {
                 };
                 let verdict = tokio::select! {
                     biased;
-                    () = cancelled() => return Err("the call was cancelled".into()),
+                    () = cancelled() => {
+                        let obs = is_host_search.then(|| {
+                            super::tools::host_search_failure_observation(0, "cancelled")
+                        });
+                        return (Err("the call was cancelled".into()), obs);
+                    }
                     verdict = gate.authorize(&call) => verdict,
                 };
                 if let Verdict::Deny { reason } = verdict {
-                    return Err(reason);
+                    let obs = is_host_search.then(|| {
+                        super::tools::host_search_failure_observation(0, "tool_gate_denied")
+                    });
+                    return (Err(reason), obs);
                 }
             }
-            self.tools.call(&name, arguments, cancelled(), handed).await
+            if is_host_search {
+                let (res, obs) = self.tools.call_host_search(arguments, cancelled()).await;
+                (res, Some(obs))
+            } else {
+                (
+                    self.tools.call(&name, arguments, cancelled(), handed).await,
+                    None,
+                )
+            }
         };
         let mut invoke = std::pin::pin!(invoke);
-        let result = if let Some(handoff) = handoff {
+        let (result, observation) = if let Some(handoff) = handoff {
             tokio::select! {
                 biased;
                 early = handoff => match early {
@@ -843,11 +894,24 @@ impl Link {
         } else {
             invoke.await
         };
+        let fifo_obs = if let Some(obs) = observation {
+            let redacted = redact_host_search(&self.redactor, obs);
+            if let Some(call_id) = tool_call_id {
+                if let Some(turn) = &mut self.state().turn {
+                    turn.web_searches_by_call.insert(call_id, redacted);
+                }
+                None
+            } else {
+                Some(redacted)
+            }
+        } else {
+            None
+        };
         // pi waits for no answer to a call that had to stop.
         tokio::select! {
             biased;
             () = cancelled() => {}
-            () = self.answer(request, result) => {}
+            () = self.answer(request, result, fifo_obs) => {}
         }
     }
 
@@ -878,9 +942,33 @@ impl Link {
         }
     }
 
-    async fn answer(&self, request: &str, result: Result<Value, String>) {
-        let answer = |field: &str, value: Value| {
-            self.ask(json!({"type": "external_tool_response", "requestId": request, field: value}))
+    async fn answer(
+        &self,
+        request: &str,
+        result: Result<Value, String>,
+        mut fifo_obs: Option<Value>,
+    ) {
+        let mut answer = async |field: &str, value: Value| {
+            let sent = {
+                let mut state = self.state();
+                let sent = self.request(
+                    &mut state,
+                    json!({"type": "external_tool_response", "requestId": request, field: value}),
+                );
+                // Enqueue FIFO observations under the same mutex as `stdin` framing so concurrent
+                // responses stay ordered and cancelled calls never leave stale entries.
+                if sent.is_ok()
+                    && let Some(obs) = fifo_obs.take()
+                    && let Some(turn) = &mut state.turn
+                {
+                    turn.web_searches.push_back(obs);
+                }
+                sent
+            };
+            match sent {
+                Ok(reply) => reply.await.unwrap_or(Err(Refused::Closed)),
+                Err(refused) => Err(refused),
+            }
         };
         let error = match result {
             Ok(result) => match answer("result", result).await {
@@ -903,7 +991,44 @@ impl Link {
 /// `todo` tool result so 200 tasks plus display text never spill the 64 KiB progress event budget.
 const TODO_PROGRESS_CONTENT_BYTES: usize = 4 * 1024;
 
-fn output(tool_name: &str, result: &Value, failed: bool) -> Option<ToolText> {
+fn redact_host_search(redactor: &Redactor, mut obs: Value) -> Value {
+    for key in ["error", "degradedReason"] {
+        if let Some(text) = obs.get(key).and_then(Value::as_str) {
+            obs[key] = Value::String(redactor.text(text.to_owned()));
+        }
+    }
+    if let Some(citations) = obs.get_mut("citations").and_then(Value::as_array_mut) {
+        for citation in citations {
+            for field in ["url", "title", "snippet", "publishedAt"] {
+                if let Some(text) = citation.get(field).and_then(Value::as_str) {
+                    citation[field] = Value::String(redactor.text(text.to_owned()));
+                }
+            }
+        }
+    }
+    obs
+}
+
+fn output(
+    tool_name: &str,
+    result: &Value,
+    failed: bool,
+    host_search: Option<Value>,
+) -> Option<ToolText> {
+    if let Some(host_search) = host_search {
+        let content = bounded_todo_content(&result["content"]);
+        return Some(ToolText::Whole(
+            json!({
+                "result": {
+                    "content": content,
+                    "details": {
+                        "hostSearch": host_search,
+                    },
+                }
+            })
+            .to_string(),
+        ));
+    }
     // pi-runtime wraps an external tool's raw response in `result.details.externalToolResult`.
     // Project successful `todo` calls onto wire v9's `output.result.details.tasks` contract so
     // Host `todo_progress` folds Pi's step counts without exposing `details` to the model.
@@ -1332,7 +1457,7 @@ mod tests {
         for long in [false, true] {
             let link = pi.link.clone();
             let result = json!("a".repeat(if long { 200 } else { 1 }));
-            let answer = tokio::spawn(async move { link.answer("r", Ok(result)).await });
+            let answer = tokio::spawn(async move { link.answer("r", Ok(result), None).await });
             if !long {
                 let id = &pi.hears().await["id"];
                 let refused = json!({"type": "response", "id": id, "success": false,
@@ -1349,7 +1474,7 @@ mod tests {
         let leak = Err(format!(
             "failed with {KEY} at /capability-secret-token-123456"
         ));
-        let answer = tokio::spawn(async move { link.answer("r", leak).await });
+        let answer = tokio::spawn(async move { link.answer("r", leak, None).await });
         let error = pi.hears().await;
         let text = error["error"].as_str().unwrap();
         assert!(!text.contains(KEY), "{text}");
@@ -1425,7 +1550,7 @@ mod tests {
                 }
             }
         });
-        let Some(ToolText::Whole(projected)) = output("todo", &todo_result, false) else {
+        let Some(ToolText::Whole(projected)) = output("todo", &todo_result, false, None) else {
             panic!("expected projected json output");
         };
         let events = [
@@ -1456,14 +1581,14 @@ mod tests {
 
         // Failed todo call stays plain text (never projects details).
         assert_eq!(
-            output("todo", &todo_result, true),
+            output("todo", &todo_result, true, None),
             Some(ToolText::Whole(
                 "Updated #3 (in_progress → completed)".into()
             ))
         );
         // Non-todo tools (e.g. MCP servers) never have custom `details` projected onto output.
         assert_eq!(
-            output("mcp__host__ask", &todo_result, false),
+            output("mcp__host__ask", &todo_result, false, None),
             Some(ToolText::Whole(
                 "Updated #3 (in_progress → completed)".into()
             ))
@@ -1472,7 +1597,7 @@ mod tests {
         let mut raw_error = todo_result.clone();
         raw_error["details"]["externalToolResult"]["isError"] = json!(true);
         assert_eq!(
-            output("todo", &raw_error, false),
+            output("todo", &raw_error, false, None),
             Some(ToolText::Whole(
                 "Updated #3 (in_progress → completed)".into()
             ))
@@ -1480,7 +1605,7 @@ mod tests {
         let mut missing_tasks = todo_result.clone();
         missing_tasks["details"]["externalToolResult"]["details"] = json!({"action": "list"});
         assert_eq!(
-            output("todo", &missing_tasks, false),
+            output("todo", &missing_tasks, false, None),
             Some(ToolText::Whole(
                 "Updated #3 (in_progress → completed)".into()
             ))
@@ -1488,7 +1613,7 @@ mod tests {
         // Oversized content is bounded in the wire projection while preserving `details.tasks`.
         let mut big_content = todo_result;
         big_content["content"] = json!([{"type": "text", "text": "\"".repeat(20_000)}]);
-        let Some(ToolText::Whole(bounded)) = output("todo", &big_content, false) else {
+        let Some(ToolText::Whole(bounded)) = output("todo", &big_content, false, None) else {
             panic!("expected projected json output");
         };
         assert!(
