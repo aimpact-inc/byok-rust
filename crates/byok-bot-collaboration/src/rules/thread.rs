@@ -1045,7 +1045,7 @@ impl Thread {
 
     /// Takes the block from the next turn, so that it is tried again. A turn that got the first
     /// place back needs this too: what blocked it can be over since another one went ahead of it.
-    pub(super) fn unblock(&mut self) {
+    pub(crate) fn unblock(&mut self) {
         if let State::Open(open) = &mut self.state
             && let Some(next) = open.queue.first_mut()
         {

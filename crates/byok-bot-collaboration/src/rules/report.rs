@@ -69,7 +69,7 @@ impl Thread {
     }
 
     /// Whether the thread goes on for this root without the owner.
-    fn works_for(&self, root: &TurnId) -> bool {
+    pub(super) fn works_for(&self, root: &TurnId) -> bool {
         let asks = || self.asks().iter().filter(|ask| ask.root() == root);
         let queue = || self.queue().iter().filter(|queued| queued.root == *root);
         let needs_owner =

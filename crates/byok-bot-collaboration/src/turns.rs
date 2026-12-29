@@ -1061,8 +1061,10 @@ impl Turns {
 
     async fn try_start(&self, tenant: &TenantId, id: &ThreadId, now: u64) -> Result<Waits, Error> {
         let store = self.runs.store();
-        let thread = self.bots.thread(tenant, id).await?;
-        let thread = thread.ok_or(Error::NotFound)?;
+        let (thread, thread_revision) = load::<Thread>(store, tenant, id.as_str()).await?;
+        let (Some(thread), Some(thread_revision)) = (thread, thread_revision) else {
+            return Err(Error::NotFound);
+        };
         let Some(next) = thread.next() else {
             return Ok(Waits::No);
         };
@@ -1126,6 +1128,12 @@ impl Turns {
             area: Turn::AREA.into(),
             key: turn.id.to_string(),
             revision: turn_revision,
+        });
+        // A clear or other change to the thread during placement invalidates the prepared context.
+        basis.push(RowCheck {
+            area: Thread::AREA.into(),
+            key: id.to_string(),
+            revision: thread_revision,
         });
         // The owner can describe the Bot anew while the product looks for a place.
         basis.push(context.profile_is.clone());

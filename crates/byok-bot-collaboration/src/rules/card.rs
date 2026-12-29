@@ -6,7 +6,8 @@
 
 use super::ask::{About, follow};
 use super::{
-    Bot, Decision, Effect, Kind, Refusal, Reply, Row, Rule, Scope, Source, Target, Thread, commit,
+    Bot, Decision, Effect, Kind, Refusal, Reply, Root, Row, Rule, Scope, Source, Target, Thread,
+    commit,
 };
 use crate::{CardId, ClaimId, PersonId, TurnId};
 use serde::{Deserialize, Serialize};
@@ -314,14 +315,26 @@ pub(super) fn decide(
     bot: &Bot,
     thread: &Thread,
     card: &Card,
+    root: Option<&Root>,
     new: TurnId,
     step: OnCard<'_>,
     now: u64,
 ) -> Result<Decision, Refusal> {
     thread.belongs_to(bot.id())?;
     card.about.is_in(thread)?;
+    if let Some(root) = root {
+        root.is(&card.about.root)?;
+    }
     let at = thread.card(&card.id).cloned();
-    let end_with = |ending, rows| end(bot, thread, card, new.clone(), ending, now, rows);
+    let end_with = |ending, rows| {
+        let context = EndContext {
+            bot,
+            thread,
+            card,
+            root,
+        };
+        end(context, new.clone(), ending, now, rows)
+    };
     let late = at.as_ref().is_some_and(|at| at.ends_at() <= now);
     match step {
         OnCard::Decide {
@@ -524,15 +537,26 @@ fn learn(end: &CardEnd, report: ActionReport, now: u64) -> Decision {
     commit(vec![Row::CardEnd(next)], Reply::Done)
 }
 
+struct EndContext<'a> {
+    bot: &'a Bot,
+    thread: &'a Thread,
+    card: &'a Card,
+    root: Option<&'a Root>,
+}
+
 fn end(
-    bot: &Bot,
-    thread: &Thread,
-    card: &Card,
+    context: EndContext<'_>,
     new: TurnId,
     ending: CardEnding,
     now: u64,
     mut rows: Vec<Row>,
 ) -> Result<Decision, Refusal> {
+    let EndContext {
+        bot,
+        thread,
+        card,
+        root,
+    } = context;
     let mut next = thread.clone();
     next.settle_card(&card.id);
     let effects = stop(&card.id, &ending).into_iter().collect();
@@ -551,6 +575,12 @@ fn end(
     }));
     if silent {
         next.forget_stopped(bot);
+        if next.untold_roots().contains(&card.about.root) && !next.works_for(&card.about.root) {
+            let root = root.ok_or(Refusal::WrongRow)?;
+            if let Some(told) = next.tell(root, Some(bot), now) {
+                rows.push(Row::Root(told));
+            }
+        }
         rows.push(Row::Thread(next));
     } else {
         let source = Source::Action { card: id };

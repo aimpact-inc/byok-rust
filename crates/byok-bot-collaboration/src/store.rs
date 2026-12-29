@@ -662,8 +662,8 @@ impl Bots {
 
     /// Looks at a thread again at `until`, because what is due cannot happen now: its Bot is
     /// stopped and takes no answer, or its [`Live`] facts keep it open. Times after `now` stay as
-    /// they are, and so does a turn that can start. The next change of the thread makes all of them
-    /// count again.
+    /// they are. A thread whose next turn can start or waits for room is left untouched so it keeps
+    /// its wait index and wake time. The next change of the thread makes all of them count again.
     pub async fn postpone(
         &self,
         tenant: &TenantId,
@@ -672,8 +672,14 @@ impl Bots {
         until: u64,
     ) -> Result<(), Error> {
         self.wake_later(tenant, id.as_str(), |thread: &Thread| {
-            let later = deadlines(thread).map(|at| if at <= now { until } else { at });
-            later.chain(ready(thread)).min()
+            if ready(thread).is_some() {
+                return None;
+            }
+            Some(
+                deadlines(thread)
+                    .map(|at| if at <= now { until } else { at })
+                    .min(),
+            )
         })
         .await
     }
@@ -701,7 +707,7 @@ impl Bots {
         root: &TurnId,
         until: u64,
     ) -> Result<(), Error> {
-        let later = |root: &Root| root.reports().map(|_| until);
+        let later = |root: &Root| Some(root.reports().map(|_| until));
         self.wake_later(tenant, root.as_str(), later).await
     }
 
@@ -709,13 +715,16 @@ impl Bots {
         &self,
         tenant: &TenantId,
         key: &str,
-        wake: impl FnOnce(&T) -> Option<u64>,
+        wake: impl FnOnce(&T) -> Option<Option<u64>>,
     ) -> Result<(), Error> {
         let row = self.store().load_row(tenant, T::AREA, key).await?;
         let row = row.ok_or(Error::NotFound)?;
         let value: T = decode(&row.value)?;
+        let Some(wake) = wake(&value) else {
+            return Ok(());
+        };
         let mut later = change(&value, Some(row.revision))?;
-        later.wake = wake(&value);
+        later.wake = wake;
         match write_rows(self.store(), tenant, Vec::new(), vec![later]).await {
             // The row changed, which decides anew when it is due.
             Ok(()) | Err(StoreError::Conflict) => Ok(()),
@@ -847,10 +856,27 @@ impl Bots {
         let room = rows::room_of_introduction(home.installation(), home.agent());
         for _ in 0..MAX_CONFLICTS {
             let mut rows = Rows::new(self.store(), tenant);
-            let thread: Thread = rows.need(thread.as_str()).await?;
-            let next = thread.next().ok_or(Refusal::NothingToStart)?;
+            let before: Thread = rows.need(thread.as_str()).await?;
+            let (since, was_blocked) = before
+                .next()
+                .map(|next| (next.since, next.block.is_some()))
+                .ok_or(Refusal::NothingToStart)?;
             still(self.store(), tenant, from_ref(&check)).await?;
-            rows.wait(&thread, room.clone(), next.since, Some(until), now)?;
+            let mut after = before.clone();
+            after.unblock();
+            if was_blocked {
+                let outbox_rows = outbox::sync_decision(SyncInput {
+                    store: self.store(),
+                    tenant,
+                    intent: None,
+                    before_thread: Some(&before),
+                    made: &[rules::Row::Thread(after.clone())],
+                    now,
+                })
+                .await?;
+                rows.add(outbox_rows);
+            }
+            rows.wait(&after, room.clone(), since, Some(until), now)?;
             if self
                 .write(tenant, rows.finish(from_ref(&check)).await?)
                 .await?
@@ -1393,6 +1419,13 @@ impl Loaded {
     ) -> Result<(), Error> {
         let card: Card = rows.need(card.as_str()).await?;
         self.with_bot(rows, &card.about.thread).await?;
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.untold_roots().contains(&card.about.root))
+        {
+            self.root = Some(rows.need(card.about.root.as_str()).await?);
+        }
         self.card = Some(card);
         Ok(rows.new_row::<Turn>(new.as_str()).await?)
     }
@@ -1480,6 +1513,7 @@ impl Loaded {
                 bot: the_bot()?,
                 thread: the_thread()?,
                 card: self.card.as_ref().ok_or(Error::NotFound)?,
+                root: self.root.as_ref(),
                 new: new.clone(),
                 step,
             })
@@ -2001,7 +2035,7 @@ impl Follow<'_> {
 /// room: the product decides when it submits one.
 async fn hold(rows: &mut Rows<'_>, run: &Run) -> Result<(), Error> {
     let offered = run.attempts().next().is_some();
-    if !offered {
+    if !offered && run.conclusion().is_none() {
         return Ok(());
     }
     let device = run.submission().installation.clone();

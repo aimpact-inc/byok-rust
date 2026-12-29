@@ -1710,6 +1710,7 @@ impl Asked {
             bot: &bot(Standing::Active),
             thread: &self.thread,
             card: &self.card,
+            root: None,
             new: turn_id("new"),
             step,
         };
@@ -1963,6 +1964,7 @@ fn follow_up(case: &Value, row: &Thread) -> (String, String) {
             bot: &active,
             thread: &with_asks(row, &[ask]),
             card: &serde_json::from_value(card).unwrap(),
+            root: None,
             new: turn_id(id),
             step: OnCard::End {
                 report: ActionReport::Done { result: None },

@@ -746,6 +746,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::Command::Card	variant	Card
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Card::bot	field	bot	pub byok_bot_collaboration::rules::Command::Card::bot: &'a byok_bot_collaboration::rules::Bot	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Card::card	field	card	pub byok_bot_collaboration::rules::Command::Card::card: &'a byok_bot_collaboration::rules::Card	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Card::new	field	new	pub byok_bot_collaboration::rules::Command::Card::new: byok_bot_collaboration::TurnId	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::Command::Card::root	field	root	pub byok_bot_collaboration::rules::Command::Card::root: core::option::Option<&'a byok_bot_collaboration::rules::Root>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Card::step	field	step	pub byok_bot_collaboration::rules::Command::Card::step: byok_bot_collaboration::rules::OnCard<'a>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Card::thread	field	thread	pub byok_bot_collaboration::rules::Command::Card::thread: &'a byok_bot_collaboration::rules::Thread	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Command::Claimed	variant	Claimed	pub byok_bot_collaboration::rules::Command::Claimed	all	-
