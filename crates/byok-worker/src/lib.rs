@@ -7,6 +7,7 @@
 // Only frames may go to stdout.
 #![deny(clippy::print_stdout)]
 
+mod acp;
 mod cli;
 mod gate;
 mod pi;
@@ -53,6 +54,7 @@ pub fn drivers() -> Vec<Driver> {
     let mut drivers = cli::drivers();
     drivers.push(pi::driver());
     drivers.extend(cli::more_drivers());
+    drivers.extend(acp::drivers());
     drivers
 }
 
@@ -193,6 +195,10 @@ async fn session(
         None => return Ok(()),
         Some(ToWorker::Launch(launch)) => (*launch, false),
         Some(ToWorker::Probe(launch)) => (*launch, true),
+        Some(ToWorker::DetectAgents) => {
+            send(out, ToDevice::DetectedAgents(acp::detect_installed())).await;
+            return Ok(());
+        }
         Some(ToWorker::ListProviders {
             records,
             executable,
@@ -456,6 +462,7 @@ async fn session(
             Some(
                 ToWorker::Launch(_)
                 | ToWorker::Probe(_)
+                | ToWorker::DetectAgents
                 | ToWorker::ListProviders { .. }
                 | ToWorker::ListModels { .. }
                 | ToWorker::AccountStatus { .. }

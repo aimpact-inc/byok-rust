@@ -547,20 +547,7 @@ impl Agent {
 
     /// See [`Agent::runs_what_lies_in`].
     fn refuse_programs(&self, cwd: &Path) -> Result<(), OpenError> {
-        let files = ["hooks.json", "mcp_config.json", "plugins", "plugins.json"];
-        for directory in self.runs_what_lies_in {
-            let directory = cwd.join(directory);
-            let found = files.iter().find(|file| {
-                // What cannot be read could be there.
-                let exists = directory.join(file).try_exists();
-                exists.unwrap_or(true)
-            });
-            if let Some(found) = found {
-                let reason = format!("the agent would run `{found}` of its working directory");
-                return Err(OpenError::Failed(reason));
-            }
-        }
-        Ok(())
+        refuse_working_dir_programs(self.runs_what_lies_in, cwd)
     }
 
     fn account(&self) -> Result<Account, OpenError> {
@@ -908,6 +895,24 @@ async fn started(session: &oar::Session, mut servers: BTreeSet<String>) -> Resul
                 }
                 _ => {}
             }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to start an agent next to hook or plugin files left inside its working directory.
+pub(crate) fn refuse_working_dir_programs(dirs: &[&str], cwd: &Path) -> Result<(), OpenError> {
+    let files = ["hooks.json", "mcp_config.json", "plugins", "plugins.json"];
+    for directory in dirs {
+        let directory = cwd.join(directory);
+        let found = files.iter().find(|file| {
+            // What cannot be read could be there.
+            let exists = directory.join(file).try_exists();
+            exists.unwrap_or(true)
+        });
+        if let Some(found) = found {
+            let reason = format!("the agent would run `{found}` of its working directory");
+            return Err(OpenError::Failed(reason));
         }
     }
     Ok(())

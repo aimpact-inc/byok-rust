@@ -15,9 +15,10 @@
 //! everything it started.
 
 use crate::{
-    AccountStatus, AccountUsage, ControlError, Descriptor, DiscoveredModel, Event, FileRoot, Found,
-    McpServer, OpenError, PrepareInput, PreparedLaunch, PreparedOutput, Provider, ProviderKey,
-    ProviderPreset, SearchKeys, SessionRef, Skill, ToolCall, UserInput, Verdict, WebSearch,
+    AccountStatus, AccountUsage, ControlError, Descriptor, DetectedAgent, DiscoveredModel, Event,
+    FileRoot, Found, McpServer, OpenError, PrepareInput, PreparedLaunch, PreparedOutput, Provider,
+    ProviderKey, ProviderPreset, SearchKeys, SessionRef, Skill, ToolCall, UserInput, Verdict,
+    WebSearch,
 };
 use byok_kernel::Executor;
 use serde::de::DeserializeOwned;
@@ -101,6 +102,9 @@ pub enum ToWorker {
     },
     /// Ask the runtime driver to compute the exact `ADR-0015` first request digest without keys.
     Prepare(Box<PrepareInput>),
+    /// Ask the worker to scan installed coding-agent CLIs in its environment without starting them,
+    /// and exit.
+    DetectAgents,
     Key(#[serde(with = "key")] ProviderKey),
     SearchKeys(#[serde(with = "search_keys")] SearchKeys),
     Call {
@@ -135,6 +139,8 @@ pub enum ToDevice {
     AccountUsage(AccountUsage),
     /// The answer to [`ToWorker::Prepare`], and the last frame then.
     Prepared(PreparedOutput),
+    /// The answer to [`ToWorker::DetectAgents`], and the last frame then.
+    DetectedAgents(Vec<DetectedAgent>),
     Opened(SessionRef),
     Refused(OpenError),
     Event(Event),
