@@ -137,7 +137,7 @@ async fn an_agent_that_cannot_run_is_not_available() {
         launch.env.insert(name.into(), stage.path("tmp").into());
     }
     let runtimes = workers.unwrap().runtimes(launch.env.clone()).await.unwrap();
-    assert_eq!(runtimes.len(), 10);
+    assert_eq!(runtimes.len(), 9);
     for runtime in &runtimes {
         let descriptor = runtime.descriptor();
         launch.without_asking = descriptor.only_without_asking;
@@ -800,23 +800,12 @@ async fn generic_acp_drivers_pass_conformance_and_redact_gateway_secrets() {
 
     const SECRET: &str = "gwsecret_9f8e7d6c5b4a3210";
     const MOCK_ACP: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, sys
 
 if "--version" in sys.argv:
     print("mock-acp 1.0.0")
     sys.exit(0)
-if "status" in sys.argv:
-    mode = os.environ.get("MOCK_CURSOR_AUTH")
-    if mode == "false":
-        print(json.dumps({"isAuthenticated": False}))
-        sys.exit(0)
-    if mode == "true":
-        print(json.dumps({"isAuthenticated": True}))
-        sys.exit(0)
-    sys.exit(1)
 
-auth_mode = os.environ.get("MOCK_CURSOR_AUTH")
-authed = False
 pending = None
 seen_auth = None
 seen_url = None
@@ -826,21 +815,7 @@ for line in sys.stdin:
     params = msg.get("params", {})
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}}
-        if auth_mode:
-            result["authMethods"] = [{"id": "cursor_login"}]
-    elif method == "authenticate":
-        if params.get("methodId") == "cursor_login":
-            authed = True
-            result = {}
-        else:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "Unknown auth method"}}) + "\n")
-            sys.stdout.flush()
-            continue
     elif method == "session/new":
-        if auth_mode == "true" and not authed:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "Authentication required"}}) + "\n")
-            sys.stdout.flush()
-            continue
         for srv in params.get("mcpServers", []):
             seen_url = srv.get("url")
             for h in srv.get("headers", []):
@@ -884,13 +859,15 @@ for line in sys.stdin:
     let (_directory, stage) = stage();
     let bin = stage.path("bin");
     fs::create_dir(&bin).unwrap();
-    let exe = bin.join("cursor-agent");
+    let exe = bin.join("dsh");
     fs::write(&exe, MOCK_ACP).unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
-    // Ensure detect_agents finds `agy` mapped to `"agy"` without executing it.
-    let agy = bin.join("agy");
-    fs::write(&agy, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    // Ensure detect_agents finds `agy` and `cursor-agent` without executing them.
+    for stub in ["agy", "cursor-agent"] {
+        let path = bin.join(stub);
+        fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     let mut base_launch = stage.launch();
     let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -914,7 +891,12 @@ for line in sys.stdin:
     assert!(detected_ids.contains(&"agy"), "{detected_ids:?}");
 
     let runtimes = workers.runtimes(base_launch.env.clone()).await.unwrap();
-    for id in ["cursor", "dsh", "hermes", "omp"] {
+    assert!(
+        !runtimes
+            .iter()
+            .any(|r| r.descriptor().id.as_str() == "cursor")
+    );
+    for id in ["dsh", "hermes", "omp"] {
         let runtime = runtimes
             .iter()
             .find(|r| r.descriptor().id.as_str() == id)
@@ -969,19 +951,8 @@ for line in sys.stdin:
         assert!(refused.to_string().contains("hooks.json"), "{refused}");
         fs::remove_dir_all(base_launch.cwd.join(".agents")).unwrap();
 
-        if id == "cursor" {
-            let mut logged_out = launch.clone();
-            logged_out
-                .env
-                .insert("MOCK_CURSOR_AUTH".into(), "false".into());
-            let err = open(runtime, logged_out).await.map(drop).unwrap_err();
-            assert!(err.to_string().contains("cursor-agent login"), "{err}");
-
-            let mut logged_in = launch;
-            logged_in
-                .env
-                .insert("MOCK_CURSOR_AUTH".into(), "true".into());
-            let mut session = open(runtime, logged_in).await.unwrap();
+        if id == "dsh" {
+            let mut session = open(runtime, launch).await.unwrap();
             session
                 .control
                 .prompt("[[rpc-error]]".into())

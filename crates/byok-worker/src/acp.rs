@@ -38,25 +38,15 @@ struct Profile {
     agent: Agent,
     args: &'static [&'static str],
     env: &'static [(&'static str, &'static str)],
-    auth_method: Option<&'static str>,
     /// Accepts ACP HTTP MCP servers even when `initialize` omits `mcpCapabilities.http`.
     implicit_http: bool,
 }
 
-const CURSOR: Profile = Profile {
-    id: "cursor",
-    agent: Agent::Cursor,
-    args: &["--disable-auto-update", "acp"],
-    env: &[],
-    auth_method: Some("cursor_login"),
-    implicit_http: false,
-};
 const DEEPSEEK: Profile = Profile {
     id: "dsh",
     agent: Agent::Dsh,
     args: &["--profile", "acp"],
     env: &[],
-    auth_method: None,
     implicit_http: false,
 };
 const HERMES: Profile = Profile {
@@ -64,7 +54,6 @@ const HERMES: Profile = Profile {
     agent: Agent::Hermes,
     args: &["acp"],
     env: &[],
-    auth_method: None,
     implicit_http: true,
 };
 const OMP: Profile = Profile {
@@ -72,7 +61,6 @@ const OMP: Profile = Profile {
     agent: Agent::Omp,
     args: &["acp"],
     env: &[("PI_NO_PTY", "1")],
-    auth_method: None,
     implicit_http: false,
 };
 
@@ -180,12 +168,11 @@ pub(crate) fn detect_installed() -> Vec<DetectedAgent> {
 
 /// Generic ACP drivers ordered after `cli` and built-in `pi` drivers.
 pub(crate) fn drivers() -> Vec<Driver> {
-    [&CURSOR, &DEEPSEEK, &HERMES, &OMP]
+    [&DEEPSEEK, &HERMES, &OMP]
         .into_iter()
         .map(|profile| Driver {
             descriptor: profile.descriptor(),
             runtime: match profile.id {
-                "cursor" => |trees| Box::new(Cli::new(&CURSOR, trees)),
                 "dsh" => |trees| Box::new(Cli::new(&DEEPSEEK, trees)),
                 "hermes" => |trees| Box::new(Cli::new(&HERMES, trees)),
                 _ => |trees| Box::new(Cli::new(&OMP, trees)),
@@ -578,9 +565,6 @@ impl Peer {
             }
             value.push("127.0.0.1,localhost,::1");
         }
-        let executable = found.executable.clone();
-        let spawn_env = env.clone();
-        let check_cwd = launch.cwd.clone();
         let root = Root {
             program: found.executable,
             args: profile.args.iter().map(Into::into).collect(),
@@ -639,34 +623,6 @@ impl Peer {
                 })?;
             if init["protocolVersion"] != 1 {
                 return Err(OpenError::Unsupported("acp_version".into()));
-            }
-            if let Some(method) = profile.auth_method
-                && init["authMethods"]
-                    .as_array()
-                    .is_some_and(|list| list.iter().any(|m| m["id"].as_str() == Some(method)))
-            {
-                let has_api_key = ["CURSOR_API_KEY", "GROK_BUILD_API_KEY"].iter().any(|key| {
-                    spawn_env
-                        .get(&OsString::from(key))
-                        .is_some_and(|val| !val.is_empty())
-                });
-                if profile.id == "cursor"
-                    && !has_api_key
-                    && check_cursor_logged_in(&executable, &check_cwd, &spawn_env).await
-                        == Some(false)
-                {
-                    return Err(OpenError::Failed(
-                        "cursor is not logged in; run `cursor-agent login` first".into(),
-                    ));
-                }
-                wire.setup("authenticate", json!({ "methodId": method }))
-                    .await
-                    .map_err(|detail| {
-                        OpenError::Failed(with_detail(
-                            format!("{} could not authenticate", profile.id),
-                            detail,
-                        ))
-                    })?;
             }
             if !mcp_servers.is_empty()
                 && !profile.implicit_http
@@ -895,25 +851,6 @@ async fn emit(update: &Value, events: &mpsc::Sender<Event>) -> Result<(), ()> {
             .map_err(|_| ())?;
     }
     Ok(())
-}
-
-async fn check_cursor_logged_in(
-    executable: &Path,
-    cwd: &Path,
-    env: &BTreeMap<OsString, OsString>,
-) -> Option<bool> {
-    let mut cmd = Command::new(executable);
-    cmd.args(["status", "--format", "json"])
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let output = timeout(VERSION_TIMEOUT, cmd.output()).await.ok()?.ok()?;
-    let value: Value = serde_json::from_slice(&output.stdout).ok()?;
-    value["isAuthenticated"].as_bool()
 }
 
 fn rpc_error(msg: &Value) -> Option<String> {
