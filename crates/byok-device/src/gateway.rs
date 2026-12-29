@@ -26,6 +26,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use byok_kernel::Digest;
 use byok_platform::process_tree::ProcessTrees;
 use byok_runtime::{McpServer, OpenError, ToolCall};
+use hyper::header::AUTHORIZATION;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -494,7 +495,15 @@ async fn listen(listener: TcpListener, servers: Servers, limits: Limits) {
 
 async fn serve(stream: TcpStream, servers: Servers, limits: Limits) {
     let service = service_fn(|request| {
-        let secret = request.uri().path().strip_prefix(PATH);
+        // Some agents write each address into their files, so those send the secret apart from it.
+        let secret = match request.uri().path().strip_prefix(PATH) {
+            Some("") => {
+                let sent = request.headers().get(AUTHORIZATION);
+                let sent = sent.and_then(|sent| sent.to_str().ok());
+                sent.and_then(|sent| sent.strip_prefix("Bearer "))
+            }
+            secret => secret,
+        };
         let server = secret.and_then(|secret| servers.all().get(secret).cloned());
         async move { Ok::<_, Infallible>(server::answer(server, request, limits).await) }
     });

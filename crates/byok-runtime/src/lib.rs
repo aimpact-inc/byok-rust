@@ -754,7 +754,8 @@ impl From<&str> for UserInput {
     }
 }
 
-/// A loopback MCP server. The URL holds the capability, so it is redacted in logs.
+/// A loopback MCP server. The last part of the URL is the capability, so it is redacted in logs. The
+/// server also takes it as a bearer token at the URL without that part.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServer {
     pub name: String,

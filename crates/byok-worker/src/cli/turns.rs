@@ -49,6 +49,10 @@ struct State {
     used: TokenTotals,
     /// The names of the calls whose input is not known yet.
     calls: BTreeMap<String, String>,
+    /// The tool that the agent did not get, which can be the end of its turn.
+    refused: Option<String>,
+    /// The user has stopped the turn.
+    stopped: bool,
     closing: bool,
 }
 
@@ -91,6 +95,8 @@ impl Turns {
             end: None,
             used: TokenTotals::default(),
             calls: BTreeMap::new(),
+            refused: None,
+            stopped: false,
             closing: false,
         };
         let turns = Self {
@@ -117,7 +123,26 @@ impl Turns {
         }
         state.inputs.insert(input.into(), false);
         state.now.prompt += 1;
+        state.refused = None;
+        state.stopped = false;
         Ok(())
+    }
+
+    /// Nobody has allowed the agent to use the tool.
+    pub(super) fn refuse(&self, tool: &str) {
+        self.state().refused = Some(tool.into());
+    }
+
+    pub(super) fn stop(&self) {
+        self.state().stopped = true;
+    }
+
+    /// The agent works on the input, unless that has already ended.
+    pub(super) fn start(&self, input: &str) {
+        if let Some(started) = self.state().inputs.get_mut(input) {
+            *started = true;
+            self.changed.notify_waiters();
+        }
     }
 
     async fn wait<T>(&self, mut ready: impl FnMut(&mut State) -> Option<T>) -> T {
@@ -367,9 +392,13 @@ impl Turns {
                 }
                 state.now.turn += 1;
                 self.changed.notify_waiters();
+                let refused = state.refused.take().filter(|_| !state.stopped);
                 state.note(match outcome {
                     TurnOutcome::Completed { .. } => TurnEnd::Completed,
-                    TurnOutcome::Aborted => TurnEnd::Interrupted,
+                    TurnOutcome::Aborted => refused.map_or(TurnEnd::Interrupted, |tool| {
+                        let reason = format!("nobody has allowed the agent to use `{tool}`");
+                        failed(reason, FailureClass::Unknown)
+                    }),
                     TurnOutcome::Failed {
                         reason,
                         failure,
@@ -633,6 +662,33 @@ mod tests {
         assert_eq!(sent(&mut events), [interrupted]);
         assert!(!turns.drop_input("a", None), "the prompt was accepted");
         turns.begin("b").unwrap();
+    }
+
+    /// A refusal can also be that of an agent below this one, whose turn goes on.
+    #[test]
+    fn a_refusal_explains_an_abort_unless_the_user_has_stopped_the_turn() {
+        for stops in [false, true] {
+            let (turns, mut events) = Turns::new(false, false, 4);
+            turns.begin("a").unwrap();
+            turns.start("a");
+            turns.refuse("shell");
+            if stops {
+                turns.stop();
+            }
+            frame(
+                &turns,
+                json!({}),
+                vec![ended_as(TurnOutcome::Aborted, &["a"])],
+            );
+            let end = match stops {
+                true => TurnEnd::Interrupted,
+                false => failed(
+                    "nobody has allowed the agent to use `shell`".into(),
+                    FailureClass::Unknown,
+                ),
+            };
+            assert_eq!(sent(&mut events), [Event::TurnEnded(end)]);
+        }
     }
 
     #[tokio::test]
