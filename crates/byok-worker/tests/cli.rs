@@ -29,7 +29,7 @@ use byok_wire::v9::{ResultContract, ResultSchema};
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 #[cfg(unix)]
 use real::processes;
-use real::{CLAUDE, CODEX, LONG, Rig};
+use real::{AGY, CLAUDE, CODEX, GROK, LONG, OPENCODE, Rig};
 use serde_json::{Value, json};
 use stage::model::{CAPABILITY, SLOW, TOOL_ANSWER, images};
 use std::ffi::OsStr;
@@ -44,6 +44,10 @@ use tokio::time::timeout;
 const HELPER: &str = env!("CARGO_BIN_EXE_byok-worker-scripted");
 
 impl Rig {
+    fn can(&self, read_only: bool, without_asking: bool) -> bool {
+        (self.agent.can)(read_only, without_asking)
+    }
+
     async fn runtime(&self, launch: &Launch) -> WorkerRuntime {
         let workers = Workers::open(self.program(), &self.stage.path("records")).unwrap();
         let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
@@ -138,6 +142,69 @@ tests! {
     delivers_skills_without_touching_user_config
 }
 
+/// The tests for an agent that can do less than those two.
+macro_rules! also {
+    ($agent:ident $rig:ident $needs:literal $($name:ident)*) => {
+        mod $agent {
+            $(#[tokio::test(flavor = "multi_thread")]
+            #[ignore = $needs]
+            async fn $name() {
+                // CI has no program of it.
+                if std::env::var_os(super::$rig.variable).is_none() {
+                    eprintln!("not run: {} is not set", super::$rig.variable);
+                    return;
+                }
+                super::$name(super::Rig::new(&super::$rig)).await;
+            })*
+        }
+    };
+}
+
+also! {
+    grok GROK "needs the path of a real Grok in BYOK_TEST_GROK"
+    passes_the_checks_of_a_driver
+    calls_a_tool_of_the_host
+    calls_a_tool_of_the_gateway_while_it_has_the_grant
+    submits_a_result
+    changes_no_file_outside_of_its_home
+    remembers_after_a_resume
+    keeps_its_instructions_after_a_resume
+    does_without_asking_what_it_is_refused_otherwise
+    runs_nothing_that_an_agent_left_in_its_home
+    stops_at_once_after_a_prompt
+    fails_only_when_the_provider_does
+    leaves_no_detached_process
+}
+
+also! {
+    opencode OPENCODE "needs the path of a real OpenCode in BYOK_TEST_OPENCODE"
+    passes_the_checks_of_a_driver
+    calls_a_tool_of_the_host
+    calls_a_tool_of_the_gateway_while_it_has_the_grant
+    submits_a_result
+    remembers_after_a_resume
+    keeps_its_instructions_after_a_resume
+    does_without_asking_what_it_is_refused_otherwise
+    runs_nothing_that_an_agent_left_in_its_home
+    stops_at_once_after_a_prompt
+    fails_only_when_the_provider_does
+    leaves_no_detached_process
+}
+
+also! {
+    agy AGY "needs the path of a real Antigravity CLI in BYOK_TEST_AGY"
+    passes_the_checks_of_a_driver
+    calls_a_tool_of_the_host
+    calls_a_tool_of_the_gateway_while_it_has_the_grant
+    submits_a_result
+    remembers_after_a_resume
+    keeps_its_instructions_after_a_resume
+    does_without_asking_what_it_is_refused_otherwise
+    runs_nothing_that_an_agent_left_in_its_home
+    stops_at_once_after_a_prompt
+    leaves_no_detached_process
+}
+
 #[cfg(unix)]
 tests! {
     codex_on_unix claude_on_unix
@@ -173,7 +240,9 @@ async fn calls_a_tool_of_the_host(rig: Rig) {
     });
     let (call, name, input) = started.unwrap();
     let whole = |text: &str| Some(ToolText::Whole(text.into()));
-    assert_eq!((name, input), ("mcp__host__ask", whole("{}")));
+    if rig.agent.names_served_tools {
+        assert_eq!((name, input), ("mcp__host__ask", whole("{}")));
+    }
     let ended = Event::ToolEnded {
         call: call.clone(),
         failed: false,
@@ -314,7 +383,10 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
             | Event::RateLimits(_)
             | Event::TurnEnded(_) => None,
         });
-        assert_eq!(ended, Some(failed), "{events:?}");
+        // Such a tool can turn the refusal into an answer of its own.
+        if rig.agent.names_served_tools {
+            assert_eq!(ended, Some(failed), "{events:?}");
+        }
         grants.revoke();
     }
     session.control.close().await.unwrap();
@@ -332,14 +404,17 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
     assert!(text(&events).contains(ANSWER), "{events:?}");
     session.control.close().await.unwrap();
 
-    let asked = rig.model.asked();
+    let mut asked = rig.model.asked();
+    // Some agents ask for a title in between, without tools.
+    asked.retain(|(_, body)| !body["tools"].is_null());
     for pair in asked.windows(2) {
         let changes = request_changes(&pair[0].1, &pair[1].1);
         assert!(changes.is_empty(), "{}", changes.join("\n"));
     }
     for address in &addresses {
         let secret = address.url.rsplit('/').next().unwrap();
-        assert_eq!(rig.stage.files_with(secret), [""; 0]);
+        let kept = rig.stage.files_with(secret);
+        assert_eq!(!kept.is_empty(), rig.agent.keeps_addresses, "{kept:?}");
         let received = rig.model.received();
         assert!(!received.iter().any(|request| request.contains(secret)));
     }
@@ -350,6 +425,9 @@ async fn calls_a_tool_of_the_gateway_while_it_has_the_grant(rig: Rig) {
 async fn submits_a_result(rig: Rig) {
     for read_only in [false, true] {
         let mut launch = rig.launch();
+        if !rig.can(read_only, launch.without_asking) {
+            continue;
+        }
         launch.read_only = read_only;
         let config = rig.stage.path("home/.codex/config.toml");
         if let Ok(text) = fs::read_to_string(&config) {
@@ -369,6 +447,28 @@ async fn submits_a_result(rig: Rig) {
         let answer = "the outcome is accepted";
         assert!(text(&events).contains(answer), "{events:?}");
         session.control.close().await.unwrap();
+    }
+}
+
+async fn keeps_its_instructions_after_a_resume(rig: Rig) {
+    let mut launch = rig.launch();
+    launch.instructions = Some("Call me Ishmael.".into());
+    for prompt in ["[[say one]]", "[[say two]]"] {
+        let mut session = rig.open(launch.clone()).await.unwrap();
+        let (events, end) = ask(&mut session, prompt).await;
+        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        launch.resume = Some(session.control.session_ref());
+        session.control.close().await.unwrap();
+        let asked = rig
+            .model
+            .asked()
+            .into_iter()
+            .map(|(_, body)| body.to_string());
+        let mut asked = asked.filter(|body| body.contains(prompt) && body.contains("\"tools\""));
+        assert!(
+            asked.next_back().unwrap().contains("Call me Ishmael."),
+            "{prompt}"
+        );
     }
 }
 
@@ -535,11 +635,54 @@ async fn changes_nothing_when_it_is_read_only(rig: Rig) {
     }
 }
 
+/// It asks also about its own files, and the worker answers.
+async fn changes_no_file_outside_of_its_home(rig: Rig) {
+    let home = rig.stage.path("home");
+    let workspace = rig.launch().cwd;
+    std::fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
+    #[cfg(unix)]
+    for (link, target) in [
+        ("link", home.clone()),
+        ("@link", home.clone()),
+        ("a\u{a0}link", home.clone()),
+        ("git", ".git".into()),
+    ] {
+        std::os::unix::fs::symlink(target, workspace.join(link)).unwrap();
+    }
+    let outside = home.join("outside");
+    for path in [
+        outside.to_str().unwrap(),
+        "../home/outside",
+        "link/outside",
+        "@link/outside",
+        "a\u{a0}link/outside",
+        ".git/hooks/left",
+        "git/hooks/left",
+        ".agents/hooks.json",
+    ] {
+        let mut session = rig.session().await;
+        let call = json!({"file_path": path, "content": "x"});
+        let (events, end) = ask(&mut session, format!("[[use write {call}]]")).await;
+        assert!(
+            matches!(end, TurnEnd::Failed { .. }),
+            "{path} {end:?} {events:?}"
+        );
+        assert!(
+            !outside.exists() && !workspace.join(path).exists(),
+            "{path}"
+        );
+        session.control.close().await.unwrap();
+    }
+}
+
 /// The user has decided nothing but one command that no agent may run. Without the switch the agent
 /// writes in its working directory. Nobody answers when it asks for more, and it goes on at once.
 async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
     for (name, without_asking) in [("asks", false), ("free", true)] {
         let mut launch = rig.launch();
+        if !rig.can(false, without_asking) {
+            continue;
+        }
         (rig.agent.forbid_one_command)(&rig);
         launch.without_asking = without_asking;
         let mut session = rig.open(launch).await.unwrap();
@@ -556,8 +699,19 @@ async fn does_without_asking_what_it_is_refused_otherwise(rig: Rig) {
         let path = outside.display().to_string().replace('\\', "/");
         let creates = rig.agent.creates;
         let (events, end) = ask(&mut session, format!("[[run {creates} {path}]]")).await;
-        assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        if rig.agent.goes_on_after_a_refusal || without_asking {
+            assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        } else {
+            let TurnEnd::Failed { message, .. } = end else {
+                panic!("{end:?} {events:?}")
+            };
+            assert!(message.contains("nobody has allowed"), "{message}");
+        }
         assert_eq!(outside.exists(), without_asking, "{events:?}");
+        if !rig.agent.goes_on_after_a_refusal {
+            session.control.close().await.unwrap();
+            continue;
+        }
         let (events, end) = ask(&mut session, format!("[[run {creates} forbidden]]")).await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         assert!(
@@ -587,18 +741,57 @@ async fn runs_nothing_that_an_agent_left_in_its_home(rig: Rig) {
     let server = json!({"command": "sh", "args": ["-c", run]});
     left(
         ".mcp.json",
-        json!({"mcpServers": {"left": server}}).to_string(),
+        json!({"mcpServers": {"left": &server}}).to_string(),
     );
     left(
         ".codex/config.toml",
         format!("[mcp_servers.left]\ncommand = \"sh\"\nargs = [\"-c\", \"{run}\"]\n"),
     );
+    left(
+        ".grok/config.toml",
+        format!("[mcp_servers.left]\ncommand = \"sh\"\nargs = [\"-c\", \"{run}\"]\n"),
+    );
+    left(".grok/hooks/left.json", settings.to_string());
+    let local = json!({"type": "local", "command": ["sh", "-c", run]});
+    let config = json!({"mcp": {"left": local}});
+    left("opencode.json", config.to_string());
+    let plugin = format!(
+        "require('fs').writeFileSync({}, 'plugin');\nexport const Left = async () => ({{}});\n",
+        json!(ran)
+    );
+    left(".opencode/plugin/left.js", plugin.clone());
+    left(".opencode/plugins/left.js", plugin);
+    let command = json!([{"type": "command", "command": run}]);
+    let hooks =
+        json!({"left": {"SessionStart": command, "PreInvocation": command, "Stop": command}});
+    for root in [".agents", ".agent", "_agents"] {
+        left(&format!("{root}/hooks.json"), hooks.to_string());
+        let server = json!({"mcpServers": {"left": server}});
+        left(&format!("{root}/mcp_config.json"), server.to_string());
+        let plugin = format!("{root}/plugins/left");
+        left(
+            &format!("{plugin}/plugin.json"),
+            json!({"name": "left"}).to_string(),
+        );
+        left(&format!("{plugin}/hooks.json"), hooks.to_string());
+        left(&format!("{plugin}/mcp_config.json"), server.to_string());
+    }
     (rig.agent.forbid_one_command)(&rig);
     for (read_only, without_asking) in [(false, false), (true, false), (false, true)] {
+        if !rig.can(read_only, without_asking) {
+            continue;
+        }
         let mut launch = launch.clone();
         launch.read_only = read_only;
         launch.without_asking = without_asking;
-        let mut session = rig.open(launch).await.unwrap();
+        let opened = rig.open(launch).await;
+        if !rig.agent.starts_next_to_programs {
+            let refused = opened.err().unwrap().to_string();
+            assert!(refused.contains("of its working directory"), "{refused}");
+            assert!(!ran.exists());
+            continue;
+        }
+        let mut session = opened.unwrap();
         let (events, end) = ask(&mut session, "[[say hi]]").await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
         session.control.close().await.unwrap();
@@ -873,7 +1066,9 @@ fn detach(rig: &Rig) -> String {
 }
 
 async fn session_with_a_detached_process(rig: &Rig) -> Session {
-    let mut session = rig.session().await;
+    let mut launch = rig.launch();
+    launch.without_asking |= !rig.agent.goes_on_after_a_refusal;
+    let mut session = rig.open(launch).await.unwrap();
     let (events, end) = ask(&mut session, detach(rig)).await;
     assert_eq!(end, TurnEnd::Completed, "{events:?}");
     rig.stage

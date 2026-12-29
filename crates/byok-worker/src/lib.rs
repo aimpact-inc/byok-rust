@@ -52,6 +52,7 @@ pub struct Driver {
 pub fn drivers() -> Vec<Driver> {
     let mut drivers = cli::drivers();
     drivers.push(pi::driver());
+    drivers.extend(cli::more_drivers());
     drivers
 }
 

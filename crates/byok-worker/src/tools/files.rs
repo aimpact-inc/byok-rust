@@ -364,6 +364,48 @@ impl Files {
     }
 }
 
+/// The files that an agent with tools of its own may change when nobody is asked. They are those of
+/// the built-in agent.
+pub(crate) struct Workspace(Files);
+
+impl Workspace {
+    pub(crate) fn new(cwd: &Path) -> io::Result<Self> {
+        let cwd = std::path::absolute(cwd)?;
+        let root = FileRoot {
+            path: cwd.clone(),
+            writable: true,
+        };
+        let limit = Some((By::User, &[root][..]));
+        Files::new(cwd, &BTreeMap::new(), limit).map(Self)
+    }
+
+    /// The agent opens the path itself. It can take it as it stands, where `..` leads out of what a link
+    /// leads to, or read it as the built-in tools do. Both have to be allowed.
+    pub(crate) fn may_change(&self, given: &str) -> bool {
+        // An agent can read these in a way of its own, so nobody knows where they lead.
+        let is_address = |start: &str| start.eq_ignore_ascii_case("file:");
+        if given.trim() != given
+            || given.starts_with(['@', '~'])
+            || given.get(..5).is_some_and(is_address)
+            || given.contains(|c: char| c.is_whitespace() && c != ' ')
+        {
+            return false;
+        }
+        let Ok(resolved) = self.0.resolve(given) else {
+            return false;
+        };
+        let paths = [self.0.cwd.join(given), resolved];
+        paths.iter().all(|path| {
+            let existing = path
+                .ancestors()
+                .find(|path| path.symlink_metadata().is_ok());
+            let real = existing.and_then(|path| path.canonicalize().ok());
+            // The names in the path do not tell where a link leads.
+            real.is_some_and(|real| self.0.target(&real).is_ok()) && self.0.target(path).is_ok()
+        })
+    }
+}
+
 impl Limit {
     /// The deepest root above the path decides.
     fn target(
@@ -497,4 +539,91 @@ fn narrow_space(path: &str) -> String {
         }
     }
     path
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn an_agent_with_its_own_tools_reaches_nothing_protected_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        for name in [".git/hooks", ".agents/skills", "src/deep"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        fs::write(root.join(".git/config"), "").unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        fs::write(dir.path().join("outside"), "").unwrap();
+        for (to, link) in [
+            (".git", "git"),
+            (".git/hooks", "hooks"),
+            (".git/config", "config"),
+            (".agents", "agents"),
+            (".git", "a\u{a0}b"),
+            ("src/deep", "deep"),
+            ("nowhere", "dangling"),
+            ("..", "up"),
+        ] {
+            symlink(to, root.join(link)).unwrap();
+        }
+        // The working directory itself may be named through a link.
+        let alias = dir.path().join("alias");
+        symlink(&root, &alias).unwrap();
+
+        for cwd in [&root, &alias] {
+            let workspace = Workspace::new(cwd).unwrap();
+            let may = |given: &str| {
+                let absolute = cwd.join(given);
+                let answer = workspace.may_change(given);
+                assert_eq!(
+                    workspace.may_change(absolute.to_str().unwrap()),
+                    answer,
+                    "{given}"
+                );
+                answer
+            };
+            for allowed in [
+                "new",
+                "new/deep/file",
+                "src/lib.rs",
+                "src/../new",
+                "deep/file",
+                "deep/../lib.rs",
+            ] {
+                assert!(may(allowed), "{allowed}");
+            }
+            for refused in [
+                ".git/config",
+                ".agents/skills/new",
+                "git/config",
+                "git/new/file",
+                "hooks/pre-commit",
+                "hooks/../config",
+                "hooks/../new",
+                "config",
+                "agents/skills/new",
+                "a\u{a0}b/config",
+                "dangling",
+                "up/outside",
+                "../outside",
+                "../new",
+            ] {
+                assert!(!may(refused), "{refused}");
+            }
+            let address = format!("file://{}/new", cwd.to_str().unwrap());
+            let spaced = format!(" {}", dir.path().join("outside").to_str().unwrap());
+            for refused in [
+                "~/file",
+                "@new",
+                "none/../a\u{a0}b/config",
+                &address,
+                &address.replace("file", "FILE"),
+                &spaced,
+            ] {
+                assert!(!workspace.may_change(refused), "{refused}");
+            }
+        }
+    }
 }

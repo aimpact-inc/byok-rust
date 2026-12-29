@@ -137,9 +137,10 @@ async fn an_agent_that_cannot_run_is_not_available() {
         launch.env.insert(name.into(), stage.path("tmp").into());
     }
     let runtimes = workers.unwrap().runtimes(launch.env.clone()).await.unwrap();
-    assert_eq!(runtimes.len(), 3);
+    assert_eq!(runtimes.len(), 6);
     for runtime in &runtimes {
         let descriptor = runtime.descriptor();
+        launch.without_asking = descriptor.only_without_asking;
         launch.provider = descriptor.provider.then(|| Provider {
             protocol: Protocol::AnthropicMessages,
             vendor: None,

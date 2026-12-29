@@ -29,6 +29,7 @@ mod arguments;
 mod bash;
 mod edit;
 mod files;
+pub(crate) use files::Workspace;
 mod image;
 mod overflow;
 mod read;
