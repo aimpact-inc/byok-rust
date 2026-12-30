@@ -1003,6 +1003,9 @@ async fn the_main_thread_is_not_told_of_a_thread_that_the_product_keeps_back() {
     asked.unwrap();
     let work = stage.offer().await;
     stage.complete(&work, "a secret", "p", None).await;
+    // The owner talks with that thread, so nobody reports it to the main one either.
+    stage.now += REPORT_MS;
+    assert!(stage.offers().await.is_empty());
 
     stage.say("what is new?").await;
     let main = stage.offer().await;
