@@ -1302,6 +1302,7 @@ mod tests {
                 ending,
                 claimed: false,
                 refused: vec![],
+                memory_changed: vec![],
             };
             let record = night.closed(Some(&end)).unwrap();
             assert_eq!((record.outcome, record.report), (expected, None));

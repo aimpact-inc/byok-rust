@@ -960,7 +960,7 @@ impl Bots {
             })
             .await?;
             rows.add(outbox_rows);
-            rows.decided(changed, effects, now)?;
+            rows.decided(loaded.thread.as_ref(), changed, effects, now)?;
             rows.add(beside.clone());
             if self.write(tenant, rows.finish(basis).await?).await? {
                 return Ok(reply);
@@ -1003,7 +1003,7 @@ impl Bots {
             })
             .await?;
             rows.add(outbox_rows);
-            rows.decided(changed, effects, now)?;
+            rows.decided(loaded.thread.as_ref(), changed, effects, now)?;
             let Added { checks, rows, .. } = rows.finish(&[]).await?;
             if matches!(reply, Reply::Act { .. }) {
                 return Ok(Some(Claim { rows, checks }));
@@ -1136,7 +1136,7 @@ impl Bots {
             })
             .await?;
             rows.add(outbox_rows);
-            let Some(begin) = rows.decided(changed, effects, now)? else {
+            let Some(begin) = rows.decided(Some(&thread), changed, effects, now)? else {
                 if self.write(tenant, rows.finish(&start.basis).await?).await? {
                     return Ok(Begun::Nothing);
                 }
@@ -1240,7 +1240,7 @@ pub(crate) async fn end_of_action(
     })
     .await?;
     rows.add(outbox_rows);
-    rows.decided(changed, effects, now)?;
+    rows.decided(loaded.thread.as_ref(), changed, effects, now)?;
     Ok(Some(rows.finish(&[]).await?.rows))
 }
 
@@ -1815,7 +1815,7 @@ fn writes_home(thread: &Thread, turn: &Turn) -> bool {
 fn changes_nothing(offer: &WireOffer) -> bool {
     let reads = matches!(
         offer.terms().agent_memory,
-        Some(AgentMemory::None | AgentMemory::Read)
+        Some(AgentMemory::None | AgentMemory::Read | AgentMemory::ReadIfAdmitted)
     );
     reads && matches!(offer, WireOffer::Plain(offer) if offer.coordinator.is_some())
 }
@@ -1965,7 +1965,7 @@ impl Follow<'_> {
                 run: work.run.clone(),
             };
             let decision = decide(command, now)?;
-            return put(rows, decision, now);
+            return put(rows, &thread, decision, now);
         };
         let bot: Bot = rows.need(thread.bot().as_str()).await?;
         let turn: Turn = rows.need(running.turn.as_str()).await?;
@@ -2080,7 +2080,7 @@ impl Follow<'_> {
             .await?;
             rows.add(outbox_rows);
         }
-        put(rows, decision, now)
+        put(rows, &thread, decision, now)
     }
 }
 
@@ -2107,14 +2107,14 @@ async fn hold(rows: &mut Rows<'_>, run: &Run) -> Result<(), Error> {
 }
 
 /// The end of a run starts no other one.
-fn put(rows: &mut Rows<'_>, decision: Decision, now: u64) -> Result<(), Error> {
+fn put(rows: &mut Rows<'_>, thread: &Thread, decision: Decision, now: u64) -> Result<(), Error> {
     if let Decision::Commit {
         rows: changed,
         effects,
         ..
     } = decision
     {
-        rows.decided(changed, effects, now)?;
+        rows.decided(Some(thread), changed, effects, now)?;
     }
     Ok(())
 }

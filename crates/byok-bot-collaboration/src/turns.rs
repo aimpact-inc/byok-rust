@@ -1142,7 +1142,11 @@ impl Turns {
         };
         let to = (&place.device, place.wait);
         let introduced = self.introduce(tenant, &thread, to, &context.profile, now);
-        let home = match introduced.await? {
+        let introduced = match introduced.await {
+            Err(Error::Store(StoreError::NotRegistered)) => Introduced::Never(NOT_PAIRED.into()),
+            introduced => introduced?,
+        };
+        let home = match introduced {
             Introduced::There(home, is_the_newest) => {
                 basis.push(is_the_newest);
                 home
@@ -1227,12 +1231,19 @@ impl Turns {
         if let Some(reason) = unfit.into_inner().unwrap_or_else(PoisonError::into_inner) {
             return block(reason, start.basis).await;
         }
+        // The device can have the introduction from before it was revoked.
+        if let Err(Error::Store(StoreError::NotRegistered)) = started {
+            return block(NOT_PAIRED.into(), start.basis).await;
+        }
         match started? {
             Begun::Waits { room, .. } => Ok(Waits::For(room)),
             Begun::Run | Begun::Nothing => Ok(Waits::No),
         }
     }
 }
+
+/// Only the owner or the product can pair the device again or name another one.
+const NOT_PAIRED: &str = "the device of this Bot is not paired with the Host any more";
 
 /// For what a turn waits after its start was tried.
 enum Waits {

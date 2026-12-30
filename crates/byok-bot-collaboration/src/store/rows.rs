@@ -3,10 +3,10 @@
 use super::Error;
 use crate::outbox::{ATTEMPT_ACTIVE, OWNER_OPEN, OWNER_SEQ, THREAD_ACTIVE};
 use crate::rules::{
-    ACTIVE_THREADS_MAX, About, ActionOutcome, Ask, Block, Bot, Card, CardEnd, CardEnding, Effect,
-    Lane, Later, Live, OutboxItem, Plan, Question, QuestionEnd, Reactions, Receipt, Root, Row,
-    Rule, Scope, Slots, SlotsOf, Status, Step, Subject, Thread, Turn, TurnEnd, WhyNot,
-    WorkingStateRow,
+    ACTIVE_THREADS_MAX, About, ActionOutcome, ActionReport, Ask, Block, Bot, Card, CardEnd,
+    CardEnding, Effect, Lane, Later, Live, OutboxItem, Plan, Question, QuestionEnd, Reactions,
+    Receipt, Root, Row, Rule, Scope, Slots, SlotsOf, Status, Step, Subject, Thread, Turn, TurnEnd,
+    WhyNot, WorkingStateRow,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use byok_host::runs::{Added, UnknownBlob};
@@ -328,8 +328,13 @@ impl CardEnd {
         let unknown = |outcome: &ActionOutcome| {
             matches!(
                 outcome,
+                // That nobody can find it out any more makes nothing clear.
                 ActionOutcome::Unknown {
-                    later: Later::Open,
+                    later: Later::Open
+                        | Later::Learned {
+                            report: ActionReport::NotFoundOut,
+                            ..
+                        },
                     ..
                 }
             )
@@ -783,21 +788,18 @@ impl<'a> Rows<'a> {
         }
     }
 
-    /// Takes a decision. The runs that it starts are for the caller, all other effects are rows.
+    /// Takes a decision about something in `thread`. The runs that it starts are for the caller, all
+    /// other effects are rows.
     pub fn decided(
         &mut self,
+        thread: Option<&Thread>,
         rows: Vec<Row>,
         effects: Vec<Effect>,
         now: u64,
     ) -> Result<Option<Begin>, Error> {
-        // The end of a turn or of a card does not name its Bot. A decision is about one Bot, and it
-        // writes the thread in which something ends.
-        let bot = rows.iter().find_map(|row| {
-            let Row::Thread(thread) = row else {
-                return None;
-            };
-            Some(thread.bot())
-        });
+        // The end of a turn or of a card does not name its Bot, and what is learned about a card later
+        // does not change its thread.
+        let bot = thread.map(Thread::bot);
         for row in &rows {
             match row {
                 Row::Bot(it) => self.put(it)?,

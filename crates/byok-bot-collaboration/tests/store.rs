@@ -1039,7 +1039,9 @@ async fn a_turn_from_outside_starts_only_with_an_offer_that_changes_nothing() {
     for (coordinator, memory) in [(None, read), (Some(True), None), (Some(True), write)] {
         assert!(begin(coordinator, memory).await.is_err(), "{memory:?}");
     }
-    assert_eq!(begin(Some(True), read).await.unwrap(), Started::Run);
+    // The device reads the last one as read-only memory, or as none.
+    let optional = Some(AgentMemory::ReadIfAdmitted);
+    assert_eq!(begin(Some(True), optional).await.unwrap(), Started::Run);
 }
 
 #[tokio::test]
@@ -1484,6 +1486,47 @@ async fn a_card_that_ended_as_unknown_takes_the_first_late_report() {
     }
     let after = bots.thread(&tenant(), &thread("work")).await.unwrap();
     assert_eq!(after, waiting);
+}
+
+#[tokio::test]
+async fn an_action_stays_unclear_when_nobody_can_find_out_any_more_how_it_ended() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(FILE);
+    let bots = working(&path).await;
+    answer(&bots, "t1", "t1.1", vec![action("c1"), action("c2")]).await;
+    let not_found_out = |id: &str| Intent::EndAction {
+        card: card(id),
+        new: turn(&format!("late {id}")),
+        report: ActionReport::NotFoundOut,
+    };
+    for id in ["c1", "c2"] {
+        let new = format!("ends {id}");
+        let approve = decides(id, &new, Verdict::Approve);
+        call(&bots, None, approve, 2).await.unwrap();
+        assert!(bots.act(&starts(id, &new, id), 3).await.unwrap());
+    }
+    // Nobody waits for the first one any more when that is known. For the second somebody does.
+    let expire = Intent::ExpireCard {
+        card: card("c1"),
+        new: turn("ends c1"),
+    };
+    call(&bots, None, expire, 60_003).await.unwrap();
+    call(&bots, None, not_found_out("c1"), 80_000)
+        .await
+        .unwrap();
+    call(&bots, None, not_found_out("c2"), 90_000)
+        .await
+        .unwrap();
+    let store = SqliteStore::open(&path).unwrap();
+    let tenant = tenant();
+    let listed = store.places(&tenant, "bot.card_end", "unclear", "bot", None, 9);
+    let ids: Vec<_> = listed
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    assert_eq!(ids, ["c2", "c1"]);
 }
 
 #[tokio::test]

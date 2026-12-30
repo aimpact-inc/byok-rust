@@ -125,6 +125,9 @@ pub struct TurnEnd {
     pub claimed: bool,
     /// What the turn asked for and did not get.
     pub refused: Vec<Refused>,
+    /// See [`Last::memory_changed`](super::Last::memory_changed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_changed: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

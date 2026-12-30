@@ -3,8 +3,9 @@
 use super::acts::kind;
 use super::{Choice, Product, backend};
 use crate::content::{
-    self, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable, Proposed,
-    ProposedChange, Reported, Role, RoutineState, State, ThreadState, cut, message, read_answer,
+    self, ANSWER_SHOWN_BYTES, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable,
+    Proposed, ProposedChange, Reported, Role, RoutineState, State, ThreadState, cut, message,
+    read_answer,
 };
 use crate::dream;
 use crate::messaging;
@@ -322,28 +323,26 @@ async fn remembers(
     Ok(turn.is_some_and(|turn| thread.remembers(&turn.id, turn.ordinal)))
 }
 
-/// The threads of these turns, as they are now.
+/// These turns, each with its own end and answer.
 async fn reported(
     store: &dyn RunStore,
     tenant: &TenantId,
     of: &[TurnId],
 ) -> Result<Vec<Reported>, StoreError> {
-    let mut ids = Vec::new();
-    for turn in of {
-        let (turn, _) = load::<Turn>(store, tenant, turn.as_str()).await?;
-        ids.extend(turn.map(|turn| turn.thread).filter(|id| !ids.contains(id)));
-    }
     let mut reported = Vec::new();
-    for id in ids {
-        let (thread, _) = load::<Thread>(store, tenant, id.as_str()).await?;
+    for id in of {
+        let (turn, _) = load::<Turn>(store, tenant, id.as_str()).await?;
+        let (end, _) = load::<TurnEnd>(store, tenant, id.as_str()).await?;
+        let (Some(turn), Some(end)) = (turn, end) else {
+            continue;
+        };
+        let (thread, _) = load::<Thread>(store, tenant, turn.thread.as_str()).await?;
+        let (answer, _) = load::<Answer>(store, tenant, id.as_str()).await?;
         reported.extend(thread.map(|thread| Reported {
             title: thread.title().as_str().into(),
-            status: status(&thread).into(),
-            memory_changed: match thread.last() {
-                Some(last) if of.contains(&last.turn) => last.memory_changed.clone(),
-                Some(_) | None => Vec::new(),
-            },
-            id,
+            thread: turn.thread,
+            end,
+            answer: answer.map(|answer| answer.text),
         }));
     }
     Ok(reported)
@@ -856,9 +855,6 @@ pub(super) async fn state(
     }))
 }
 
-/// Of each thread that the main one hears of.
-const LAST_BYTES: usize = 400;
-
 async fn last(
     store: &dyn RunStore,
     tenant: &TenantId,
@@ -868,10 +864,10 @@ async fn last(
         return Ok(None);
     };
     if let Ending::Failed { failure } = &last.ending {
-        return Ok(Some(cut(&content::data(failure), LAST_BYTES)));
+        return Ok(Some(cut(&content::data(failure), ANSWER_SHOWN_BYTES)));
     }
     let (answer, _) = load::<Answer>(store, tenant, last.turn.as_str()).await?;
-    Ok(answer.map(|answer| cut(&answer.text, LAST_BYTES)))
+    Ok(answer.map(|answer| cut(&answer.text, ANSWER_SHOWN_BYTES)))
 }
 
 fn status(thread: &Thread) -> &'static str {
