@@ -49,7 +49,7 @@ pub fn main_thread() -> ThreadId {
     ThreadId::new("main").unwrap()
 }
 
-fn device() -> InstallationId {
+pub fn device() -> InstallationId {
     InstallationId::new("device").unwrap()
 }
 

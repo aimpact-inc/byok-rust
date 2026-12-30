@@ -201,6 +201,7 @@ byok-bot-collaboration	byok_bot_collaboration::dream::DreamPlacement::placement	
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason	enum	DreamReason	pub enum byok_bot_collaboration::dream::DreamReason	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::BotArchived	variant	BotArchived	pub byok_bot_collaboration::dream::DreamReason::BotArchived	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::BotSuspended	variant	BotSuspended	pub byok_bot_collaboration::dream::DreamReason::BotSuspended	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::NoPlace	variant	NoPlace	pub byok_bot_collaboration::dream::DreamReason::NoPlace	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::QueueFull	variant	QueueFull	pub byok_bot_collaboration::dream::DreamReason::QueueFull	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::Refused	variant	Refused	pub byok_bot_collaboration::dream::DreamReason::Refused	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::Superseded	variant	Superseded	pub byok_bot_collaboration::dream::DreamReason::Superseded	all	-
@@ -1867,6 +1868,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamOutcome::Super
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason	enum	DreamReason	pub enum byok_bot_collaboration::rules::dream::DreamReason	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::BotArchived	variant	BotArchived	pub byok_bot_collaboration::rules::dream::DreamReason::BotArchived	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::BotSuspended	variant	BotSuspended	pub byok_bot_collaboration::rules::dream::DreamReason::BotSuspended	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::NoPlace	variant	NoPlace	pub byok_bot_collaboration::rules::dream::DreamReason::NoPlace	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::QueueFull	variant	QueueFull	pub byok_bot_collaboration::rules::dream::DreamReason::QueueFull	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::Refused	variant	Refused	pub byok_bot_collaboration::rules::dream::DreamReason::Refused	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::Superseded	variant	Superseded	pub byok_bot_collaboration::rules::dream::DreamReason::Superseded	all	-

@@ -227,6 +227,8 @@ pub enum DreamReason {
     QueueFull,
     Superseded,
     Refused,
+    /// No device could take it, for example because the one of the Bot is not paired any more.
+    NoPlace,
 }
 
 /// What the most recently closed night actually ran. `at` is the occurrence window's

@@ -8,11 +8,15 @@ mod register;
 mod stage;
 mod support;
 
-use byok_bot_collaboration::dream::{Became, Dream, DreamOutcome, DreamReason, Error, Nightly};
+use byok_bot_collaboration::dream::{
+    Became, Dream, DreamOutcome, DreamPlacement, DreamReason, Error, Nightly,
+};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::store::{self, Bots, Call, Intent, Request};
-use byok_bot_collaboration::turns::Profile;
+use byok_bot_collaboration::turns::{Placed, Profile};
 use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
+use byok_kernel::InstallationId;
+use byok_store::devices::{DeviceStore as _, Revocation};
 use byok_store::{SqliteStore, testing};
 use byok_wire::v9::offer::{AgentMemory, SessionSelection};
 use serde_json::json;
@@ -840,6 +844,50 @@ async fn offline_device_supersedes_queued_dreaming_turns_across_nights() {
     stage.set(FIRST + 2 * DAY);
     let work = stage.work().await;
     assert_eq!(work.len(), 1);
+}
+
+#[tokio::test]
+async fn a_night_ends_when_its_device_is_not_paired_any_more() {
+    let mut stage = Stage::new(NOW).await;
+    let on = stage.dreaming();
+    on.enable(&tenant(), &owner(), &bot(), &default_utc(), NOW)
+        .await
+        .unwrap();
+    let main = async |stage: &Stage| {
+        let main = stage.host().bots().thread(&tenant(), &main_thread()).await;
+        main.unwrap().unwrap()
+    };
+    let paired: fn(&mut DreamPlacement) = |_| {};
+    let unknown: fn(&mut DreamPlacement) = |selected| {
+        let Placed::At(place) = &mut selected.placement else {
+            panic!()
+        };
+        place.device = InstallationId::new("never-paired").unwrap();
+    };
+    // The second device is revoked. It has the introduction of the Bot from before.
+    for (day, change) in [(0, unknown), (1, paired), (2, paired)] {
+        stage.dream_policy = Arc::new(move |placement, _| change(placement));
+        let now = FIRST + day * DAY;
+        advance_dream(&stage, now).await;
+        if day == 1 {
+            let work = stage.work().await.remove(0);
+            stage.claim(&work).await;
+            stage.complete(&work, "done").await;
+            let revocation = Revocation {
+                tenant: tenant(),
+                installation: stage::device(),
+                cause: "x".into(),
+            };
+            assert!(stage.store().revoke(&revocation).await.unwrap());
+            continue;
+        }
+        stage.advance().await;
+        assert!(main(&stage).await.next().is_none());
+        let record = stage.dreaming().last_record(&tenant(), &bot()).await;
+        let record = record.unwrap().unwrap();
+        assert_eq!((record.at, record.outcome), (now, DreamOutcome::Skipped));
+        assert_eq!(record.reason, Some(DreamReason::NoPlace));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

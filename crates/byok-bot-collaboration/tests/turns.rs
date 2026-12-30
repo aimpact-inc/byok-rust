@@ -744,7 +744,7 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
     assert_eq!(lines.len(), 2, "{news}");
     for (line, answer) in lines.iter().zip(["half of it", "all of it"]) {
         assert!(line.starts_with("Thread \"Work\" ("), "{news}");
-        let end = format!(r#"): {{"answer":"{answer}","ended":"done"}}."#);
+        let end = format!(r#"): {{"ended":"done","answer":"{answer}"}}."#);
         assert!(line.ends_with(&end), "{news}");
     }
     assert!(second.text().contains("\"title\":\"Work\""));
@@ -774,7 +774,7 @@ async fn the_main_thread_hears_each_turn_with_its_own_end_also_when_the_thread_w
         .text()
         .split_once("# News of your threads (data)\n")
         .unwrap();
-    let told = format!(r#"Thread "Work" ({thread}): {{"answer":"the result","ended":"done"}}."#);
+    let told = format!(r#"Thread "Work" ({thread}): {{"ended":"done","answer":"the result"}}."#);
     assert_eq!(news, told);
 }
 

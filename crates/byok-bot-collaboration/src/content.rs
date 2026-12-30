@@ -599,22 +599,46 @@ pub struct Reported {
 impl Reported {
     fn line(&self) -> String {
         let shown = |text: &String| cut(text, ANSWER_SHOWN_BYTES);
+        // A `Value` has its keys in an order that depends on what else is built with this crate.
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Shown {
+            Done {
+                ended: &'static str,
+                answer: Option<String>,
+            },
+            Failed {
+                ended: &'static str,
+                why: Failure,
+            },
+            Stopped {
+                ended: &'static str,
+            },
+        }
         let ended = match &self.end.ending {
-            Ending::Succeeded { .. } => {
-                json!({"ended": "done", "answer": self.answer.as_ref().map(shown)})
-            }
+            Ending::Succeeded { .. } => Shown::Done {
+                ended: "done",
+                answer: self.answer.as_ref().map(shown),
+            },
             Ending::Failed { failure } => {
                 let mut why = failure.clone();
                 if let Failure::Run { reason, .. } = &mut why {
                     *reason = reason.as_ref().map(shown);
                 }
-                json!({"ended": "it failed", "why": why})
+                Shown::Failed {
+                    ended: "it failed",
+                    why,
+                }
             }
-            Ending::Cancelled => json!({"ended": "the owner stopped it"}),
-            Ending::Superseded => json!({"ended": "a newer one took its place"}),
+            Ending::Cancelled => Shown::Stopped {
+                ended: "the owner stopped it",
+            },
+            Ending::Superseded => Shown::Stopped {
+                ended: "a newer one took its place",
+            },
         };
         let (title, thread) = (quoted(&self.title), &self.thread);
-        let mut line = format!("Thread {title} ({thread}): {ended}.");
+        let mut line = format!("Thread {title} ({thread}): {}.", data(&ended));
         if !self.end.memory_changed.is_empty() {
             let paths = self.end.memory_changed.iter().map(|path| quoted(path));
             let paths: Vec<_> = paths.collect();

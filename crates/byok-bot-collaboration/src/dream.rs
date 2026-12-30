@@ -196,6 +196,21 @@ pub(crate) async fn reported(
     Ok(Some(change(&occurrence, Some(revision))?))
 }
 
+/// For the commit that ends the turn of a night that cannot start.
+pub(crate) async fn without_place(
+    store: &dyn RunStore,
+    tenant: &TenantId,
+    turn: &TurnId,
+) -> Result<Option<RowChange>, StoreError> {
+    let Some((mut occurrence, revision)) = load::<Occurrence>(store, tenant, turn.as_str()).await?
+    else {
+        // A manually enqueued Dream intent is not a scheduled occurrence.
+        return Ok(None);
+    };
+    occurrence.skipped = Some(DreamReason::NoPlace);
+    Ok(Some(change(&occurrence, Some(revision))?))
+}
+
 pub(crate) async fn placement(
     product: &dyn Product,
     store: &dyn RunStore,

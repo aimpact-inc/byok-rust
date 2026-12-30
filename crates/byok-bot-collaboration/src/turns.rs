@@ -1073,15 +1073,34 @@ impl Turns {
             return Err(Error::NotFound);
         };
         let context = Context::load(store, tenant, &thread, &turn).await?;
-        let block = async |reason: String, basis| {
-            let intent = Intent::Block {
-                thread: id.clone(),
-                turn: turn.id.clone(),
-                reason,
-            };
-            let call = Call {
-                basis,
-                ..Call::of_host(intent)
+        // The turn waits for the owner. A night does not: nobody has to act for it, so it ends.
+        let block = async |reason: String, mut basis: Vec<RowCheck>| {
+            let thread = id.clone();
+            let call = if turn.is_dream() {
+                // Another Host can have started it, and a cancellation would stop that run.
+                basis.retain(|row| row.area != Thread::AREA || row.key != id.as_str());
+                basis.push(RowCheck {
+                    area: Thread::AREA.into(),
+                    key: id.to_string(),
+                    revision: thread_revision,
+                });
+                let turn = turn.id.clone();
+                let skipped = crate::dream::without_place(store, tenant, &turn).await?;
+                Call {
+                    basis,
+                    beside: skipped.into_iter().collect(),
+                    ..Call::of_host(Intent::CancelTurn { thread, turn })
+                }
+            } else {
+                let turn = turn.id.clone();
+                Call {
+                    basis,
+                    ..Call::of_host(Intent::Block {
+                        thread,
+                        turn,
+                        reason,
+                    })
+                }
             };
             self.bots.execute(tenant, &call, now).await?;
             Ok(Waits::No)
