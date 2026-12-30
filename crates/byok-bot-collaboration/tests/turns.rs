@@ -97,6 +97,10 @@ impl Product for Fixed {
         self.0.lock().unwrap().main_tools
     }
 
+    fn main_hears_of(&self, thread: &ThreadId) -> bool {
+        !thread.as_str().starts_with("private-")
+    }
+
     async fn message_egress(
         &self,
         _: &TenantId,
@@ -971,6 +975,46 @@ async fn a_new_session_in_place_of_a_lost_one_was_told_what_it_was_told() {
     stage.say("three").await;
     let third = stage.offer().await;
     assert!(third.text().contains("# State of the Host"));
+}
+
+/// Neither its title nor its answer, and it takes no place of a thread that can be told.
+#[tokio::test]
+async fn the_main_thread_is_not_told_of_a_thread_that_the_product_keeps_back() {
+    let mut stage = Stage::new().await;
+    let private = (0..64).map(|n| format!("private-{n}"));
+    for id in ["shown".to_owned()].into_iter().chain(private) {
+        stage.now += 1;
+        let open = Intent::OpenThread {
+            bot: BotId::new("bot").unwrap(),
+            id: ThreadId::new(id.as_str()).unwrap(),
+            routine: false,
+            title: Title::new(format!("About {id}")).unwrap(),
+            provider: None,
+            availability: ProviderAvailability::Available,
+        };
+        stage.command(&owner(), open).await.unwrap();
+    }
+    let private = ThreadId::new("private-63").unwrap();
+    let asked = said(private, "p", "work");
+    let asked = stage
+        .host()
+        .say(&tenant(), &owner(), asked, stage.now)
+        .await;
+    asked.unwrap();
+    let work = stage.offer().await;
+    stage.complete(&work, "a secret", "p", None).await;
+    // The owner talks with that thread, so nobody reports it to the main one either.
+    stage.now += REPORT_MS;
+    assert!(stage.offers().await.is_empty());
+
+    stage.say("what is new?").await;
+    let main = stage.offer().await;
+    let (_, state) = main.text().split_once("(data)\n").unwrap();
+    let state: Value = serde_json::from_str(state.lines().next().unwrap()).unwrap();
+    let threads = state["threads"].as_array().unwrap();
+    let titles: Vec<_> = threads.iter().map(|it| &it["title"]).collect();
+    assert_eq!(titles, ["About shown"]);
+    assert!(!main.text().contains("private-") && !main.text().contains("a secret"));
 }
 
 #[tokio::test]
