@@ -135,7 +135,7 @@ struct World {
     acted: BTreeSet<CardId>,
     /// Cards whose approval came before a stop of the Bot.
     outdated: BTreeSet<CardId>,
-    /// Questions from before a stop.
+    /// Questions from before a stop, or from a turn that the owner stopped. No default answers them.
     old_questions: BTreeSet<QuestionId>,
 }
 
@@ -558,6 +558,9 @@ impl World {
                     }
                 }
                 Row::Question(question) => {
+                    if !self.is_wanted() {
+                        next.old_questions.insert(question.id.clone());
+                    }
                     let old = next.questions.insert(question.id.clone(), question);
                     assert_eq!(old, None, "{step:?}");
                 }
@@ -622,6 +625,15 @@ impl World {
     fn set_rule(&mut self, rule: serde_json::Value) {
         let rule: Rule = serde_json::from_value(rule).unwrap();
         self.rules.insert(connection(rule.target()), rule);
+    }
+
+    /// Whether the owner stopped neither the turn that runs, nor the Bot since that turn started.
+    fn is_wanted(&self) -> bool {
+        let bot = serde_json::to_value(&self.bot).unwrap();
+        let running = self.thread.running();
+        running.is_some_and(|turn| {
+            !turn.cancelling && bot["stopped_at"].as_u64().is_none_or(|at| turn.since > at)
+        })
     }
 
     /// Whether the owner allows the action on this very account for good.

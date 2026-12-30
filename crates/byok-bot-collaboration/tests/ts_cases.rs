@@ -2896,6 +2896,7 @@ fn owner_forward(case: &Value) -> Result<(String, String), &'static str> {
         at: 0,
         claimed: true,
         refused: Vec::new(),
+        memory_changed: Vec::new(),
     };
     let main = json!({ "threads": { first.thread.as_str(): { "title": "T", "origin": "main",
         "createdAt": 0, "lastTurnOrdinal": 1 } } });

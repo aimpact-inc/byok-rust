@@ -1073,15 +1073,34 @@ impl Turns {
             return Err(Error::NotFound);
         };
         let context = Context::load(store, tenant, &thread, &turn).await?;
-        let block = async |reason: String, basis| {
-            let intent = Intent::Block {
-                thread: id.clone(),
-                turn: turn.id.clone(),
-                reason,
-            };
-            let call = Call {
-                basis,
-                ..Call::of_host(intent)
+        // The turn waits for the owner. A night does not: nobody has to act for it, so it ends.
+        let block = async |reason: String, mut basis: Vec<RowCheck>| {
+            let thread = id.clone();
+            let call = if turn.is_dream() {
+                // Another Host can have started it, and a cancellation would stop that run.
+                basis.retain(|row| row.area != Thread::AREA || row.key != id.as_str());
+                basis.push(RowCheck {
+                    area: Thread::AREA.into(),
+                    key: id.to_string(),
+                    revision: thread_revision,
+                });
+                let turn = turn.id.clone();
+                let skipped = crate::dream::without_place(store, tenant, &turn).await?;
+                Call {
+                    basis,
+                    beside: skipped.into_iter().collect(),
+                    ..Call::of_host(Intent::CancelTurn { thread, turn })
+                }
+            } else {
+                let turn = turn.id.clone();
+                Call {
+                    basis,
+                    ..Call::of_host(Intent::Block {
+                        thread,
+                        turn,
+                        reason,
+                    })
+                }
             };
             self.bots.execute(tenant, &call, now).await?;
             Ok(Waits::No)
@@ -1142,7 +1161,11 @@ impl Turns {
         };
         let to = (&place.device, place.wait);
         let introduced = self.introduce(tenant, &thread, to, &context.profile, now);
-        let home = match introduced.await? {
+        let introduced = match introduced.await {
+            Err(Error::Store(StoreError::NotRegistered)) => Introduced::Never(NOT_PAIRED.into()),
+            introduced => introduced?,
+        };
+        let home = match introduced {
             Introduced::There(home, is_the_newest) => {
                 basis.push(is_the_newest);
                 home
@@ -1227,12 +1250,19 @@ impl Turns {
         if let Some(reason) = unfit.into_inner().unwrap_or_else(PoisonError::into_inner) {
             return block(reason, start.basis).await;
         }
+        // The device can have the introduction from before it was revoked.
+        if let Err(Error::Store(StoreError::NotRegistered)) = started {
+            return block(NOT_PAIRED.into(), start.basis).await;
+        }
         match started? {
             Begun::Waits { room, .. } => Ok(Waits::For(room)),
             Begun::Run | Begun::Nothing => Ok(Waits::No),
         }
     }
 }
+
+/// Only the owner or the product can pair the device again or name another one.
+const NOT_PAIRED: &str = "the device of this Bot is not paired with the Host any more";
 
 /// For what a turn waits after its start was tried.
 enum Waits {

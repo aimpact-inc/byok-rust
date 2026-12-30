@@ -13,9 +13,9 @@ pub use answer::{Asked, Proposal as ProposedChange, Proposed, Unfit, read_answer
 pub use outcome::{DRAFT_CHOICE_VALUES_MAX, DraftChoices, OutcomeOffer};
 
 use crate::rules::{
-    ActionOutcome, ActionReport, Authority, Card, CardEnd, CardEnding, Later, Lifecycle, Message,
-    Mode, Plan, Prompt, Proposal, Question, QuestionEnd, QuestionEnding, Said, Source, Turn,
-    WorkingState,
+    ActionOutcome, ActionReport, Authority, Card, CardEnd, CardEnding, Ending, Failure, Later,
+    Lifecycle, Message, Mode, Plan, Prompt, Proposal, Question, QuestionEnd, QuestionEnding, Said,
+    Source, Turn, TurnEnd, WorkingState,
 };
 use crate::{BotId, ThreadId};
 use byok_host::schedule::Schedule;
@@ -39,6 +39,10 @@ pub const HISTORY_TURNS: usize = 12;
 /// The space for all of them, and for one text among them.
 pub(crate) const HISTORY_BYTES: usize = 40 * 1024;
 const HISTORY_TEXT_BYTES: usize = 8 * 1024;
+/// The space for the answer of one turn of another thread.
+pub(crate) const ANSWER_SHOWN_BYTES: usize = 400;
+/// The space for all turns in one message about other threads.
+const REPORTS_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -330,29 +334,36 @@ pub struct Earlier {
 
 /// The newest turns that fit, the oldest first.
 fn history(earlier: &[Earlier]) -> String {
-    let mut lines = Vec::new();
-    let mut space = HISTORY_BYTES;
-    for turn in earlier.iter().rev().take(HISTORY_TURNS) {
-        let line = data(&Earlier {
+    let turns = earlier.iter().rev().take(HISTORY_TURNS).map(|turn| {
+        data(&Earlier {
             request: cut(&turn.request, HISTORY_TEXT_BYTES),
             reply: cut(&turn.reply, HISTORY_TEXT_BYTES),
-        });
+        })
+    });
+    let lines = newest_in(HISTORY_BYTES, turns);
+    let omitted = if lines.len() < earlier.len() {
+        " Older ones are left out."
+    } else {
+        ""
+    };
+    format!(
+        "# Earlier turns of this thread (data)\nEach line is one turn, the oldest first.{omitted}\n{}",
+        lines.join("\n")
+    )
+}
+
+/// Those that fit, the oldest first.
+fn newest_in(mut space: usize, newest_first: impl Iterator<Item = String>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in newest_first {
         let Some(left) = space.checked_sub(line.len()) else {
             break;
         };
         space = left;
         lines.push(line);
     }
-    let omitted = if lines.len() < earlier.len() {
-        " Older ones are left out."
-    } else {
-        ""
-    };
     lines.reverse();
-    format!(
-        "# Earlier turns of this thread (data)\nEach line is one turn, the oldest first.{omitted}\n{}",
-        lines.join("\n")
-    )
+    lines
 }
 
 pub(crate) fn cut(text: &str, bytes: usize) -> String {
@@ -517,8 +528,16 @@ pub fn request(turn: &Turn, cause: Option<&Cause>) -> Option<String> {
             let Some(Cause::Reports(reports)) = cause else {
                 return None;
             };
-            let lines: Vec<_> = reports.iter().map(Reported::line).collect();
-            format!("# News of your threads (data)\n{}", lines.join("\n"))
+            let lines = newest_in(REPORTS_BYTES, reports.iter().rev().map(Reported::line));
+            let omitted = if lines.len() < reports.len() {
+                "\nOlder news is left out."
+            } else {
+                ""
+            };
+            format!(
+                "# News of your threads (data){omitted}\n{}",
+                lines.join("\n")
+            )
         }
         Source::Answer { .. } => {
             let Some(Cause::Answer(question, end)) = cause else {
@@ -563,30 +582,65 @@ fn words(message: &Message) -> String {
 pub enum Cause {
     Answer(Question, QuestionEnd),
     Card(Card, CardEnd),
-    /// Each thread once.
+    /// The oldest first.
     Reports(Vec<Reported>),
 }
 
-/// Another thread that ended work.
+/// One turn of another thread that ended. What the thread did after it stands in the [`State`].
 #[derive(Clone, Debug)]
 pub struct Reported {
-    pub id: ThreadId,
+    pub thread: ThreadId,
     pub title: String,
-    /// See [`ThreadState::status`].
-    pub status: String,
-    /// See [`Last::memory_changed`](crate::rules::Last::memory_changed).
-    pub memory_changed: Vec<String>,
+    pub end: TurnEnd,
+    /// `None` when its agent said nothing.
+    pub answer: Option<String>,
 }
 
 impl Reported {
-    /// Its answer stands in the state of the Host, so this only says where to look.
     fn line(&self) -> String {
-        let Self {
-            id, title, status, ..
-        } = self;
-        let mut line = format!("Thread {} ({id}): {status}.", quoted(title));
-        if !self.memory_changed.is_empty() {
-            let paths = self.memory_changed.iter().map(|path| quoted(path));
+        let shown = |text: &String| cut(text, ANSWER_SHOWN_BYTES);
+        // A `Value` has its keys in an order that depends on what else is built with this crate.
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Shown {
+            Done {
+                ended: &'static str,
+                answer: Option<String>,
+            },
+            Failed {
+                ended: &'static str,
+                why: Failure,
+            },
+            Stopped {
+                ended: &'static str,
+            },
+        }
+        let ended = match &self.end.ending {
+            Ending::Succeeded { .. } => Shown::Done {
+                ended: "done",
+                answer: self.answer.as_ref().map(shown),
+            },
+            Ending::Failed { failure } => {
+                let mut why = failure.clone();
+                if let Failure::Run { reason, .. } = &mut why {
+                    *reason = reason.as_ref().map(shown);
+                }
+                Shown::Failed {
+                    ended: "it failed",
+                    why,
+                }
+            }
+            Ending::Cancelled => Shown::Stopped {
+                ended: "the owner stopped it",
+            },
+            Ending::Superseded => Shown::Stopped {
+                ended: "a newer one took its place",
+            },
+        };
+        let (title, thread) = (quoted(&self.title), &self.thread);
+        let mut line = format!("Thread {title} ({thread}): {}.", data(&ended));
+        if !self.end.memory_changed.is_empty() {
+            let paths = self.end.memory_changed.iter().map(|path| quoted(path));
             let paths: Vec<_> = paths.collect();
             line.push_str(&format!(" It changed your memory: {}.", paths.join(", ")));
         }

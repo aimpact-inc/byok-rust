@@ -92,9 +92,9 @@ byok-bot-collaboration	byok_bot_collaboration::content::ProposedChange::Action::
 byok-bot-collaboration	byok_bot_collaboration::content::ProposedChange::Rule	variant	Rule	pub byok_bot_collaboration::content::ProposedChange::Rule	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::ProposedChange::Rule::reason	field	reason	pub byok_bot_collaboration::content::ProposedChange::Rule::reason: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Reported	struct	Reported	pub struct byok_bot_collaboration::content::Reported	all	-
-byok-bot-collaboration	byok_bot_collaboration::content::Reported::id	field	id	pub byok_bot_collaboration::content::Reported::id: byok_bot_collaboration::ThreadId	all	-
-byok-bot-collaboration	byok_bot_collaboration::content::Reported::memory_changed	field	memory_changed	pub byok_bot_collaboration::content::Reported::memory_changed: alloc::vec::Vec<alloc::string::String>	all	-
-byok-bot-collaboration	byok_bot_collaboration::content::Reported::status	field	status	pub byok_bot_collaboration::content::Reported::status: alloc::string::String	all	-
+byok-bot-collaboration	byok_bot_collaboration::content::Reported::answer	field	answer	pub byok_bot_collaboration::content::Reported::answer: core::option::Option<alloc::string::String>	all	-
+byok-bot-collaboration	byok_bot_collaboration::content::Reported::end	field	end	pub byok_bot_collaboration::content::Reported::end: byok_bot_collaboration::rules::TurnEnd	all	-
+byok-bot-collaboration	byok_bot_collaboration::content::Reported::thread	field	thread	pub byok_bot_collaboration::content::Reported::thread: byok_bot_collaboration::ThreadId	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Reported::title	field	title	pub byok_bot_collaboration::content::Reported::title: alloc::string::String	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Role	enum	Role	pub enum byok_bot_collaboration::content::Role	all	-
 byok-bot-collaboration	byok_bot_collaboration::content::Role::Main	variant	Main	pub byok_bot_collaboration::content::Role::Main	all	-
@@ -201,6 +201,7 @@ byok-bot-collaboration	byok_bot_collaboration::dream::DreamPlacement::placement	
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason	enum	DreamReason	pub enum byok_bot_collaboration::dream::DreamReason	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::BotArchived	variant	BotArchived	pub byok_bot_collaboration::dream::DreamReason::BotArchived	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::BotSuspended	variant	BotSuspended	pub byok_bot_collaboration::dream::DreamReason::BotSuspended	all	-
+byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::NoPlace	variant	NoPlace	pub byok_bot_collaboration::dream::DreamReason::NoPlace	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::QueueFull	variant	QueueFull	pub byok_bot_collaboration::dream::DreamReason::QueueFull	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::Refused	variant	Refused	pub byok_bot_collaboration::dream::DreamReason::Refused	all	-
 byok-bot-collaboration	byok_bot_collaboration::dream::DreamReason::Superseded	variant	Superseded	pub byok_bot_collaboration::dream::DreamReason::Superseded	all	-
@@ -1690,6 +1691,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd	struct	TurnEnd	pub
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::at	field	at	pub byok_bot_collaboration::rules::TurnEnd::at: u64	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::claimed	field	claimed	pub byok_bot_collaboration::rules::TurnEnd::claimed: bool	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::ending	field	ending	pub byok_bot_collaboration::rules::TurnEnd::ending: byok_bot_collaboration::rules::Ending	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::memory_changed	field	memory_changed	pub byok_bot_collaboration::rules::TurnEnd::memory_changed: alloc::vec::Vec<alloc::string::String>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::refused	field	refused	pub byok_bot_collaboration::rules::TurnEnd::refused: alloc::vec::Vec<byok_bot_collaboration::rules::Refused>	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::TurnEnd::turn	field	turn	pub byok_bot_collaboration::rules::TurnEnd::turn: byok_bot_collaboration::TurnId	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::Untold	struct	Untold	pub struct byok_bot_collaboration::rules::Untold	all	-
@@ -1866,6 +1868,7 @@ byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamOutcome::Super
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason	enum	DreamReason	pub enum byok_bot_collaboration::rules::dream::DreamReason	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::BotArchived	variant	BotArchived	pub byok_bot_collaboration::rules::dream::DreamReason::BotArchived	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::BotSuspended	variant	BotSuspended	pub byok_bot_collaboration::rules::dream::DreamReason::BotSuspended	all	-
+byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::NoPlace	variant	NoPlace	pub byok_bot_collaboration::rules::dream::DreamReason::NoPlace	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::QueueFull	variant	QueueFull	pub byok_bot_collaboration::rules::dream::DreamReason::QueueFull	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::Refused	variant	Refused	pub byok_bot_collaboration::rules::dream::DreamReason::Refused	all	-
 byok-bot-collaboration	byok_bot_collaboration::rules::dream::DreamReason::Superseded	variant	Superseded	pub byok_bot_collaboration::rules::dream::DreamReason::Superseded	all	-

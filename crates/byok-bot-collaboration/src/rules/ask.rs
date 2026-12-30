@@ -223,7 +223,8 @@ impl Asking<'_> {
         (rows, refused)
     }
 
-    /// Why the owner does not want more work to follow from the running turn.
+    /// Why the owner does not want more work to follow from the running turn. Then no rule approves
+    /// what it asks for, and no default answers it.
     pub(super) fn stopped(&self, thread: &Thread) -> Option<WhyNot> {
         let running = thread.running()?;
         if self.bot.has_stopped_since(running.since) {
@@ -293,7 +294,11 @@ impl Asking<'_> {
                     text,
                     answers,
                 };
-                let default = question.default();
+                // Nothing more starts by itself for a turn that the owner stopped, so only he can
+                // answer.
+                let default = question
+                    .default()
+                    .filter(|_| self.stopped(thread).is_none());
                 let expires_at = default.map(|default| now.saturating_add(default.after_ms));
                 let ask = Ask::Question {
                     question: id,

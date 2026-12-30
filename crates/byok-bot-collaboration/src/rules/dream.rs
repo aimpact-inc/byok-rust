@@ -227,6 +227,8 @@ pub enum DreamReason {
     QueueFull,
     Superseded,
     Refused,
+    /// No device could take it, for example because the one of the Bot is not paired any more.
+    NoPlace,
 }
 
 /// What the most recently closed night actually ran. `at` is the occurrence window's
@@ -1302,6 +1304,7 @@ mod tests {
                 ending,
                 claimed: false,
                 refused: vec![],
+                memory_changed: vec![],
             };
             let record = night.closed(Some(&end)).unwrap();
             assert_eq!((record.outcome, record.report), (expected, None));

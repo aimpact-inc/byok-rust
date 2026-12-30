@@ -1210,6 +1210,7 @@ impl Thread {
                 ending: Ending::Superseded,
                 claimed: running.claimed_at.is_some(),
                 refused: Vec::new(),
+                memory_changed: Vec::new(),
             }));
         } else {
             let mut queue = open.queue.iter();
@@ -1284,6 +1285,7 @@ impl Thread {
                 ending,
                 claimed,
                 refused,
+                memory_changed,
             });
             return (vec![row], effects);
         }
@@ -1319,7 +1321,7 @@ impl Thread {
         self.finish(running.turn.clone(), ending.clone(), now);
         if let Some(last) = &mut self.last {
             last.reset = reset;
-            last.memory_changed = memory_changed;
+            last.memory_changed.clone_from(&memory_changed);
         }
         let row = Row::TurnEnd(TurnEnd {
             turn: running.turn,
@@ -1327,6 +1329,7 @@ impl Thread {
             ending,
             claimed,
             refused,
+            memory_changed,
         });
         (vec![row], effects)
     }
@@ -1473,5 +1476,6 @@ fn end(turn: TurnId, ending: Ending, at: u64) -> Row {
         ending,
         claimed: false,
         refused: Vec::new(),
+        memory_changed: Vec::new(),
     })
 }

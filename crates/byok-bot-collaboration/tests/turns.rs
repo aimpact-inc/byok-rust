@@ -24,6 +24,7 @@ use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
 use byok_kernel::run::{self, Retry};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
+use byok_store::devices::{DeviceStore as _, Revocation};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
 use byok_wire::v9::common::SkillId;
 use byok_wire::v9::http::HomeProjectionOutcome;
@@ -739,14 +740,115 @@ async fn the_main_thread_hands_out_work_and_hears_of_it_in_its_next_turn() {
         .text()
         .split_once("# News of your threads (data)\n")
         .unwrap();
-    assert!(news.starts_with("Thread \"Work\" ("), "{news}");
-    assert!(
-        news.ends_with("): done, the owner has not seen it."),
-        "{news}"
-    );
+    let lines: Vec<_> = news.lines().collect();
+    assert_eq!(lines.len(), 2, "{news}");
+    for (line, answer) in lines.iter().zip(["half of it", "all of it"]) {
+        assert!(line.starts_with("Thread \"Work\" ("), "{news}");
+        let end = format!(r#"): {{"ended":"done","answer":"{answer}"}}."#);
+        assert!(line.ends_with(&end), "{news}");
+    }
     assert!(second.text().contains("\"title\":\"Work\""));
     assert!(second.text().contains("done, the owner has not seen it"));
     assert!(second.text().contains("\"last\":\"all of it\""));
+}
+
+#[tokio::test]
+async fn the_main_thread_hears_each_turn_with_its_own_end_also_when_the_thread_went_on() {
+    let mut stage = Stage::new().await;
+    let work = stage.open_worker().await;
+    stage.complete(&work, "the result", "s2", None).await;
+    let host = stage.host();
+    let answers = host.answers(&tenant(), &owner(), &main_thread(), 9).await;
+    let thread = answers.unwrap()[0].threads[0].clone();
+    let other = said(thread.clone(), "other", "something else");
+    let sent = host.say(&tenant(), &owner(), other, stage.now).await;
+    sent.unwrap();
+    let work = stage.offer().await;
+    stage
+        .complete(&work, "about something else", "s2", None)
+        .await;
+
+    stage.now += REPORT_MS;
+    let main = stage.offer().await;
+    let (_, news) = main
+        .text()
+        .split_once("# News of your threads (data)\n")
+        .unwrap();
+    let told = format!(r#"Thread "Work" ({thread}): {{"ended":"done","answer":"the result"}}."#);
+    assert_eq!(news, told);
+}
+
+#[tokio::test]
+async fn a_turn_that_the_owner_stopped_starts_nothing_with_the_default_of_its_question() {
+    let mut stage = Stage::new().await;
+    let turn = stage.say("one").await;
+    let offered = stage.offer().await;
+    stage.claim(&offered).await;
+    let thread = main_thread();
+    let stop = Intent::CancelTurn {
+        thread: thread.clone(),
+        turn,
+    };
+    stage.command(&owner(), stop).await.unwrap();
+    // The device was done before it heard of the stop.
+    let options = json!([{"id": "y", "label": "Yes"}, {"id": "n", "label": "No"}]);
+    let ask = json!({"ask_user": {"question": "Go on?", "answerKind": "single_choice",
+        "options": options, "recommended": "y", "undoable": true,
+        "expires": {"minutes": 5, "default": "y"}}});
+    stage.complete(&offered, "I would", "s", Some(ask)).await;
+
+    stage.now += 24 * 60 * 60 * 1000;
+    assert!(stage.offers().await.is_empty());
+    let main = stage.host().bots().thread(&tenant(), &thread).await;
+    let main = main.unwrap().unwrap();
+    let [Ask::Question { question, .. }] = main.asks() else {
+        panic!("{:?}", main.asks())
+    };
+    let answer = Intent::Answer {
+        question: question.clone(),
+        new: TurnId::new("answered").unwrap(),
+        answer: "y".into(),
+        by: owner(),
+    };
+    stage.command(&owner(), answer).await.unwrap();
+    assert!(stage.offer().await.text().contains("# Answer of the owner"));
+}
+
+#[tokio::test]
+async fn a_device_that_is_revoked_or_unknown_blocks_the_turn_with_a_reason() {
+    let mut stage = Stage::new().await;
+    let block = async |stage: &Stage| {
+        let main = stage.host().bots().thread(&tenant(), &main_thread()).await;
+        main.unwrap().unwrap().next().unwrap().block.clone()
+    };
+    let reason = "the device of this Bot is not paired with the Host any more";
+    let not_paired = Some(Block::NoOffer {
+        reason: reason.into(),
+    });
+    let unknown = InstallationId::new("never-paired").unwrap();
+    stage.settings.lock().unwrap().moved = Some((main_thread(), unknown));
+    stage.say("one").await;
+    assert_eq!(stage.advance().await, []);
+    assert_eq!(block(&stage).await, not_paired);
+    // Another device takes it.
+    stage.settings.lock().unwrap().moved = None;
+    let bot = BotId::new("bot").unwrap();
+    let retried = stage.host().retry(&tenant(), &bot, stage.now).await;
+    retried.unwrap();
+    let main = stage.offer().await;
+    assert!(main.text().contains("one"));
+    stage.complete(&main, "ok", "s", None).await;
+
+    // It has the introduction of the Bot from before.
+    let revocation = Revocation {
+        tenant: tenant(),
+        installation: device(),
+        cause: "x".into(),
+    };
+    assert!(stage.store().revoke(&revocation).await.unwrap());
+    stage.say("two").await;
+    assert_eq!(stage.advance().await, []);
+    assert_eq!(block(&stage).await, not_paired);
 }
 
 #[tokio::test]

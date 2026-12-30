@@ -819,6 +819,7 @@ fn a_forward_keeps_the_words_and_the_authority_of_who_said_them() {
         ending,
         claimed: true,
         refused: Vec::new(),
+        memory_changed: Vec::new(),
     };
     let done = end(Ending::Succeeded { note: None });
     let reply = |end| Forwarded::Reply {
