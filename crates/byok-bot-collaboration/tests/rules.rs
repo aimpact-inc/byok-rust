@@ -1349,14 +1349,14 @@ fn a_thread_waits_for_a_slot_and_for_its_budget() {
         Some(Full::Device)
     );
     assert_eq!(room(&workers, &device, limit).full(true), None);
-    // Only the main thread waits for another run that writes in the home of the Bot.
+    // Whoever needs the home for itself waits for another run there, in every thread.
     let busy = Room {
         home_taken: true,
         ..room(&workers, &device, DEVICE_LIMIT)
     };
     assert_eq!(
         (busy.full(true), busy.full(false)),
-        (Some(Full::Home), None)
+        (Some(Full::Home), Some(Full::Home))
     );
     let none = Limits {
         ms: None,

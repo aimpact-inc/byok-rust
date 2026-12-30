@@ -1111,10 +1111,8 @@ impl Turns {
             Placed::At(place) => *place,
             Placed::Nowhere { reason, basis } => return block(reason, basis).await,
         };
-        let main_tools = thread.is_main()
-            && !turn.is_dream()
-            && turn.authority != crate::rules::Authority::Outside
-            && self.product.main_uses_task_tools(&place);
+        let has_task_tools = !turn.is_from_outside()
+            && (!thread.is_main() || !turn.is_dream() && self.product.main_uses_task_tools(&place));
         let mut basis = place.basis;
         let replaces = if thread.is_main() || thread.provider().is_some() {
             None
@@ -1166,7 +1164,7 @@ impl Turns {
             Ok(opening) => opening,
             Err(error) => return block(error.to_string(), basis).await,
         };
-        opening.main_tools = main_tools;
+        opening.has_task_tools = has_task_tools;
         if !turn.is_dream() {
             opening.message_egress = self.product.message_egress(tenant, &thread, &turn).await?;
         }

@@ -116,7 +116,9 @@ pub struct FrozenOpening<'a> {
     opening: &'a Opening,
     schema: ResultSchema,
     pub(crate) actions: std::borrow::Cow<'a, [Proposable]>,
-    pub(crate) main_tools: bool,
+    /// The agent works itself, with tools that can change something. A device lets it change nothing
+    /// without them.
+    pub(crate) has_task_tools: bool,
     pub(crate) message_egress: Option<byok_wire::v9::offer::MessageEgress>,
 }
 
@@ -130,7 +132,7 @@ impl Opening {
         };
         let schema = schema::of(self.role, &actions, policy)?;
         Ok(FrozenOpening {
-            main_tools: false,
+            has_task_tools: self.role == Role::Worker,
             message_egress: None,
             opening: self,
             schema,
@@ -204,9 +206,13 @@ impl FrozenOpening<'_> {
             }
         };
         let role = match self.opening.role {
-            Role::Main if self.main_tools => "the main thread with task tools",
+            Role::Main if self.has_task_tools => "the main thread with task tools",
             Role::Main => "the main thread",
-            Role::Worker => "another thread",
+            Role::Worker if self.has_task_tools => "another thread",
+            Role::Worker => {
+                "another thread in a turn that has only words of others, so none of your tools can \
+                 change anything"
+            }
         };
         let instruction = format!("You are {role}.\n\n{instruction}");
         let terms = OfferTerms {
@@ -235,7 +241,7 @@ impl FrozenOpening<'_> {
         };
         Ok(Offer::Plain(Checked::new(PlainOffer {
             instruction: Some(Instruction::Text(instruction)),
-            coordinator: (self.opening.role == Role::Main && !self.main_tools).then_some(True),
+            coordinator: (!self.has_task_tools).then_some(True),
             terms,
         })?))
     }

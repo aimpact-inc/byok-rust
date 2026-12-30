@@ -1036,6 +1036,7 @@ impl Bots {
                 };
             }
             still(self.store(), tenant, &start.basis).await?;
+            let turn: Turn = rows.need(start.turn.as_str()).await?;
             let Some(next) = thread.next() else {
                 return Err(match thread.running() {
                     Some(_) => Refusal::ThreadBusy.into(),
@@ -1046,10 +1047,11 @@ impl Bots {
             let root: Root = rows.need(next.root.as_str()).await?;
             let workers = rows.workers(&thread).await?;
             let device = rows.slots(SlotsOf::Device(start.device.clone())).await?;
-            let submission = submission(&thread, &start.device, &start.run, start.wait)?;
+            let writes = writes_home(&thread, &turn);
+            let submission = submission(&thread, start, writes)?;
             let queue = self.store().queue(tenant, &submission.queue_key()).await?;
             let queue_taken = queue.is_some_and(|queue| queue.value.holder.is_some());
-            if queue_taken && !thread.is_main() {
+            if queue_taken && !writes {
                 // Somebody else submitted a run for this thread.
                 return Err(Refusal::ThreadBusy.into());
             }
@@ -1765,27 +1767,29 @@ fn queue(thread: &ThreadId) -> Result<Lane, Error> {
     Lane::new(thread.as_str()).map_err(|_| Error::InvalidId)
 }
 
-/// The main thread writes in the home of its Bot. The others only read it, each in a lane of its
-/// own, and the queue does not repeat them: a device that has no room for a reader means that the
-/// slots were counted wrong, and that does not pass by waiting.
-fn submission(
-    thread: &Thread,
-    device: &InstallationId,
-    run: &RunId,
-    wait: u64,
-) -> Result<Submission, Error> {
-    let (home, retry) = if thread.is_main() {
+/// Whether the run of this turn takes the home of the Bot for itself. The other threads read it side
+/// by side. A device takes the tools away only from a run that has the home, so a turn from outside
+/// takes it in every thread.
+fn writes_home(thread: &Thread, turn: &Turn) -> bool {
+    thread.is_main() || turn.is_from_outside()
+}
+
+/// Whoever only reads the home does so in a lane of its thread, and the queue does not repeat it: a
+/// device that has no room for a reader means that the slots were counted wrong, and that does not
+/// pass by waiting.
+fn submission(thread: &Thread, start: &Start, writes: bool) -> Result<Submission, Error> {
+    let (home, retry) = if writes {
         (Home::Writer, Retry::default())
     } else {
         let (lane, delays, failures) = (queue(thread.id())?, Vec::new(), false);
         (Home::Reader { lane }, Retry { delays, failures })
     };
     Ok(Submission {
-        id: run.clone(),
-        installation: device.clone(),
+        id: start.run.clone(),
+        installation: start.device.clone(),
         agent: agent(thread.bot())?,
         home,
-        wait,
+        wait: start.wait,
         retry,
     })
 }
@@ -1886,10 +1890,13 @@ impl Follow<'_> {
             hold(&mut rows, run).await?;
         }
         if change.runs.iter().any(|run| run.conclusion().is_some()) {
-            let homes = others
+            let homes = change
+                .runs
                 .iter()
                 .filter(|run| run.conclusion().is_some())
-                .map(|run| room_of_home(run.submission()));
+                .map(Run::submission)
+                .filter(|run| matches!(run.home, Home::Writer))
+                .map(room_of_home);
             rows.tell_waiting(homes.collect(), self.step.now).await?;
         }
         rows.finish(&[]).await

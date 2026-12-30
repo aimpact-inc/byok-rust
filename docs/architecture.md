@@ -53,7 +53,7 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 
 用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`Runtimes::with_consent` 收下这个开关，可以只对指定的 agent 打开，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
 
-**只读的 agent。** Bot 的主对话只协调、不动手，offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行；远端 MCP server 的 `readOnlyHint` 不可信（`Tools::trusts_read_only_hint` 返回 `false`），只读会话拿不到任何远端工具（[ADR-0013](adr/0013-plugin-package.md)）：
+**只读的 agent。** Bot 的主对话只协调、不动手；只有别人的话的回合（`Authority::Outside`）在哪个线程都一样。offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行；远端 MCP server 的 `readOnlyHint` 不可信（`Tools::trusts_read_only_hint` 返回 `false`），只读会话拿不到任何远端工具（[ADR-0013](adr/0013-plugin-package.md)）：
 
 - 内置 Pi 只留 `read`、`web_fetch`、`todo` 和 `subagent`（`todo` 仅改写本会话内存中的待办清单，不触及外部状态，非并行；`subagent` 继承只读限制，传 `readOnly: false` 一律拒绝，且不向下嵌套）。
 - Claude Code 只留读文件和查网页的工具（`--tools`），查网页不用问。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
@@ -528,7 +528,7 @@ sequenceDiagram
 
 **一个会话只付一次固定部分的钱。** 工具、动作、结果的 schema 和说明的修订号在会话里不变，它们的摘要是 `Setup::opening`。续接的回合只发角色和新内容。会变的东西（线程的状态、可选的模型、能用的账号、上次没做成的事）都写在消息里，和上次告诉 Bot 的一样就不再写。其中任何一样变了就开新会话，并带上最近 12 个回合。
 
-**线程共用一份记忆，只有主线程能存。** offer 的 `agentMemory` 对主线程是 `read-write`，对别的线程是 `read`。主人只转来别人的话时（`Authority::Outside`），主线程也是 `read`：回答仍然给主人，所以 Bot 照样知道它记着什么，但别人的话改不了它。会话的工具不能中途变，所以这一项也在 `Setup::opening` 里，这样的回合另开会话。记什么、不记什么写在 `content` 的说明里，所有线程的说明是同一份。
+**线程共用一份记忆，只有主线程能存。** offer 的 `agentMemory` 对主线程是 `read-write`，对别的线程是 `read`。主人只转来别人的话时（`Authority::Outside`），主线程也是 `read`：回答仍然给主人，所以 Bot 照样知道它记着什么，但别人的话改不了它。会话的工具不能中途变，所以这一项也在 `Setup::opening` 里，这样的回合另开会话，在别的线程里也是，因为它没有能改东西的工具。设备只能对独占 home 的 Run 收走工具，所以它和主线程共用写者队列，一次只跑一个，后来的等前面的结束。记什么、不记什么写在 `content` 的说明里，所有线程的说明是同一份。
 
 **没有槽位的线程不轮询。** 它在自己的行上登记等哪一处，腾出槽位的那次提交留一条记号，`advance` 按等待的先后把它们启动。
 
@@ -580,7 +580,7 @@ stateDiagram-v2
 - **凭据。** 回复凭据只在收到的那条消息的行里，发送时才读出来；过期或没有东西再需要它，就删掉。动作的记录和 `Messaging::received` 的列表里都没有它。
 - **发什么。** 主线程的答案、提问和卡片。别的线程只发一条“需要你”，内容在应用里看。
 - **谁能说话。** 只有适配器验证过、并且是 Bot 主人的人能开始回合。别人、别的 Bot、群里的消息什么都不会开始。没验证的人和不是主人的人，每个对话只留最近 50 条记录，最多 30 天，和主人的消息不在同一行。
-- **转发和引用。** 主人转发或引用的别人的话，适配器放进 `Incoming::quoted`，不能放进 `text`。Bot 收到的是标明“别人的话”的数据。主人只转发、自己一个字没写，这个回合的权限是 `Outside`：可以回答和提问，不能要求动作和规则。
+- **转发和引用。** 主人转发或引用的别人的话，适配器放进 `Incoming::quoted`，不能放进 `text`。Bot 收到的是标明“别人的话”的数据。主人只转发、自己一个字没写，这个回合的权限是 `Outside`：可以回答和提问，不能要求动作和规则，在哪个线程都没有能改东西的工具。做不到只读的 runtime 不接这样的回合。
 
 `Messaging::due` 列出该发的，产品给每条开一个任务去调用 `Messaging::send`，因为它要等平台。
 
