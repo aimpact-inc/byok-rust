@@ -640,7 +640,12 @@ impl Link {
     }
 
     fn turn_ended(&self, state: &mut State, end: TurnEnd) {
+        // Leave the normal completion slot free. The reserved permit closes the session.
         if matches!(end, TurnEnd::Completed)
+            && state
+                .out
+                .as_ref()
+                .is_some_and(|out| out.events.capacity() > 1)
             && let Some(turn) = state.turn.as_mut()
             && !turn.interrupted
             && let Some(model) = std::mem::take(&mut turn.attribution).confirmed()
@@ -1615,6 +1620,21 @@ mod tests {
                 cache_write_tokens: None,
             };
             assert_eq!(usage(Some(protocol), &numbers), expected);
+        }
+    }
+
+    #[test]
+    fn optional_identity_never_displaces_the_completion_or_closes_a_reusable_session() {
+        for places in [1, 2] {
+            let mut pi = Pi::new(places);
+            pi.link.frame(&json!({"type":"request_usage","turnId":"t","attemptId":"ok","kind":"model","usage":{}}));
+            pi.link.frame(&json!({"type":"message_end","turnId":"t","message":{"role":"assistant","responseModel":"a"}}));
+            pi.link.frame(&settled("t", "completed"));
+            assert_eq!(
+                pi.told().last(),
+                Some(&Event::TurnEnded(TurnEnd::Completed))
+            );
+            assert_eq!(pi.events.is_closed(), places == 1);
         }
     }
 
