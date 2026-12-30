@@ -390,7 +390,12 @@ impl TaskOutbox {
         Some(InferenceUsage {
             runtime: RuntimeId::new(executor.id.as_str()).ok()?,
             provider: None,
-            model: None,
+            // There is no individual response ID in the usage stream. Only
+            // the successful turn can identify its model, not a step index.
+            model: turn
+                .response_model
+                .as_ref()
+                .and_then(|model| byok_wire::v9::common::ModelName::new(model.as_str()).ok()),
             prompt_tokens: tokens(usage.input_tokens),
             completion_tokens: tokens(usage.output_tokens),
             cached_input_tokens: tokens(usage.cache_read_tokens),

@@ -625,6 +625,7 @@ async fn a_session_that_opens_after_a_cancellation_gets_no_prompt() {
 async fn a_report_holds_the_session_and_what_its_turn_used() {
     let turn = |text: &str, usages: Vec<Usage>, failure| {
         let turn = Turn {
+            response_model: None,
             session: SessionRef("scripted".into()),
             text: text.into(),
             reply: text.into(),

@@ -300,6 +300,7 @@ fn push_wire_tool_events(
                 });
             }
             Event::Text { .. }
+            | Event::ResponseModel(_)
             | Event::Usage { .. }
             | Event::RateLimits(_)
             | Event::TurnEnded(_) => {}
@@ -1127,6 +1128,11 @@ async fn effort_reaches_the_provider_in_its_own_format() {
         let mut session = rig.open(launch.clone()).await.unwrap();
         let (events, end) = ask(&mut session, "[[say hi]]").await;
         assert_eq!(end, TurnEnd::Completed, "{events:?}");
+        assert!(
+            matches!(events.last(), Some(Event::ResponseModel(id)) if id.as_str() == "served-snapshot"),
+            "{events:?}"
+        );
+        assert_eq!(rig.bodies()[0]["model"], "test-model");
         session.control.close().await.unwrap();
         assert_eq!(rig.bodies()[0][field], expected, "{vendor} {effort:?}");
         if effort == Some("medium") {
@@ -1302,6 +1308,7 @@ mod with_a_fake {
                 Event::Text { .. }
                 | Event::ToolStarted { .. }
                 | Event::ToolEnded { .. }
+                | Event::ResponseModel(_)
                 | Event::Usage { .. }
                 | Event::RateLimits(_) => {}
             }
@@ -5579,6 +5586,7 @@ mod track_2a {
                 Event::Text { .. }
                 | Event::ToolStarted { .. }
                 | Event::ToolEnded { .. }
+                | Event::ResponseModel(_)
                 | Event::Usage { .. }
                 | Event::TurnEnded(_) => None,
             })
@@ -5911,6 +5919,7 @@ mod track_2a {
             Event::Text { .. }
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
+            | Event::ResponseModel(_)
             | Event::Usage { .. }
             | Event::TurnEnded(_) => None,
         });

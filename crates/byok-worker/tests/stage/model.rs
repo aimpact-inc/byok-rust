@@ -720,7 +720,7 @@ impl Reply {
 
     fn chunk(&self, delta: &Value, reason: Option<&str>) -> Value {
         json!({"id": format!("c{}", self.number), "object": "chat.completion.chunk",
-            "created": 0, "model": "test-model",
+            "created": 0, "model": "served-snapshot",
             "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]})
     }
 

@@ -219,6 +219,8 @@ pub const MOST_USAGES: usize = 256;
 /// What the agent did for an execution until its report was fixed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
+    /// Provider-reported identity covering this complete turn, when the runtime confirmed one.
+    pub response_model: Option<byok_runtime::ResponseModel>,
     pub session: SessionRef,
     /// Everything that the agent said. Only a completed execution has a whole answer here.
     pub text: String,
@@ -1549,6 +1551,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         .session_opened(&at.attempt, &session)
         .await;
     let turn = Arc::new(Mutex::new(Turn {
+        response_model: None,
         session,
         text: String::new(),
         reply: String::new(),
@@ -1607,6 +1610,8 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
     let mut initial_prompt_tokens: Option<u64> = None;
     let mut max_prompt_tokens: u64 = 0;
     let mut missing_input_tokens = false;
+    let mut response_model = None;
+    let mut invalid_identity = false;
     let mut end = loop {
         let Some(event) = events.recv().await else {
             break None;
@@ -1614,11 +1619,14 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         if *draining.borrow() {
             match event {
                 Event::TurnEnded(_) => return,
-                Event::Usage { .. } | Event::RateLimits(_) => {}
+                Event::Usage { .. } | Event::RateLimits(_) | Event::ResponseModel(_) => {}
                 Event::Text { .. } | Event::ToolStarted { .. } | Event::ToolEnded { .. } => {
                     continue;
                 }
             }
+        }
+        if response_model.is_some() && !matches!(event, Event::TurnEnded(_)) {
+            invalid_identity = true;
         }
         output += weight(&event);
         if output > MOST_OUTPUT_BYTES {
@@ -1662,6 +1670,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
                     turn.more_usages = true;
                 }
             }
+            Event::ResponseModel(model) => response_model = Some(model.clone()),
             Event::RateLimits(limits) => {
                 lock(&turn).last_rate_limits = Some((**limits).clone());
             }
@@ -1674,6 +1683,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
             | Event::Usage { .. }
+            | Event::ResponseModel(_)
             | Event::RateLimits(_) => None,
         };
         // After the report the Host has no use for it.
@@ -1772,6 +1782,12 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
             }
         }
     }
+    if matches!(end, Some(TurnEnd::Completed)) && !invalid_identity {
+        let mut completed = lock(&turn);
+        if !completed.more_usages {
+            completed.response_model = response_model;
+        }
+    }
     lock(&turn).failure = match &end {
         Some(TurnEnd::Failed { class, .. }) => Some(class.clone()),
         None => Some(FailureClass::RuntimeExited),
@@ -1814,7 +1830,10 @@ fn weight(event: &Event) -> usize {
             Event::Text { delta } => delta.len(),
             Event::ToolStarted { input, .. } => tool(input),
             Event::ToolEnded { output, .. } => tool(output),
-            Event::Usage { .. } | Event::RateLimits(_) | Event::TurnEnded(_) => 0,
+            Event::Usage { .. }
+            | Event::RateLimits(_)
+            | Event::ResponseModel(_)
+            | Event::TurnEnded(_) => 0,
         }
 }
 

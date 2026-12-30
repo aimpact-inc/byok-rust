@@ -477,7 +477,7 @@ impl Stream {
                 };
                 vec![(event, None)]
             }
-            Event::RateLimits(_) => Vec::new(),
+            Event::ResponseModel(_) | Event::RateLimits(_) => Vec::new(),
             Event::TurnEnded(TurnEnd::Completed) => vec![(AgentEvent::TurnEnd {}, None)],
             // The report says it.
             Event::TurnEnded(TurnEnd::Failed { .. } | TurnEnd::Interrupted) => Vec::new(),

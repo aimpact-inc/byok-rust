@@ -102,7 +102,17 @@ impl Redactor {
                     class,
                 })
             }
-            Event::Usage { .. }
+            Event::ResponseModel(ref model)
+                if self
+                    .secrets
+                    .iter()
+                    .any(|secret| model.as_str().contains(secret.as_str())) =>
+            {
+                // A substituted string would be a false identity.
+                return self.rest().into_iter().collect();
+            }
+            Event::ResponseModel(_)
+            | Event::Usage { .. }
             | Event::RateLimits(_)
             | Event::TurnEnded(TurnEnd::Completed | TurnEnd::Interrupted) => event,
         };
@@ -176,6 +186,12 @@ mod tests {
         assert_eq!(
             heard(vec![told("a row"), told("s"), failed("bad key: sk-1.")]),
             [told("a row"), told("s"), failed("bad key: [redacted].")]
+        );
+        let reported = |name: &str| Event::ResponseModel(name.to_owned().try_into().unwrap());
+        assert!(heard(vec![reported("id-sk-1")]).is_empty());
+        assert_eq!(
+            heard(vec![reported("served-model")]),
+            [reported("served-model")]
         );
         let (start, end) = RANDOM.split_at(9);
         assert_eq!(
