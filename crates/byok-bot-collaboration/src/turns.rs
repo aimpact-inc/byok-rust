@@ -70,6 +70,13 @@ pub trait Product: Send + Sync {
         false
     }
 
+    /// Whether the main thread is told of this other thread of its Bot: that it is there, what it
+    /// is about and how its last turn ended. Say no where that must not come into an answer of the
+    /// main thread. It keeps a thread out of the state of the Host and refuses nothing.
+    fn main_hears_of(&self, _thread: &ThreadId) -> bool {
+        true
+    }
+
     /// Require one message in addition to the result document. The product must
     /// install its consumer when constructing Turns. Dreams never publish messages.
     async fn message_egress(

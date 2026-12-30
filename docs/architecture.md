@@ -517,6 +517,8 @@ stateDiagram-v2
 
 `byok_bot_collaboration::turns::Turns` 把规则、存储、`Runs` 和 `Actions` 接成一个 Host 的一部分。产品实现 `Product`，说明回合在哪里跑、Bot 能选什么；它的整个 Host 都用 `Turns::runs`，包括和 Bot 无关的 Run。这样不管谁让一个 Run 结束，回合都在同一次提交里结束。
 
+主线程的每个回合都会读到 Bot 其他开着的线程：标题、状态和最近一次回答的开头，最多 16 个。`Product::main_hears_of` 可以让某个线程不出现在里面，它也不占这 16 个位置。它只管主线程看到什么，不拒绝指向那个线程的请求。
+
 ```mermaid
 sequenceDiagram
   participant O as 主人

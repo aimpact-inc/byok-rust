@@ -1,7 +1,7 @@
 //! Hears how the runs of turns end, in the commit of the step that ends them.
 
 use super::acts::kind;
-use super::{Choice, Product, backend};
+use super::{Choice, PAGE, Product, backend};
 use crate::content::{
     self, ANSWER_SHOWN_BYTES, Asked, Cause, Earlier, Envelope, HISTORY_TURNS, Opening, Proposable,
     Proposed, ProposedChange, Reported, Role, RoutineState, State, ThreadState, cut, message,
@@ -797,7 +797,7 @@ pub(super) fn may_have_broken(thread: &Thread) -> bool {
 }
 
 /// Open threads that the main thread hears of.
-const THREADS_SHOWN: u32 = 16;
+const THREADS_SHOWN: usize = 16;
 
 /// What a thread has to know of the Host now, if there is anything.
 pub(super) async fn state(
@@ -819,13 +819,10 @@ pub(super) async fn state(
     let (row, _) = load::<Bot>(store, tenant, bot.as_str()).await?;
     let row = row.ok_or_else(|| StoreError::Backend("a thread without a Bot".into()))?;
     let mut threads = Vec::new();
-    let what = Find::Open(bot);
-    let (index, group) = what.index();
-    let open = store.places(tenant, Thread::AREA, index, group, None, THREADS_SHOWN);
-    for (_, id) in open.await? {
-        if let (Some(thread), _) = load::<Thread>(store, tenant, &id).await? {
+    for id in heard_of(store, product, tenant, bot).await? {
+        if let (Some(thread), _) = load::<Thread>(store, tenant, id.as_str()).await? {
             threads.push(ThreadState {
-                id: thread.id().clone(),
+                id,
                 title: thread.title().as_str().into(),
                 status: status(&thread).into(),
                 model: thread.provider().map(Into::into),
@@ -853,6 +850,36 @@ pub(super) async fn state(
         models: product.choice(tenant, bot).await?.models,
         routines,
     }))
+}
+
+/// The open threads that did something last. One that the product keeps back takes no place of
+/// another.
+async fn heard_of(
+    store: &dyn RunStore,
+    product: &dyn Product,
+    tenant: &TenantId,
+    bot: &BotId,
+) -> Result<Vec<ThreadId>, StoreError> {
+    let what = Find::Open(bot);
+    let (index, group) = what.index();
+    let (mut heard, mut last) = (Vec::new(), None);
+    loop {
+        let page = store.places(tenant, Thread::AREA, index, group, last.as_ref(), PAGE);
+        let page = page.await?;
+        last = page.last().cloned();
+        if last.is_none() {
+            return Ok(heard);
+        }
+        for (_, id) in page {
+            let id = ThreadId::new(id).map_err(backend)?;
+            if product.main_hears_of(&id) {
+                heard.push(id);
+            }
+            if heard.len() == THREADS_SHOWN {
+                return Ok(heard);
+            }
+        }
+    }
 }
 
 async fn last(
