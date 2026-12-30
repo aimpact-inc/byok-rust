@@ -1034,6 +1034,7 @@ for line in sys.stdin:
                 Event::TurnEnded(other) => panic!("unexpected turn end: {other:?}"),
                 Event::ToolStarted { .. }
                 | Event::ToolEnded { .. }
+                | Event::ResponseModel(_)
                 | Event::Usage { .. }
                 | Event::RateLimits(_) => {}
             }
@@ -1068,6 +1069,7 @@ for line in sys.stdin:
                     Event::Text { .. }
                     | Event::ToolStarted { .. }
                     | Event::ToolEnded { .. }
+                    | Event::ResponseModel(_)
                     | Event::Usage { .. }
                     | Event::RateLimits(_) => {}
                 }

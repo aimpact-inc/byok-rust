@@ -645,6 +645,7 @@ impl SubagentRunner {
         match event {
             usage @ (Event::Usage { .. } | Event::RateLimits(_)) => self.forward_usage(usage),
             Event::Text { .. }
+            | Event::ResponseModel(_)
             | Event::ToolStarted { .. }
             | Event::ToolEnded { .. }
             | Event::TurnEnded(_) => {}
@@ -1158,6 +1159,7 @@ impl SubagentRunner {
                     Some(usage_event @ (Event::Usage { .. } | Event::RateLimits(_))) => {
                         self.forward_usage(usage_event);
                     }
+                    Some(Event::ResponseModel(_)) => {}
                     Some(Event::Text { delta }) => {
                         push_bounded(&mut all_text, &delta, MAX_CAPTURED_BYTES);
                         push_bounded(&mut final_text, &delta, MAX_CAPTURED_BYTES);

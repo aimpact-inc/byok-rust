@@ -1282,6 +1282,34 @@ impl ToolText {
     }
 }
 
+/// The opaque model ID reported by the service, never the requested model or an alias
+/// inferred from configuration. This is an assertion of the endpoint, not hardware proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ResponseModel(String);
+
+impl TryFrom<String> for ResponseModel {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.is_empty()
+            || value.len() > 160
+            || value
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err("invalid response model");
+        }
+        Ok(Self(value))
+    }
+}
+
+impl ResponseModel {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     Text {
@@ -1313,6 +1341,10 @@ pub enum Event {
     },
     /// Non-secret rate-limit headers reported alongside a model request (`pi-runtime#42`).
     RateLimits(Box<RateLimits>),
+    /// At most once, immediately before a successful end, when one reported model
+    /// accounts for the entire turn. Absence means unknown. Never infer it from text,
+    /// the requested name, or the final request of a mixed turn.
+    ResponseModel(ResponseModel),
     /// Sent exactly once for every accepted prompt.
     TurnEnded(TurnEnd),
 }

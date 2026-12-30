@@ -29,8 +29,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
-/// The version of the release that both programs belong to.
-pub const BUILD: &str = env!("CARGO_PKG_VERSION");
+/// The release and private event protocol must match, even between unreleased builds.
+pub const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/response-model-1");
 
 /// The longest frame without its length.
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;

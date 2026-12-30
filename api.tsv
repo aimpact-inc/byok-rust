@@ -3001,6 +3001,7 @@ byok-device	byok_device::executions::Turn::memory	field	memory	pub byok_device::
 byok-device	byok_device::executions::Turn::more_usages	field	more_usages	pub byok_device::executions::Turn::more_usages: bool	all	-
 byok-device	byok_device::executions::Turn::prepared_observation	field	prepared_observation	pub byok_device::executions::Turn::prepared_observation: core::option::Option<(alloc::string::String, u64, u64)>	all	-
 byok-device	byok_device::executions::Turn::reply	field	reply	pub byok_device::executions::Turn::reply: alloc::string::String	all	-
+byok-device	byok_device::executions::Turn::response_model	field	response_model	pub byok_device::executions::Turn::response_model: core::option::Option<byok_runtime::ResponseModel>	all	-
 byok-device	byok_device::executions::Turn::session	field	session	pub byok_device::executions::Turn::session: byok_runtime::SessionRef	all	-
 byok-device	byok_device::executions::Turn::text	field	text	pub byok_device::executions::Turn::text: alloc::string::String	all	-
 byok-device	byok_device::executions::Turn::usage_per_request	field	usage_per_request	pub byok_device::executions::Turn::usage_per_request: bool	all	-
@@ -5604,6 +5605,7 @@ byok-runtime	byok_runtime::DiscoveredModel::supports_reasoning	field	supports_re
 byok-runtime	byok_runtime::DiscoveredModel::supports_tools	field	supports_tools	pub byok_runtime::DiscoveredModel::supports_tools: core::option::Option<bool>	all	-
 byok-runtime	byok_runtime::Event	enum	Event	pub enum byok_runtime::Event	all	-
 byok-runtime	byok_runtime::Event::RateLimits	variant	RateLimits	pub byok_runtime::Event::RateLimits(alloc::boxed::Box<byok_runtime::RateLimits>)	all	-
+byok-runtime	byok_runtime::Event::ResponseModel	variant	ResponseModel	pub byok_runtime::Event::ResponseModel(byok_runtime::ResponseModel)	all	-
 byok-runtime	byok_runtime::Event::Text	variant	Text	pub byok_runtime::Event::Text	all	-
 byok-runtime	byok_runtime::Event::Text::delta	field	delta	pub byok_runtime::Event::Text::delta: alloc::string::String	all	-
 byok-runtime	byok_runtime::Event::ToolEnded	variant	ToolEnded	pub byok_runtime::Event::ToolEnded	all	-
@@ -5775,6 +5777,8 @@ byok-runtime	byok_runtime::RateLimits::output_tokens	field	output_tokens	pub byo
 byok-runtime	byok_runtime::RateLimits::requests	field	requests	pub byok_runtime::RateLimits::requests: core::option::Option<byok_runtime::RateLimitWindow>	all	-
 byok-runtime	byok_runtime::RateLimits::retry_after_seconds	field	retry_after_seconds	pub byok_runtime::RateLimits::retry_after_seconds: core::option::Option<f64>	all	-
 byok-runtime	byok_runtime::RateLimits::tokens	field	tokens	pub byok_runtime::RateLimits::tokens: core::option::Option<byok_runtime::RateLimitWindow>	all	-
+byok-runtime	byok_runtime::ResponseModel	struct	ResponseModel	pub struct byok_runtime::ResponseModel(_)	all	-
+byok-runtime	byok_runtime::ResponseModel::as_str	method	as_str	pub fn byok_runtime::ResponseModel::as_str(&self) -> &str	all	-
 byok-runtime	byok_runtime::Runtime	trait	Runtime	pub trait byok_runtime::Runtime: core::marker::Send + core::marker::Sync	all	-
 byok-runtime	byok_runtime::Runtime::account_status	method	account_status	pub fn byok_runtime::Runtime::account_status<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::AccountStatus, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-
 byok-runtime	byok_runtime::Runtime::account_usage	method	account_usage	pub fn byok_runtime::Runtime::account_usage<'life0, 'async_trait>(&'life0 self, byok_runtime::Launch) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_runtime::AccountUsage, byok_runtime::OpenError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait	all	-

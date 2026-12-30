@@ -863,6 +863,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
             cache_write_tokens: None,
         },
         say("Done."),
+        Event::ResponseModel("served-a".to_owned().try_into().unwrap()),
         end(),
     ];
     let device = Device::with_offer(events, "go").await;
@@ -885,6 +886,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         "sessionRef": "session-1",
         "usage": {
             "runtime": "pi",
+            "model": "served-a",
             "promptTokens": 30,
             "completionTokens": 4,
             "cachedInputTokens": 20,
@@ -1458,6 +1460,21 @@ fn usage(tokens: u64) -> Event {
         output_tokens: Some(9),
         cache_read_tokens: None,
         cache_write_tokens: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_receipt_must_be_unique_final_and_complete() {
+    let model = || Event::ResponseModel("served".to_owned().try_into().unwrap());
+    for events in [
+        vec![usage(7), model(), model(), end()],
+        vec![usage(7), model(), say("more"), end()],
+        vec![usage(7), end()],
+    ] {
+        let device = Device::with_offer(events, "go").await;
+        let complete = device.host.until("task.complete", 1).await.remove(0);
+        assert_eq!(complete["usage"]["promptTokens"], 7);
+        assert!(complete["usage"].get("model").is_none());
     }
 }
 

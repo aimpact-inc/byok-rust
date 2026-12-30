@@ -279,6 +279,14 @@ sequenceDiagram
 - 第二个信号立刻退出，剩下的由下次启动收尾，和被强杀一样。
 - 有 agent 证明不了已经结束，只有重启才能清理时，它照样先停下别的任务，再以退出码 6 结束，让服务管理器重新启动它。
 
+## 服务报告的响应模型
+
+运行时只有在能确认整个成功回合由同一模型作答时，才在 `TurnEnded(Completed)` 前发出一次 `Event::ResponseModel`。配置名、请求的 model、服务 URL、Agent 对话和输出里的自述都不能证明实际使用了哪个模型。这里的证据限于服务通过结构化响应报告的 ID，不能验证网关背后运行的权重。
+
+Pi 驱动只读当前 turn 的 assistant `message_end.message.responseModel`。普通工具往返要求每个请求都有对应的答复、同一个非空模型 ID，且请求记录完整。缺失、重试造成的歧义、多模型、压缩、子代理、请求或用量记录超限和中断都不认定单一模型。事件队列没有余量时保留正常完成通知，省略身份。此前的模型名不会带到下一个回合。设备只将完整回合的身份写进 wire v9 已有的 `task.complete.usage.model`。逐步用量与实时进度没有独立的模型证据，不能倒填。
+
+使用方应在 Host 确认任务成功后，以 tenant、AttemptId 和提交的结果摘要关联模型证据。单独收到内容或看到实时事件，不能证明相应执行已提交。直接消费运行时的调用者也必须等到回合成功结束。没有可靠的模型身份时，需要不同模型的业务规则应保持未满足。
+
 ## 内置 agent 的工具
 
 内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write`、`web_fetch` 和 `todo`，并由 `byok_worker::pi` 在父会话额外提供 `subagent`（见 [ADR-0016](adr/0016-pi-subagents.md)）。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。`todo` 为每个会话维护独立的内存待办清单（支持 `create`、`update`、`list`、`get`、`delete`、`clear` 及状态机与依赖环校验），失败时不改状态；成功时把完整清单放在 `Answer.details` 里，经 pi-runtime 的 `externalToolResult` 透传而不发给模型，再由 driver 投影为 wire v9 的 `output.result.details.tasks`。`subagent` 经共享的 `ProcessTrees` 派生独立的一次性 `pi-runtime` 子进程并行执行子任务（同时最多 4 个、在途排队最多 16 个、嵌套深度固定为 1，子进程配置显式关闭内置搜索 `"search": false` 且不继承父会话 `instructions`/`skills`，不暴露 `subagent`/`todo`/`mcp__byokagentresult__*`/`mcp__byokagentmessage__*`，并将逐次请求的 `request_usage` 实时并入父任务 `Event::Usage`）。

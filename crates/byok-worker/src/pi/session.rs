@@ -80,7 +80,51 @@ struct Out {
     last: OwnedPermit<Event>,
 }
 
+/// Pi reports a request separately from the assistant message. A retry can
+/// produce usage without an answer, so never zip two independent streams.
+#[derive(Default)]
+struct Attribution {
+    requests: BTreeSet<String>,
+    waiting: bool,
+    model: Option<byok_runtime::ResponseModel>,
+    ambiguous: bool,
+}
+
+impl Attribution {
+    fn request(&mut self, frame: &Value) {
+        if self.ambiguous {
+            return;
+        }
+        let attempt = frame["attemptId"].as_str();
+        self.ambiguous = self.waiting
+            || frame["kind"] != "model"
+            || self.requests.len() == 256
+            || !attempt.is_some_and(|id| {
+                !id.is_empty() && id.len() <= 256 && self.requests.insert(id.to_owned())
+            });
+        self.waiting = true;
+    }
+
+    fn answer(&mut self, message: &Value) {
+        let reported = message["responseModel"]
+            .as_str()
+            .and_then(|name| byok_runtime::ResponseModel::try_from(name.to_owned()).ok());
+        if !std::mem::take(&mut self.waiting)
+            || reported.is_none()
+            || self.model.is_some() && self.model != reported
+        {
+            self.ambiguous = true;
+        }
+        self.model = reported;
+    }
+
+    fn confirmed(self) -> Option<byok_runtime::ResponseModel> {
+        self.model.filter(|_| !self.ambiguous && !self.waiting)
+    }
+}
+
 struct Turn {
+    attribution: Attribution,
     /// The id of the frame that holds the prompt.
     frame: u64,
     /// How pi calls the turn, as soon as it has taken the prompt.
@@ -392,6 +436,7 @@ impl Link {
         match sent {
             Ok(frame) => {
                 state.turn = Some(Turn {
+                    attribution: Attribution::default(),
                     frame,
                     id: Value::Null,
                     interrupted: false,
@@ -500,6 +545,9 @@ impl Link {
     pub(super) fn forward_usage(&self, usage: Event) {
         debug_assert!(matches!(usage, Event::Usage { .. } | Event::RateLimits(_)));
         let mut state = self.state();
+        if let Some(turn) = state.turn.as_mut() {
+            turn.attribution.ambiguous = true;
+        }
         self.event(&mut state, usage);
     }
 
@@ -592,6 +640,18 @@ impl Link {
     }
 
     fn turn_ended(&self, state: &mut State, end: TurnEnd) {
+        // Leave the normal completion slot free. The reserved permit closes the session.
+        if matches!(end, TurnEnd::Completed)
+            && state
+                .out
+                .as_ref()
+                .is_some_and(|out| out.events.capacity() > 1)
+            && let Some(turn) = state.turn.as_mut()
+            && !turn.interrupted
+            && let Some(model) = std::mem::take(&mut turn.attribution).confirmed()
+        {
+            self.event(state, Event::ResponseModel(model));
+        }
         state.turn = None;
         self.event(state, Event::TurnEnded(end));
     }
@@ -645,7 +705,11 @@ impl Link {
                 let delta = text("delta");
                 self.event(state, Event::Text { delta });
             }
+            "message_end" if frame["message"]["role"] == "assistant" => {
+                turn.attribution.answer(&frame["message"]);
+            }
             "request_usage" => {
+                turn.attribution.request(frame);
                 self.event(state, usage(self.protocol, &frame["usage"]));
                 if let Some(limits) = frame
                     .get("rateLimits")
@@ -784,6 +848,12 @@ impl Link {
         tool_call_id: Option<String>,
         arguments: &Value,
     ) {
+        // Even a child that never publishes usage may contribute to the answer.
+        if name == super::subagent::SUBAGENT_TOOL
+            && let Some(turn) = &mut state.turn
+        {
+            turn.attribution.ambiguous = true;
+        }
         let (stop, stopped) = watch::channel(false);
         state.calls.insert(
             request.clone(),
@@ -1320,6 +1390,56 @@ mod tests {
     }
 
     #[test]
+    fn only_a_complete_single_model_turn_gets_a_response_identity() {
+        for (responses, outcome, expected) in [
+            (vec![Some("a"), Some("a")], "completed", Some("a")),
+            (vec![Some("a"), Some("b")], "completed", None),
+            (vec![None, Some("a")], "completed", None),
+            (vec![Some("a"), Some("")], "completed", None),
+            (vec![Some("a")], "aborted", None),
+        ] {
+            let mut pi = Pi::new(12);
+            for (i, model) in responses.into_iter().enumerate() {
+                pi.link.frame(&json!({"type":"request_usage","turnId":"t","attemptId":i.to_string(),"kind":"model","usage":{}}));
+                pi.link.frame(&json!({"type":"message_end","turnId":"t","message":{"role":"assistant","model":"requested","responseModel":model}}));
+            }
+            pi.link.frame(&settled("t", outcome));
+            let events = pi.told();
+            let ids: Vec<_> = events
+                .iter()
+                .filter_map(|event| {
+                    if let Event::ResponseModel(id) = event {
+                        Some(id.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(ids, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn ambiguous_requests_and_child_usage_never_identify_the_parent() {
+        for child in [false, true] {
+            let mut pi = Pi::new(12);
+            if child {
+                pi.link.forward_usage(usage(None, &json!({})));
+            } else {
+                pi.link.frame(&json!({"type":"request_usage","turnId":"t","attemptId":"retry","kind":"model","usage":{}}));
+            }
+            pi.link.frame(&json!({"type":"request_usage","turnId":"t","attemptId":"ok","kind":"model","usage":{}}));
+            pi.link.frame(&json!({"type":"message_end","turnId":"t","message":{"role":"assistant","responseModel":"a"}}));
+            pi.link.frame(&settled("t", "completed"));
+            assert!(
+                pi.told()
+                    .iter()
+                    .all(|event| !matches!(event, Event::ResponseModel(_)))
+            );
+        }
+    }
+
+    #[test]
     fn a_prompt_that_pi_does_not_take_still_ends() {
         let mut pi = Pi::new(4);
         pi.link.frame(&settled("t", "completed"));
@@ -1500,6 +1620,21 @@ mod tests {
                 cache_write_tokens: None,
             };
             assert_eq!(usage(Some(protocol), &numbers), expected);
+        }
+    }
+
+    #[test]
+    fn optional_identity_never_displaces_the_completion_or_closes_a_reusable_session() {
+        for places in [1, 2] {
+            let mut pi = Pi::new(places);
+            pi.link.frame(&json!({"type":"request_usage","turnId":"t","attemptId":"ok","kind":"model","usage":{}}));
+            pi.link.frame(&json!({"type":"message_end","turnId":"t","message":{"role":"assistant","responseModel":"a"}}));
+            pi.link.frame(&settled("t", "completed"));
+            assert_eq!(
+                pi.told().last(),
+                Some(&Event::TurnEnded(TurnEnd::Completed))
+            );
+            assert_eq!(pi.events.is_closed(), places == 1);
         }
     }
 
