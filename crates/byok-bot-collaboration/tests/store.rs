@@ -22,6 +22,8 @@ use byok_store::testing::{self, Meter, Work, dump};
 use byok_store::{
     Applied, AttemptStore, FileBlobs, Mail as Letter, SqliteStore, StoreError, blob_rows,
 };
+use byok_wire::v9::offer::{AgentMemory, Offer as WireOffer};
+use byok_wire::v9::{Checked, True};
 use std::ops::Deref;
 use std::path::Path;
 use std::pin::Pin;
@@ -1005,6 +1007,39 @@ async fn the_main_thread_waits_in_its_thread_while_another_run_writes_in_the_hom
     bots.used(&rooms[0]).await.unwrap();
     assert!(bots.rooms(None, 9).await.unwrap().is_empty());
     assert_eq!(begin(&bots, &first, 4).await.unwrap(), Started::Run);
+}
+
+#[tokio::test]
+async fn a_turn_from_outside_starts_only_with_an_offer_that_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let bots = working(&dir.path().join(FILE)).await;
+    let event = Intent::Trigger {
+        thread: thread("main"),
+        new: turn("outside"),
+        request: "event".into(),
+        authority: Authority::Outside,
+        audience: Audience::DirectOwner,
+        work_class: WorkClass::Maintenance,
+    };
+    call(&bots, None, event, 1).await.unwrap();
+    let start = start("main", "outside", "r9");
+    let begin = async |coordinator: Option<True>, memory: Option<AgentMemory>| {
+        let offer = |_: &Plan| {
+            let WireOffer::Plain(offer) = support::offer("x", "model", "policy") else {
+                panic!()
+            };
+            let mut offer = (*offer).clone();
+            offer.coordinator = coordinator;
+            offer.terms.agent_memory = memory;
+            Ok(WireOffer::Plain(Checked::new(offer).unwrap()))
+        };
+        bots.start(&tenant(), &start, &offer, 2).await
+    };
+    let (read, write) = (Some(AgentMemory::Read), Some(AgentMemory::ReadWrite));
+    for (coordinator, memory) in [(None, read), (Some(True), None), (Some(True), write)] {
+        assert!(begin(coordinator, memory).await.is_err(), "{memory:?}");
+    }
+    assert_eq!(begin(Some(True), read).await.unwrap(), Started::Run);
 }
 
 #[tokio::test]

@@ -4,8 +4,8 @@ use super::Error;
 use crate::outbox::{ATTEMPT_ACTIVE, OWNER_OPEN, OWNER_SEQ, THREAD_ACTIVE};
 use crate::rules::{
     ACTIVE_THREADS_MAX, About, ActionOutcome, Ask, Block, Bot, Card, CardEnd, CardEnding, Effect,
-    Full, Lane, Later, Live, OutboxItem, Plan, Question, QuestionEnd, Reactions, Receipt, Root,
-    Row, Rule, Scope, Slots, SlotsOf, Status, Step, Subject, Thread, Turn, TurnEnd, WhyNot,
+    Lane, Later, Live, OutboxItem, Plan, Question, QuestionEnd, Reactions, Receipt, Root, Row,
+    Rule, Scope, Slots, SlotsOf, Status, Step, Subject, Thread, Turn, TurnEnd, WhyNot,
     WorkingStateRow,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
@@ -282,13 +282,9 @@ pub(super) fn room_of(slots: &SlotsOf) -> String {
     slots_key(slots)
 }
 
-/// Whether whoever finds this full waits in this room.
-pub(super) fn is_room_of(room: &str, full: &Full) -> bool {
-    room.starts_with(match full {
-        Full::Device => "device/",
-        Full::Bot => "bot/",
-        Full::Home => "home/",
-    })
+/// Whether whoever finds no slot on a device waits in this room.
+pub(super) fn is_of_device(room: &str) -> bool {
+    room.starts_with("device/")
 }
 
 /// The home that this run writes in.
@@ -743,7 +739,7 @@ impl<'a> Rows<'a> {
                 group: room,
                 at: since,
             };
-            if thread.is_main() && is_room_of(&place.group, &Full::Device) {
+            if thread.is_main() && is_of_device(&place.group) {
                 row.places.push(Place {
                     index: WAITS_MAIN.into(),
                     ..place.clone()

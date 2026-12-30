@@ -39,8 +39,7 @@ pub struct Room<'a> {
     pub workers: &'a Slots,
     pub device: &'a Slots,
     pub device_limit: usize,
-    /// Another run writes in the home of the Bot. Only the main thread writes there too, so only
-    /// that one waits for it.
+    /// Another run has the home of the Bot as its writer, and this one needs it as a writer too.
     pub home_taken: bool,
 }
 
@@ -129,7 +128,7 @@ impl Slots {
 impl Room<'_> {
     /// What a thread waits for before it can start.
     pub fn full(&self, main: bool) -> Option<Full> {
-        if main && self.home_taken {
+        if self.home_taken {
             Some(Full::Home)
         } else if !main && self.workers.holders.len() >= WORKERS_PER_BOT {
             Some(Full::Bot)

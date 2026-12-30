@@ -17,13 +17,13 @@ pub use ear::{Answer, Profile};
 use crate::content::{self, Account, Model, name};
 use crate::routine;
 use crate::rules::{
-    Account as SignIn, Ask, Coalesce, Effect, Ending, Full, Limits, Live, Message, Plan,
+    Account as SignIn, Ask, Coalesce, Effect, Ending, Limits, Live, Message, Plan,
     ProviderAvailability, QuotaNow, Refusal, Replaced, Reply, Scope, Setup, Step, Thread, Title,
     Turn,
 };
 use crate::store::rows::{Record as _, change, load};
 use crate::store::{
-    Bots, Call, Error, Find, Intent, PassOn, Pending, Reader, Request, Start, Started, agent,
+    Begun, Bots, Call, Error, Find, Intent, PassOn, Pending, Reader, Request, Start, agent,
 };
 use crate::{BotId, PersonId, ThreadId, TurnId};
 use acts::{Cards, Stops};
@@ -876,7 +876,7 @@ impl Turns {
                 let tenant = &room.row.tenant;
                 let mut last = None;
                 let mut is_used = true;
-                let mut mains = room.is_of(&Full::Device);
+                let mut mains = room.is_device();
                 'room: loop {
                     let page = if mains {
                         self.bots.waiting_mains(&room, last.as_ref(), PAGE).await?
@@ -893,7 +893,7 @@ impl Turns {
                     }
                     for (_, thread) in page {
                         match self.start(tenant, &thread, now).await {
-                            Ok(Waits::For(full)) if room.is_of(&full) => break 'room,
+                            Ok(Waits::For(waited)) if room.is(&waited) => break 'room,
                             // Who waits for something else says nothing about the others here.
                             Ok(Waits::For(_) | Waits::ForDevice | Waits::No) => {}
                             Err(error) => {
@@ -1111,10 +1111,8 @@ impl Turns {
             Placed::At(place) => *place,
             Placed::Nowhere { reason, basis } => return block(reason, basis).await,
         };
-        let main_tools = thread.is_main()
-            && !turn.is_dream()
-            && turn.authority != crate::rules::Authority::Outside
-            && self.product.main_uses_task_tools(&place);
+        let has_task_tools = !turn.is_from_outside()
+            && (!thread.is_main() || !turn.is_dream() && self.product.main_uses_task_tools(&place));
         let mut basis = place.basis;
         let replaces = if thread.is_main() || thread.provider().is_some() {
             None
@@ -1166,7 +1164,7 @@ impl Turns {
             Ok(opening) => opening,
             Err(error) => return block(error.to_string(), basis).await,
         };
-        opening.main_tools = main_tools;
+        opening.has_task_tools = has_task_tools;
         if !turn.is_dream() {
             opening.message_egress = self.product.message_egress(tenant, &thread, &turn).await?;
         }
@@ -1225,20 +1223,21 @@ impl Turns {
                 backend(error)
             })
         };
-        let started = self.bots.start(tenant, &start, &offer, now).await;
+        let started = self.bots.begin(tenant, &start, &offer, now).await;
         if let Some(reason) = unfit.into_inner().unwrap_or_else(PoisonError::into_inner) {
             return block(reason, start.basis).await;
         }
         match started? {
-            Started::Waits(full) => Ok(Waits::For(full)),
-            Started::Run | Started::Nothing => Ok(Waits::No),
+            Begun::Waits { room, .. } => Ok(Waits::For(room)),
+            Begun::Run | Begun::Nothing => Ok(Waits::No),
         }
     }
 }
 
 /// For what a turn waits after its start was tried.
 enum Waits {
-    For(Full),
+    /// The key of the room.
+    For(String),
     /// It does not have the introduction of the Bot yet.
     ForDevice,
     No,

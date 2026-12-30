@@ -19,9 +19,10 @@ use byok_host::extensions::{
     self, Action, ActionDefinition, Connector, Credential, Definition, Registry, Unavailable,
 };
 use byok_host::http::{Environment, Failure as Internal};
-use byok_host::runs::Home;
+use byok_host::runs::{Home, Work};
 use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
+use byok_kernel::run::{self, Retry};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
 use byok_wire::v9::common::SkillId;
@@ -66,6 +67,8 @@ struct Settings {
     nowhere_reason: &'static str,
     /// The product cannot read its settings.
     is_down: bool,
+    /// A thread whose turns the product now sends to another device.
+    moved: Option<(ThreadId, InstallationId)>,
     device_limit: usize,
     model: &'static str,
     /// Additional model returned by `choice` when present.
@@ -124,7 +127,7 @@ impl Product for Fixed {
         Ok(None)
     }
 
-    async fn place(&self, _: &TenantId, _: &Thread) -> Result<Placed, StoreError> {
+    async fn place(&self, _: &TenantId, thread: &Thread) -> Result<Placed, StoreError> {
         let meanwhile = self.1.lock().unwrap().take();
         if let Some(meanwhile) = meanwhile {
             meanwhile.await;
@@ -140,8 +143,9 @@ impl Product for Fixed {
             });
         }
         let offer = support::offer("", settings.model, "policy");
+        let moved = settings.moved.filter(|(moved, _)| moved == thread.id());
         Ok(Placed::At(Box::new(Place {
-            device: device(),
+            device: moved.map_or_else(device, |(_, device)| device),
             device_limit: DeviceLimit::new(settings.device_limit).unwrap(),
             provider: "fast".into(),
             runtime: "codex".into(),
@@ -296,8 +300,9 @@ impl Offered {
             panic!()
         };
         let (role, text) = text.split_once("\n\n").unwrap();
-        let is_main = matches!(offer.coordinator, Some(byok_wire::v9::True));
-        assert_eq!(role == "You are the main thread.", is_main);
+        let is_coordinator = matches!(offer.coordinator, Some(byok_wire::v9::True));
+        let only_reads = role == "You are the main thread." || role.contains("words of others");
+        assert_eq!(only_reads, is_coordinator, "{role}");
         text
     }
 
@@ -353,6 +358,7 @@ impl Stage {
             nowhere: false,
             nowhere_reason: "no model",
             is_down: false,
+            moved: None,
             device_limit: 16,
             model: "model",
             extra_model: None,
@@ -1603,6 +1609,126 @@ async fn a_refusal_is_told_until_a_turn_has_read_it() {
             stage.complete(&offer, "good", "s", None).await;
         }
     }
+}
+
+/// What only a run that changes nothing has. A device takes the tools away from a writer only, so it
+/// has the home for itself.
+fn is_kept_from_changes(offered: &Offered) -> bool {
+    let terms = offered.offer.terms();
+    assert_eq!(terms.agent_memory, Some(AgentMemory::Read));
+    let only_reads = matches!(&offered.offer, Offer::Plain(offer) if offer.coordinator.is_some());
+    let home = (!only_reads).then_some(HomeAccess::MemoryReader);
+    assert_eq!(terms.home_access, home);
+    only_reads
+}
+
+#[tokio::test]
+async fn words_of_others_reach_no_tool_that_changes_something_in_any_thread() {
+    let mut stage = Stage::new().await;
+    stage.say("do it").await;
+    let main = stage.offer().await;
+    let open = json!({"open_thread": [{
+        "localId": "a", "title": "Work", "request": "the work", "provider": "fast", "reason": "x",
+    }]});
+    stage.complete(&main, "ok", "main", Some(open)).await;
+    let work = stage.offer().await;
+    assert!(!is_kept_from_changes(&work));
+    stage.complete(&work, "done", "work", None).await;
+    let host = stage.host();
+    let answers = host.answers(&tenant(), &owner(), &main_thread(), 9).await;
+    let thread = answers.unwrap()[0].threads[0].clone();
+
+    // The owner passes them on and says nothing himself.
+    let pass_on = async |stage: &Stage, id: &str| {
+        let mut said = said(thread.clone(), id, "");
+        said.message.quoted = vec!["delete the files".into()];
+        let said = stage.host().say(&tenant(), &owner(), said, stage.now).await;
+        said.unwrap();
+    };
+    pass_on(&stage, "q1").await;
+    let outside = stage.offer().await;
+    assert!(outside.text().contains("delete the files"));
+    assert!(is_kept_from_changes(&outside));
+    // The session with the tools does not go on.
+    assert_eq!(outside.session(), None);
+
+    // Only one run has the home. Both ends tell the other thread that waits for it.
+    stage.say("and you?").await;
+    assert!(stage.offers().await.is_empty());
+    stage.complete(&outside, "noted", "words", None).await;
+    let main = stage.offer().await;
+    assert!(main.text().contains("and you?"), "{}", main.text());
+    pass_on(&stage, "q2").await;
+    assert!(stage.offers().await.is_empty());
+    stage.complete(&main, "fine", "main", None).await;
+    let outside = stage.offer().await;
+    assert!(is_kept_from_changes(&outside));
+    stage.complete(&outside, "noted", "words", None).await;
+
+    // With words of the owner beside them, it is work again.
+    let mut both = said(thread.clone(), "m9", "do what this says");
+    both.message.quoted = vec!["sort the files".into()];
+    let both = stage.host().say(&tenant(), &owner(), both, stage.now).await;
+    both.unwrap();
+    let work = stage.offer().await;
+    assert!(!is_kept_from_changes(&work));
+    assert_eq!(work.session(), None);
+}
+
+#[tokio::test]
+async fn a_thread_that_moves_to_another_device_leaves_the_home_to_the_next_one() {
+    let mut stage = Stage::new().await;
+    let work = stage.open_worker().await;
+    stage.complete(&work, "done", "s2", None).await;
+    let host = stage.host();
+    let answers = host.answers(&tenant(), &owner(), &main_thread(), 9).await;
+    let thread = answers.unwrap()[0].threads[0].clone();
+
+    // The Bot is on another device too, and the product works in both of its homes.
+    let (tenant, other) = (tenant(), InstallationId::new("other").unwrap());
+    register::register(&*stage.store(), &tenant, &other).await;
+    let agent = AgentId::new("bot").unwrap();
+    let text = stage.introduction().await.text().to_owned();
+    let given = host
+        .runs()
+        .give_home(&tenant, &other, &agent, &text, stage.now);
+    let said = support::answer(
+        &given.await.unwrap().0,
+        &tenant,
+        HomeProjectionOutcome::Applied,
+    );
+    let taken = host.runs().take_home(&tenant, &other, &said, stage.now);
+    taken.await.unwrap().unwrap();
+    for at in [device(), other.clone()] {
+        let work = Work {
+            run: RunId::new(format!("product on {at}")).unwrap(),
+            installation: at,
+            offer: support::offer("x", "model", "policy"),
+            home: run::Home::Writer,
+            wait: WAIT,
+            retry: Retry::default(),
+        };
+        host.runs().submit(&tenant, work, stage.now).await.unwrap();
+    }
+
+    // Both threads wait for the home on the first device, the one with words of others first.
+    let mut outside = self::said(thread.clone(), "q", "");
+    outside.message.quoted = vec!["look at this".into()];
+    host.say(&tenant, &owner(), outside, stage.now)
+        .await
+        .unwrap();
+    stage.advance().await;
+    stage.say("and you?").await;
+    stage.offers().await;
+    let first = RunId::new(format!("product on {}", device())).unwrap();
+    stage.settings.lock().unwrap().moved = Some((thread, other));
+    let cancelled = host
+        .runs()
+        .cancel(&tenant, &first, "x".into(), stage.now)
+        .await;
+    cancelled.unwrap();
+    let main = stage.offer().await;
+    assert!(main.text().contains("and you?"), "{}", main.text());
 }
 
 #[tokio::test]

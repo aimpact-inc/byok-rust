@@ -237,6 +237,12 @@ impl Turn {
         matches!(self.source, Source::Dream { .. })
     }
 
+    /// It works on words that nobody here wrote. It can answer and ask the owner, and it changes
+    /// nothing.
+    pub(crate) fn is_from_outside(&self) -> bool {
+        self.authority == Authority::Outside
+    }
+
     /// The images that its messages name, or the message that it passes on.
     pub(crate) fn images(&self) -> impl Iterator<Item = (TurnId, String)> {
         let messages = match &self.source {
