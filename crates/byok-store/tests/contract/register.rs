@@ -1,6 +1,7 @@
 //! What a run needs before it can be submitted.
 
 use byok_kernel::{InstallationId, TenantId};
+use byok_store::blobs::BlobId;
 use byok_store::devices::{
     AccessToken, DeviceStore, Enrolled, Enrollment, PairingCode, Revocation, SecretHash,
 };
@@ -20,8 +21,9 @@ pub async fn register(store: &dyn DeviceStore, tenant: &TenantId, installation: 
         assert!(store.revoke(&revocation).await.unwrap());
         store.forget(&revocation).await.unwrap();
     }
+    let pair = format!("{tenant}/{installation}");
     let code = PairingCode {
-        id: tenant.to_string(),
+        id: pair.clone(),
         secret: SecretHash([0; 32]),
         tenant: tenant.clone(),
         product: "product".into(),
@@ -29,12 +31,10 @@ pub async fn register(store: &dyn DeviceStore, tenant: &TenantId, installation: 
         expires_at: 1,
     };
     assert!(store.issue_code(code, 0).await.unwrap());
-    let mut token = [0; 32];
-    for (place, byte) in token.iter_mut().zip(tenant.as_str().bytes()) {
-        *place = byte;
-    }
+    let digest = BlobId::of(pair.as_bytes()).hex();
+    let token = *digest.as_bytes().first_chunk().unwrap();
     let enrollment = Enrollment {
-        code: tenant.to_string(),
+        code: pair,
         secret: SecretHash([0; 32]),
         installation: installation.clone(),
         name: "device".into(),

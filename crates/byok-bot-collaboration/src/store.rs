@@ -38,7 +38,7 @@ use byok_store::runs::{
 };
 use byok_store::{Applied, StoreError};
 use byok_wire::v9::PayloadError;
-use byok_wire::v9::offer::Offer as WireOffer;
+use byok_wire::v9::offer::{AgentMemory, Offer as WireOffer};
 use news::News;
 use rows::{
     Begin, Freeing, Outgoing, Record, Rows, Work, change, deadlines, decode, ready, room_of,
@@ -371,6 +371,23 @@ pub enum Started {
     Nothing,
 }
 
+/// Like [`Started`], with the key of the very room where the thread waits.
+pub(crate) enum Begun {
+    Run,
+    Waits { full: Full, room: String },
+    Nothing,
+}
+
+impl From<Begun> for Started {
+    fn from(begun: Begun) -> Self {
+        match begun {
+            Begun::Run => Self::Run,
+            Begun::Waits { full, .. } => Self::Waits(full),
+            Begun::Nothing => Self::Nothing,
+        }
+    }
+}
+
 /// There may be a free slot for threads that wait for one.
 #[derive(Debug)]
 pub struct Freed {
@@ -381,9 +398,13 @@ pub struct Freed {
 }
 
 impl Freed {
-    /// Whether whoever finds this full waits here.
-    pub(crate) fn is_of(&self, full: &Full) -> bool {
-        rows::is_room_of(&self.row.key, full)
+    /// Whether whoever finds no slot on this device waits here.
+    pub(crate) fn is_device(&self) -> bool {
+        rows::is_of_device(&self.row.key)
+    }
+
+    pub(crate) fn is(&self, room: &str) -> bool {
+        self.row.key == room
     }
 }
 
@@ -998,7 +1019,8 @@ impl Bots {
 
     /// Starts the next turn of a thread in the commit that submits its run. A refusal writes
     /// nothing, and a turn without room takes no slot and stays in [`Self::find`]. `offer` makes the
-    /// content of the run, once it is certain which session the run gets.
+    /// content of the run, once it is certain which session the run gets. For a turn from outside it
+    /// has to be one for a coordinator that cannot change the memory.
     pub async fn start(
         &self,
         tenant: &TenantId,
@@ -1006,12 +1028,22 @@ impl Bots {
         offer: &(dyn Fn(&Plan) -> Result<WireOffer, StoreError> + Send + Sync),
         now: u64,
     ) -> Result<Started, Error> {
+        self.begin(tenant, start, offer, now).await.map(Into::into)
+    }
+
+    pub(crate) async fn begin(
+        &self,
+        tenant: &TenantId,
+        start: &Start,
+        offer: &(dyn Fn(&Plan) -> Result<WireOffer, StoreError> + Send + Sync),
+        now: u64,
+    ) -> Result<Begun, Error> {
         let started = self.try_start(tenant, start, offer, now).await;
         if let Err(Error::IdTaken | Error::Refused(Refusal::ThreadBusy)) = started {
             // Another Host can have made this very start after the reads.
             let work = self.get::<Work>(tenant, start.run.as_str()).await?;
             if work.is_some_and(|work| start.is(&work)) {
-                return Ok(Started::Run);
+                return Ok(Begun::Run);
             }
         }
         started
@@ -1023,14 +1055,14 @@ impl Bots {
         start: &Start,
         offer: &(dyn Fn(&Plan) -> Result<WireOffer, StoreError> + Send + Sync),
         now: u64,
-    ) -> Result<Started, Error> {
+    ) -> Result<Begun, Error> {
         for _ in 0..MAX_CONFLICTS {
             let mut rows = Rows::new(self.store(), tenant);
             let thread: Thread = rows.need(start.thread.as_str()).await?;
             // The run is read after its thread: see the receipt in `execute`.
             if let Some(work) = rows.read::<Work>(start.run.as_str()).await? {
                 return if start.is(&work) {
-                    Ok(Started::Run)
+                    Ok(Begun::Run)
                 } else {
                     Err(Error::IdTaken)
                 };
@@ -1073,7 +1105,7 @@ impl Bots {
             };
             let (changed, effects) = match decide(command, now) {
                 Ok(Decision::Commit { rows, effects, .. }) => (rows, effects),
-                Ok(Decision::Unchanged(_)) => return Ok(Started::Nothing),
+                Ok(Decision::Unchanged(_)) => return Ok(Begun::Nothing),
                 Err(Refusal::NoSlot(full)) => {
                     // Whoever frees a slot writes one of these rows, so he sees this thread, or
                     // this commit fails.
@@ -1086,9 +1118,9 @@ impl Bots {
                         }
                         Full::Home => room_of_home(&submission),
                     };
-                    rows.wait(&thread, room, next.since, None, now)?;
+                    rows.wait(&thread, room.clone(), next.since, None, now)?;
                     if self.write(tenant, rows.finish(&[]).await?).await? {
-                        return Ok(Started::Waits(full));
+                        return Ok(Begun::Waits { full, room });
                     }
                     continue;
                 }
@@ -1106,17 +1138,21 @@ impl Bots {
             rows.add(outbox_rows);
             let Some(begin) = rows.decided(changed, effects, now)? else {
                 if self.write(tenant, rows.finish(&start.basis).await?).await? {
-                    return Ok(Started::Nothing);
+                    return Ok(Begun::Nothing);
                 }
                 continue;
             };
             let offer = offer(&begin.session)?;
+            if turn.is_from_outside() && !changes_nothing(&offer) {
+                let why = "a turn from outside needs the offer of a coordinator that cannot change the memory";
+                return Err(StoreError::Backend(why.into()).into());
+            }
             rows.put(&begin.work(&thread, &start.owner))?;
             rows.add(start.beside.clone());
             let join = Prepared(Mutex::new(Some(rows.finish(&start.basis).await?)));
             let step = Step::Submit(Box::new(new_run(submission, offer)));
             match self.runs.apply(tenant, step, now, &join).await {
-                Ok(Applied::Committed) => return Ok(Started::Run),
+                Ok(Applied::Committed) => return Ok(Begun::Run),
                 // The run exists without a turn, so it is not one of a thread.
                 Ok(Applied::Replayed) | Err(RunError::IdReused) => return Err(Error::IdTaken),
                 Err(RunError::JoinRefused(Refused::Join(Outrun))) => {}
@@ -1772,6 +1808,16 @@ fn queue(thread: &ThreadId) -> Result<Lane, Error> {
 /// takes it in every thread.
 fn writes_home(thread: &Thread, turn: &Turn) -> bool {
     thread.is_main() || turn.is_from_outside()
+}
+
+/// Whether a device lets the agent of this offer change nothing. A writer that says nothing about the
+/// memory can change it.
+fn changes_nothing(offer: &WireOffer) -> bool {
+    let reads = matches!(
+        offer.terms().agent_memory,
+        Some(AgentMemory::None | AgentMemory::Read)
+    );
+    reads && matches!(offer, WireOffer::Plain(offer) if offer.coordinator.is_some())
 }
 
 /// Whoever only reads the home does so in a lane of its thread, and the queue does not repeat it: a
