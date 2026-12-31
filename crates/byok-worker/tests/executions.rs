@@ -659,6 +659,7 @@ async fn a_report_holds_the_session_and_what_its_turn_used() {
     device.run().await;
     let quota = || FailureClass::Quota {
         resets_at: Some("at noon".into()),
+        scope: None,
     };
     let end = Event::TurnEnded(TurnEnd::Failed {
         message: "no more".into(),

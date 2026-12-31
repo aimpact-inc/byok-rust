@@ -321,6 +321,18 @@ fn obey(reply: &mut Reply, order: &str, body: &Value, shared: &Shared) -> io::Re
         let error = json!({"type": "error", "error": {"type": "refused", "message": "refused"}});
         return answer(&mut reply.stream, status, &error);
     }
+    if verb == "go-limit" {
+        let body = json!({"type": "error",
+            "error": {"type": "GoUsageLimitError", "message": "used up"},
+            "metadata": {"workspace": "wrk_test", "limitName": rest}})
+        .to_string();
+        return write!(
+            reply.stream,
+            "HTTP/1.1 429 Status\r\ncontent-type: application/json\r\nconnection: close\r\n\
+             retry-after: 9000\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    }
     reply.has_cache = verb == "cached";
     if verb == "count" {
         reply.used = rest.parse().unwrap();

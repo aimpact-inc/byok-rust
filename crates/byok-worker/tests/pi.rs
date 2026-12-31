@@ -23,10 +23,10 @@ use byok_device::worker::{WorkerRuntime, Workers};
 use byok_runtime::testing::{Prompts, check_runtime};
 use byok_runtime::{
     CacheRetention, ControlError, DiscoveredModel, Event, Evidence, FailureClass, FileRoot, Launch,
-    McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, Runtime, SearchKeys,
-    SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, Session, SessionRef,
-    Skill, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause, UserInput,
-    Verdict, WebSearch, open, probe,
+    McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, QuotaScope, Runtime,
+    SearchKeys, SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, Session,
+    SessionRef, Skill, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause,
+    UserInput, Verdict, WebSearch, open, probe,
 };
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
@@ -931,6 +931,30 @@ async fn fails_only_when_the_provider_does() {
     let words = "http error 401: unauthorized";
     let (events, end) = ask(&mut session, format!("[[say {words}]]")).await;
     assert_eq!((text(&events).as_str(), end), (words, TurnEnd::Completed));
+    session.control.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
+async fn a_used_up_go_limit_has_its_scope_and_reset() {
+    let rig = Rig::new();
+    let mut launch = rig.launch();
+    launch.provider.as_mut().unwrap().vendor = Some("opencode-go".into());
+    let mut session = rig.open(launch).await.unwrap();
+    let (_, end) = ask(&mut session, "[[go-limit weekly]]").await;
+    let TurnEnd::Failed {
+        class: FailureClass::Quota { resets_at, scope },
+        ..
+    } = end
+    else {
+        panic!("{end:?}");
+    };
+    assert_eq!(scope, Some(QuotaScope::Account));
+    // `2027-01-04T00:00:00Z`, the form that the wire takes.
+    let shape = resets_at
+        .unwrap()
+        .replace(|c: char| c.is_ascii_digit(), "0");
+    assert_eq!(shape, "0000-00-00T00:00:00Z");
     session.control.close().await.unwrap();
 }
 

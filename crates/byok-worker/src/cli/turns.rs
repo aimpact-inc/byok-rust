@@ -514,7 +514,11 @@ fn class(failure: oar::FailureClass, resets_at: Option<String>) -> FailureClass 
     use oar::FailureClass as Oar;
     match failure {
         Oar::Auth => FailureClass::Auth,
-        Oar::Quota => FailureClass::Quota { resets_at },
+        // `oar` does not say what shares the quota.
+        Oar::Quota => FailureClass::Quota {
+            resets_at,
+            scope: None,
+        },
         Oar::RateLimited => FailureClass::RateLimited,
         Oar::Billing => FailureClass::Billing,
         Oar::ModelUnavailable => FailureClass::ModelUnavailable,

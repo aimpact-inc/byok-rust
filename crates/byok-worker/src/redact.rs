@@ -92,6 +92,7 @@ impl Redactor {
             }) => {
                 if let FailureClass::Quota {
                     resets_at: Some(at),
+                    ..
                 } = &mut class
                 {
                     *at = self.text(std::mem::take(at));
@@ -156,6 +157,7 @@ mod tests {
             evidence: Evidence::Structured,
             class: FailureClass::Quota {
                 resets_at: Some(message.into()),
+                scope: None,
             },
         })
     }
