@@ -5596,8 +5596,11 @@ byok-runtime	byok_runtime::DetectedAgent::id	field	id	pub byok_runtime::Detected
 byok-runtime	byok_runtime::DetectedAgent::name	field	name	pub byok_runtime::DetectedAgent::name: alloc::string::String	all	-
 byok-runtime	byok_runtime::DiscoveredModel	struct	DiscoveredModel	pub struct byok_runtime::DiscoveredModel	all	-
 byok-runtime	byok_runtime::DiscoveredModel::context_window	field	context_window	pub byok_runtime::DiscoveredModel::context_window: core::option::Option<u64>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::default_effort	field	default_effort	pub byok_runtime::DiscoveredModel::default_effort: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::effort_levels	field	effort_levels	pub byok_runtime::DiscoveredModel::effort_levels: alloc::vec::Vec<alloc::string::String>	all	-
 byok-runtime	byok_runtime::DiscoveredModel::id	field	id	pub byok_runtime::DiscoveredModel::id: alloc::string::String	all	-
 byok-runtime	byok_runtime::DiscoveredModel::input_modalities	field	input_modalities	pub byok_runtime::DiscoveredModel::input_modalities: core::option::Option<alloc::vec::Vec<alloc::string::String>>	all	-
+byok-runtime	byok_runtime::DiscoveredModel::is_default	field	is_default	pub byok_runtime::DiscoveredModel::is_default: bool	all	-
 byok-runtime	byok_runtime::DiscoveredModel::max_tokens	field	max_tokens	pub byok_runtime::DiscoveredModel::max_tokens: core::option::Option<u64>	all	-
 byok-runtime	byok_runtime::DiscoveredModel::name	field	name	pub byok_runtime::DiscoveredModel::name: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::DiscoveredModel::native_apis	field	native_apis	pub byok_runtime::DiscoveredModel::native_apis: alloc::vec::Vec<byok_runtime::Protocol>	all	-

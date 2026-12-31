@@ -728,6 +728,16 @@ pub struct DiscoveredModel {
     pub input_modalities: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_reasoning: Option<bool>,
+    /// What [`Launch::effort`] can be with this model, in the order and the words of the agent. Empty
+    /// when it names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_levels: Vec<String>,
+    /// The level that a launch without one gets, when the agent says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    /// A launch without a model gets this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_default: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_apis: Vec<Protocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
