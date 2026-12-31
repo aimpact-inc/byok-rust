@@ -22,9 +22,9 @@ use byok_kernel::device::{Execution, Offer};
 use byok_kernel::{AttemptId, Digest, Executor};
 use byok_runtime::testing::ScriptedRuntime;
 use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, ProviderKey,
-    Runtime, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
-    Verdict,
+    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, McpServer,
+    OpenError, ProviderKey, QuotaScope, Runtime, Session, SessionRef, StillRunning, ToolCall,
+    ToolGate, ToolText, TurnEnd, UserInput, Verdict,
 };
 use byok_store::{Entry, Journal, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
@@ -1442,6 +1442,36 @@ async fn a_link_in_the_memory_is_not_followed() {
     device.host.until("task.complete", 1).await;
     assert_eq!(device.seen.lock().unwrap().answers, [None, None]);
     assert_eq!(fs::read_to_string(secret).unwrap(), "secret");
+}
+
+#[tokio::test]
+async fn a_used_up_quota_tells_the_host_its_scope_and_reset() {
+    let reset = "2027-01-04T00:00:00Z";
+    for (resets_at, scope, told) in [
+        (
+            reset,
+            Some(QuotaScope::Account),
+            json!({"class": "quota", "resetsAt": reset, "scope": "account"}),
+        ),
+        (
+            reset,
+            Some(QuotaScope::Model),
+            json!({"class": "quota", "resetsAt": reset, "scope": "model"}),
+        ),
+        ("at noon", None, json!({"class": "quota"})),
+    ] {
+        let failed = Event::TurnEnded(TurnEnd::Failed {
+            message: "no more".into(),
+            evidence: Evidence::Structured,
+            class: FailureClass::Quota {
+                resets_at: Some(resets_at.into()),
+                scope,
+            },
+        });
+        let device = Device::with_offer(vec![failed], "go").await;
+        let fail = device.host.until("task.fail", 1).await.remove(0);
+        assert_eq!(fail["failure"], told);
+    }
 }
 
 /// TypeScript fails such a task with the same reason (`create-daemon/start-terminals.ts:70`).

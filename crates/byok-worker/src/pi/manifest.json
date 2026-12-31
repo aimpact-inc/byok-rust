@@ -1,35 +1,35 @@
 {
   "archives": {
-    "pi-runtime-0.1.5-aarch64-apple-darwin.zip": {
-      "codeSha256": "167d8fff21c12cdbc88893ee0b9b161acf8e420c63a2cbd3c4c5a4cfc8a92651",
+    "pi-runtime-0.1.6-aarch64-apple-darwin.zip": {
+      "codeSha256": "6f9ed25d1f72e97809632a1a927e5f94a29b96b5d391d8e7a6e7760a4349c94f",
       "dependencyCount": 168,
-      "executableSha256": "41b1d6792539a62a2c4142b46b1f20d50126fb7a69926812edd880c51371acb9",
-      "sha256": "436941a44ae4bc5fc8c2906cb7bef81e67f5f6bde85822824e5538321e5ae66b",
+      "executableSha256": "b40a14dca468270f91f2156b4a4dbc0626e38a7e657b78cbc5178611b5681a79",
+      "sha256": "808567513ab59c865f06d94639ae1585c9c3e9dbe3283a0f925d80dd87ed3adf",
       "target": "aarch64-apple-darwin"
     },
-    "pi-runtime-0.1.5-x86_64-apple-darwin.zip": {
-      "codeSha256": "4f0bf22199f9dc8007b1e185e78408e8e961d476156186f3625de448e29ae624",
+    "pi-runtime-0.1.6-x86_64-apple-darwin.zip": {
+      "codeSha256": "095d3bdd4f4d222576f4fefb49f2eb12b2440cf35a63277d9759c322a8a7645a",
       "dependencyCount": 168,
-      "executableSha256": "e73a8571d595bccf6635e83cae80aec4abad9130fe27c7e3a5caf67f1578b2c4",
-      "sha256": "0cc212045e262acc1a90de7a50e6ec736d31c48319afe98750b34cd4e1e79d37",
+      "executableSha256": "30577917a0d2c0fc19e4eb4c40f77f68843a87ad7249969aa4b83c4dc6185da1",
+      "sha256": "4c8a2bf33b776ca572383d22d76ba605a84ccdf00908c94e2bec6ea43533f9dd",
       "target": "x86_64-apple-darwin"
     },
-    "pi-runtime-0.1.5-x86_64-pc-windows-msvc.zip": {
-      "codeSha256": "279ddeb59a80e92205d58fd4fdbae9b194215b1fa2b6a5aa4c38fab9d106a3a7",
+    "pi-runtime-0.1.6-x86_64-pc-windows-msvc.zip": {
+      "codeSha256": "18d65fcb3aa8bd6a5ddfcc71be668c14998cc67f978a450f67ff501850481bd0",
       "dependencyCount": 166,
-      "executableSha256": "279ddeb59a80e92205d58fd4fdbae9b194215b1fa2b6a5aa4c38fab9d106a3a7",
-      "sha256": "8485297ae2701efdeb1561f0a1ed8de19b78d646261ffba9312c47a519b8b2cd",
+      "executableSha256": "18d65fcb3aa8bd6a5ddfcc71be668c14998cc67f978a450f67ff501850481bd0",
+      "sha256": "af02c97370083e1832cb6f27f1f7dccf9cf9dd29bbfebb5883c9f8b4ca094ae9",
       "target": "x86_64-pc-windows-msvc"
     },
-    "pi-runtime-0.1.5-x86_64-unknown-linux-gnu.zip": {
-      "codeSha256": "3746512cc7402f2f390fca323cde48965e5b9066b1200646b3ad0382dd9f8993",
+    "pi-runtime-0.1.6-x86_64-unknown-linux-gnu.zip": {
+      "codeSha256": "473b22071cda242f3eeeba11c8223c7beedb03e147fac0058431c7d4452d7d92",
       "dependencyCount": 165,
-      "executableSha256": "3746512cc7402f2f390fca323cde48965e5b9066b1200646b3ad0382dd9f8993",
-      "sha256": "f39779e245b1270f09c81cf7b1fe3bcf4073c5b1b3e58a24845f9f6d948149f5",
+      "executableSha256": "473b22071cda242f3eeeba11c8223c7beedb03e147fac0058431c7d4452d7d92",
+      "sha256": "8338a12fbd4b5eab1c2437535661d9b12d6c146cfdba8ffe3903565259187d3d",
       "target": "x86_64-unknown-linux-gnu"
     }
   },
-  "commit": "349a263d414da069d999ac1f3238c14670ddff16",
+  "commit": "ae7583253a5408ef020cf71302428bc7e744550a",
   "contractVersion": 1,
-  "version": "0.1.5"
+  "version": "0.1.6"
 }

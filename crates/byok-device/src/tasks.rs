@@ -77,7 +77,7 @@ use byok_wire::v9::offer::Offer;
 use byok_wire::v9::sealed::SealedCategory;
 use byok_wire::v9::terminal::{
     AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
-    PlainComplete, PlainFail, PreparedObservation, Quota, Recovery, RecoveryKind,
+    PlainComplete, PlainFail, PreparedObservation, Quota, QuotaScope, Recovery, RecoveryKind,
     ResidentMemoryOverLimit, RuntimeFailure, StepGranularity, TaskFailure, TokenCount, UsageScope,
     UsageStep,
 };
@@ -669,10 +669,13 @@ fn evidence(agent_ref: Option<AgentRef>) -> AgentEvidence {
 
 fn failure(class: Option<FailureClass>) -> TaskFailure {
     TaskFailure::Runtime(match class {
-        Some(FailureClass::Quota { resets_at }) => {
+        Some(FailureClass::Quota { resets_at, scope }) => {
             return TaskFailure::Quota(Quota {
                 resets_at: resets_at.and_then(|at| UtcTimestamp::new(at).ok()),
-                scope: None,
+                scope: scope.map(|scope| match scope {
+                    byok_runtime::QuotaScope::Account => QuotaScope::Account,
+                    byok_runtime::QuotaScope::Model => QuotaScope::Model,
+                }),
             });
         }
         Some(FailureClass::Auth) => RuntimeFailure::Auth,
