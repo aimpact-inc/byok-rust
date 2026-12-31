@@ -950,7 +950,11 @@ async fn a_used_up_go_limit_has_its_scope_and_reset() {
         panic!("{end:?}");
     };
     assert_eq!(scope, Some(QuotaScope::Account));
-    assert!(resets_at.is_some());
+    // `2027-01-04T00:00:00Z`, the form that the wire takes.
+    let shape = resets_at
+        .unwrap()
+        .replace(|c: char| c.is_ascii_digit(), "0");
+    assert_eq!(shape, "0000-00-00T00:00:00Z");
     session.control.close().await.unwrap();
 }
 
