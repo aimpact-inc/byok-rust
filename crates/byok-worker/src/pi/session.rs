@@ -7,8 +7,8 @@ use crate::redact::Redactor;
 use crate::tools::{BashHandoff, Image, attached};
 use byok_runtime::{
     ControlError, Event, Evidence, FailureClass, Launch, PreparedHistoryMessage, Protocol,
-    ProviderKey, RateLimits, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
-    Verdict,
+    ProviderKey, QuotaScope, RateLimits, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
+    UserInput, Verdict,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1180,7 +1180,13 @@ fn failed(message: String, class: FailureClass) -> TurnEnd {
 fn class(failure: &Value) -> FailureClass {
     match failure["kind"].as_str().unwrap_or_default() {
         "auth" => FailureClass::Auth,
-        "quota" => FailureClass::Quota { resets_at: None },
+        "quota" => FailureClass::Quota {
+            resets_at: failure["limit"]["resetAt"].as_str().map(Into::into),
+            scope: match failure["limit"]["scope"].as_str() {
+                Some("account") => Some(QuotaScope::Account),
+                _ => None,
+            },
+        },
         "rate_limit" => FailureClass::RateLimited,
         "model_not_found" => FailureClass::ModelUnavailable,
         "context_overflow" => FailureClass::InputTooLarge,
@@ -1344,7 +1350,18 @@ mod tests {
         let cases = [
             (
                 json!({"kind": "quota", "httpStatus": 429}),
-                FailureClass::Quota { resets_at: None },
+                FailureClass::Quota {
+                    resets_at: None,
+                    scope: None,
+                },
+            ),
+            (
+                json!({"kind": "quota", "httpStatus": 429, "limit": {"scope": "account",
+                    "window": "weekly", "resetAt": "2027-01-04T00:00:00Z"}}),
+                FailureClass::Quota {
+                    resets_at: Some("2027-01-04T00:00:00Z".into()),
+                    scope: Some(QuotaScope::Account),
+                },
             ),
             (
                 json!({"kind": "rate_limit", "httpStatus": 429}),

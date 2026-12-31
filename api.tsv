@@ -5638,6 +5638,7 @@ byok-runtime	byok_runtime::FailureClass::Overloaded	variant	Overloaded	pub byok_
 byok-runtime	byok_runtime::FailureClass::Provider	variant	Provider	pub byok_runtime::FailureClass::Provider	all	-
 byok-runtime	byok_runtime::FailureClass::Quota	variant	Quota	pub byok_runtime::FailureClass::Quota	all	-
 byok-runtime	byok_runtime::FailureClass::Quota::resets_at	field	resets_at	pub byok_runtime::FailureClass::Quota::resets_at: core::option::Option<alloc::string::String>	all	-
+byok-runtime	byok_runtime::FailureClass::Quota::scope	field	scope	pub byok_runtime::FailureClass::Quota::scope: core::option::Option<byok_runtime::QuotaScope>	all	-
 byok-runtime	byok_runtime::FailureClass::RateLimited	variant	RateLimited	pub byok_runtime::FailureClass::RateLimited	all	-
 byok-runtime	byok_runtime::FailureClass::RuntimeExited	variant	RuntimeExited	pub byok_runtime::FailureClass::RuntimeExited	all	-
 byok-runtime	byok_runtime::FailureClass::Unknown	variant	Unknown	pub byok_runtime::FailureClass::Unknown	all	-
@@ -5764,6 +5765,9 @@ byok-runtime	byok_runtime::ProviderRoute	struct	ProviderRoute	pub struct byok_ru
 byok-runtime	byok_runtime::ProviderRoute::base_url	field	base_url	pub byok_runtime::ProviderRoute::base_url: alloc::string::String	all	-
 byok-runtime	byok_runtime::ProviderRoute::native_search	field	native_search	pub byok_runtime::ProviderRoute::native_search: core::option::Option<alloc::string::String>	all	-
 byok-runtime	byok_runtime::ProviderRoute::protocol	field	protocol	pub byok_runtime::ProviderRoute::protocol: byok_runtime::Protocol	all	-
+byok-runtime	byok_runtime::QuotaScope	enum	QuotaScope	pub enum byok_runtime::QuotaScope	all	-
+byok-runtime	byok_runtime::QuotaScope::Account	variant	Account	pub byok_runtime::QuotaScope::Account	all	-
+byok-runtime	byok_runtime::QuotaScope::Model	variant	Model	pub byok_runtime::QuotaScope::Model	all	-
 byok-runtime	byok_runtime::RateLimitWindow	struct	RateLimitWindow	pub struct byok_runtime::RateLimitWindow	all	-
 byok-runtime	byok_runtime::RateLimitWindow::is_empty	method	is_empty	pub fn byok_runtime::RateLimitWindow::is_empty(&self) -> bool	all	-
 byok-runtime	byok_runtime::RateLimitWindow::limit	field	limit	pub byok_runtime::RateLimitWindow::limit: core::option::Option<u64>	all	-

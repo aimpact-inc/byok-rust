@@ -1369,6 +1369,7 @@ pub enum FailureClass {
     /// `resets_at` is in the words of the agent, and nobody has checked it.
     Quota {
         resets_at: Option<String>,
+        scope: Option<QuotaScope>,
     },
     RateLimited,
     Billing,
@@ -1384,6 +1385,13 @@ pub enum FailureClass {
     OutputSchema,
     /// The agent gave no cause, or one that has no class here.
     Unknown,
+}
+
+/// What shares a quota that is used up, as far as the agent says it in a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuotaScope {
+    Account,
+    Model,
 }
 
 /// How a driver knows that a turn failed. Text that a model can write is not proof.
