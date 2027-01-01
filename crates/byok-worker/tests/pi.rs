@@ -4068,6 +4068,9 @@ async fn discovers_providers_and_models_through_worker() {
             supports_tools: Some(true),
             input_modalities: Some(vec!["text".into(), "image".into()]),
             supports_reasoning: Some(true),
+            effort_levels: Vec::new(),
+            default_effort: None,
+            is_default: false,
             native_apis: Vec::new(),
             recommended: Some(Protocol::OpenAiChat),
         }]
@@ -4115,6 +4118,9 @@ async fn discovers_providers_and_models_through_worker() {
             supports_tools: Some(true),
             input_modalities: Some(vec!["text".into(), "image".into()]),
             supports_reasoning: Some(true),
+            effort_levels: Vec::new(),
+            default_effort: None,
+            is_default: false,
             native_apis: Vec::new(),
             recommended: Some(Protocol::OpenAiChat),
         }]

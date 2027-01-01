@@ -537,6 +537,9 @@ fn parse_models(frame: Value) -> Result<Vec<DiscoveredModel>, String> {
                 supports_tools: model.supports_tools,
                 input_modalities: model.input_modalities,
                 supports_reasoning: model.supports_reasoning,
+                effort_levels: Vec::new(),
+                default_effort: None,
+                is_default: false,
                 native_apis,
                 recommended,
             })

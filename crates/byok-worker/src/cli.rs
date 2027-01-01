@@ -702,12 +702,19 @@ impl Cli {
     }
 }
 
-/// An agent can list its default under that name, which is what a launch without a model gets.
+/// An agent can list its default under that name, which is what a launch without a model gets. It is
+/// then the model that both names lead to.
 fn selectable(models: Vec<ModelEntry>) -> Vec<DiscoveredModel> {
+    let default = models.iter().find(|model| model.id == "default");
+    let default = default.and_then(|model| model.resolved_id.clone());
     let models = models.into_iter();
     models
         .filter(|model| model.disabled.is_none() && model.id != "default")
         .map(|model| DiscoveredModel {
+            is_default: model.default == Some(true)
+                || default.is_some() && model.resolved_id == default,
+            effort_levels: model.effort_levels.unwrap_or_default(),
+            default_effort: model.default_effort,
             id: model.id,
             name: model.display_name,
             context_window: None,
@@ -1139,6 +1146,41 @@ impl Control for CliControl {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_listed_model_keeps_its_effort_levels_and_whether_it_is_the_default() {
+        let entry = |id: &str, resolved: Option<&str>, levels: Option<&[&str]>| ModelEntry {
+            resolved_id: resolved.map(Into::into),
+            effort_levels: levels.map(|levels| levels.iter().map(ToString::to_string).collect()),
+            ..ModelEntry::new(id)
+        };
+        let named = selectable(vec![
+            entry("default", Some("large-2"), Some(&["low", "max"])),
+            entry("large", Some("large-2"), Some(&["low", "max"])),
+            entry("small", Some("small-1"), None),
+        ]);
+        let named: Vec<_> = named
+            .iter()
+            .map(|m| (&*m.id, m.effort_levels.join(" "), m.is_default))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("large", "low max".to_owned(), true),
+                ("small", String::new(), false)
+            ]
+        );
+        let marked = selectable(vec![
+            ModelEntry {
+                default: Some(true),
+                default_effort: Some("medium".into()),
+                ..entry("a", None, Some(&["medium"]))
+            },
+            entry("b", None, None),
+        ]);
+        assert!(marked[0].is_default && !marked[1].is_default);
+        assert_eq!(marked[0].default_effort.as_deref(), Some("medium"));
+    }
 
     #[test]
     fn drivers_declare_multi_account_isolation_while_pi_stays_oauth_free() {
