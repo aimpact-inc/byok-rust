@@ -12,9 +12,9 @@ use crate::hpke::{self, P256PublicKey};
 use crate::member::{KemKey, MemberBundle, MemberId, MemberKeys};
 use crate::object;
 use crate::typed::{Version, positive, text};
-use crate::v9::Positive;
-use crate::v9::common::NonEmpty;
-use crate::v9::sealed::SealedKeyId;
+use crate::v10::Positive;
+use crate::v10::common::NonEmpty;
+use crate::v10::sealed::SealedKeyId;
 
 pub const SCOPE_KEY_BYTES: usize = 32;
 

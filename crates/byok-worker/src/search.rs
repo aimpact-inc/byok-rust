@@ -16,7 +16,7 @@
 //!   `CapabilityUnsupported`, `allow_extra_fee == true`, filters match, and the call limit permits.
 
 use async_trait::async_trait;
-use byok_runtime::{
+use byok_brain::{
     SearchChannelKind, SearchCitation, SearchProvenance, SearchQuery, SearchResponse,
 };
 use oar::{ProbeOptions, PromptRun, SessionOptions, TurnOutcome};
@@ -294,7 +294,7 @@ struct CodexAuth {
 }
 
 /// Reads `tokens.access_token` only from `<codex_home>/auth.json` into zeroized memory.
-/// Never reads `~/.claude`, `~/.gemini`, or any other runtime's credential store.
+/// Never reads `~/.claude`, `~/.gemini`, or any other brain's credential store.
 fn read_codex_auth(codex_home: &Path) -> Result<CodexAuth, &'static str> {
     if !codex_home.is_absolute() {
         return Err("invalid_codex_home");
@@ -899,8 +899,8 @@ impl CliFallback for OarCodexFallback {
         options
             .env
             .insert("CODEX_HOME".into(), Some(codex_home_str.to_owned()));
-        let runtime = oar::runtime("codex").map_err(|_| err("codex_cli_unavailable"))?;
-        let session = runtime
+        let brain = oar::runtime("codex").map_err(|_| err("codex_cli_unavailable"))?;
+        let session = brain
             .session(&installation, options)
             .await
             .map_err(|_| err("codex_cli_start_failed"))?;

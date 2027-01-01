@@ -8,7 +8,7 @@ use super::device_proof::{ensure, is_tenant_id};
 use super::envelope::{DeviceKeyRow, Envelope, VerifyError};
 use crate::object::object;
 use crate::scalar::{is_base64url, is_trimmed, unix_ms, unsigned};
-use crate::v9::common::{AgentId, AgentProfileRevision, ToolsetId};
+use crate::v10::common::{AgentId, AgentProfileRevision, ToolsetId};
 
 /// The hard ceiling on `issuedAt` to `expiresAt`, whoever minted the envelope.
 pub const DEVICE_ASSERTION_MAX_TTL_MS: u64 = 300_000;

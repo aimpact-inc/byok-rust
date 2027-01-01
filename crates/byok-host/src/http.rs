@@ -1,4 +1,4 @@
-//! The HTTP application of a coordinator, for devices of wire v9 and for the product.
+//! The HTTP application of a coordinator, for devices of wire v10 and for the product.
 //!
 //! [`App::handle`] takes a request and returns an answer. It opens no socket, starts no task and
 //! reads no clock, so the same code runs behind hyper and in a Cloudflare Worker. The server in

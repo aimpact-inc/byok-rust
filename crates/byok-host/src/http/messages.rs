@@ -16,16 +16,16 @@ use byok_kernel::{ApprovalId, AttemptId, Digest, Executor};
 use byok_store::Applied;
 use byok_store::devices::Device;
 use byok_store::runs::RunError;
-use byok_wire::v9::common::{AgentRef, ClaimedExecutor, Uuid};
-use byok_wire::v9::conn::Hello;
-use byok_wire::v9::http::{
+use byok_wire::v10::common::{AgentRef, ClaimedExecutor, Uuid};
+use byok_wire::v10::conn::Hello;
+use byok_wire::v10::http::{
     Body, Entry, MessageOutcome, MessagesSendRequest, MessagesSendResponse, RefusalReason,
     SendOutcome,
 };
-use byok_wire::v9::lifecycle::{ApprovalDecision, Decline};
-use byok_wire::v9::offer::ExecutionTarget;
-use byok_wire::v9::terminal::{Cancelled, Complete, Fail};
-use byok_wire::v9::{Count, DecodeError, Envelope, List, MessageType, Payload, VERSION};
+use byok_wire::v10::lifecycle::{ApprovalDecision, Decline};
+use byok_wire::v10::offer::ExecutionTarget;
+use byok_wire::v10::terminal::{Cancelled, Complete, Fail};
+use byok_wire::v10::{Count, DecodeError, Envelope, List, MessageType, Payload, VERSION};
 use http::request::Parts;
 use http::{Response, StatusCode};
 use serde_json::value::RawValue;
@@ -272,7 +272,7 @@ impl App {
                 return Ok(Received::Report(applied));
             }
             Payload::AgentMessagePublish(message) => {
-                let byok_wire::v9::agent::MessagePublish::Plain(payload) = &**message else {
+                let byok_wire::v10::agent::MessagePublish::Plain(payload) = &**message else {
                     return Err(RefusalReason::Unsupported.into());
                 };
                 let attempt = self.own(device, &envelope).await?;

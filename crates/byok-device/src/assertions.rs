@@ -18,7 +18,7 @@ use byok_kernel::AttemptId;
 use byok_wire::proof::{
     AgentRef, Claims, DeviceAssertionClaims, Envelope, TaskAssertionClaims, Valid, is_audience,
 };
-use byok_wire::v9::common::ToolsetId;
+use byok_wire::v10::common::ToolsetId;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

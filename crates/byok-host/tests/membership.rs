@@ -11,10 +11,10 @@ use byok_device::sealed::{Custody, MemberError, Membership};
 use byok_platform::key_store::KeyStoreError;
 use byok_store::SqliteMemberStore;
 use byok_wire::member::{Change, PairingVerification};
-use byok_wire::v9::common::NonEmpty;
-use byok_wire::v9::conn::Inventory;
-use byok_wire::v9::http::DeviceName;
-use byok_wire::v9::{Count, List};
+use byok_wire::v10::common::NonEmpty;
+use byok_wire::v10::conn::Inventory;
+use byok_wire::v10::http::DeviceName;
+use byok_wire::v10::{Count, List};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -114,7 +114,7 @@ impl Stage {
             capabilities: List::new(vec!["one".to_owned()]).unwrap(),
             client_version: None,
             harnesses: Inventory::new(vec![]).unwrap(),
-            runtime_unavailable: None,
+            brain_unavailable: None,
             configured_toolsets: None,
         };
         let transport = HttpTransport::new(self.identity.clone(), introduction).unwrap();

@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use byok_brain::{Protocol, Provider, ProviderKey};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::{
@@ -12,11 +13,10 @@ use byok_device::search::{
     SlotChange, WebSearch,
 };
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
-use byok_runtime::{Protocol, Provider, ProviderKey};
-use byok_wire::v9::common::{
+use byok_wire::v10::common::{
     ContentHash, ProviderModelCapability, ProviderProfileRef, ProviderProfileRevision,
 };
-use byok_wire::v9::offer::ModelId;
+use byok_wire::v10::offer::ModelId;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;

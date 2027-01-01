@@ -1,4 +1,4 @@
-//! The messages of wire v9 about tasks, in both directions: [`Tasks`] hands what the Host says to
+//! The messages of wire v10 about tasks, in both directions: [`Tasks`] hands what the Host says to
 //! the [`Executions`], and [`TaskOutbox`] says what the executions have to say.
 //!
 //! A [`Post`] comes from [`Connection::open`](crate::mailbox::Connection::open). With it the outbox is
@@ -20,8 +20,8 @@
 //! | A steer that breaks a rule | `invalid_request` |
 //! | A cancellation that breaks a rule | It cancels. |
 //! | An approval or a rejection that breaks a rule | It denies the use of the tool. |
-//! | `agent.home.projection` | An HTTP request of its own, see [`Profiles`]. One that cannot be used is not acknowledged, because wire v9 has no refusal for it. |
-//! | `agent.input.preparation`, `agent.memory.intent.available`, `provider.provisioning.available` | Wire v9 has no refusal for them. They are not acknowledged, so the Host still has them for a device that can. |
+//! | `agent.home.projection` | An HTTP request of its own, see [`Profiles`]. One that cannot be used is not acknowledged, because wire v10 has no refusal for it. |
+//! | `agent.input.preparation`, `agent.memory.intent.available`, `provider.provisioning.available` | Wire v10 has no refusal for them. They are not acknowledged, so the Host still has them for a device that can. |
 //!
 //! What the Host says about a report:
 //!
@@ -53,35 +53,35 @@ use crate::preparations::Preparations;
 use crate::profiles::{Profiles, ProjectionError};
 use crate::sealed::{Keyring, Membership, SealedTask, State};
 use async_trait::async_trait;
+use byok_brain::{Descriptor, FailureClass, SessionRef, ToolCall};
 use byok_kernel::device::{
     self, Execution, Message, NotSteered, Phase, Report, SEALED_KEY_UNAVAILABLE, Verdict,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
-use byok_runtime::{Descriptor, FailureClass, SessionRef, ToolCall};
-use byok_wire::v9::agent::{
+use byok_wire::v10::agent::{
     Disposition, MessageBody, MessageIdentity, MessagePublish, PlainMessage,
 };
-use byok_wire::v9::common::{
-    AgentRef, ClaimedExecutor, ContentHash, HarnessId, NonEmpty, OpaqueId, RuntimeCapabilities,
-    RuntimeId, RuntimeUnavailable, SessionRef as WireSessionRef, Timestamp, UtcMilliseconds,
+use byok_wire::v10::common::{
+    AgentRef, BrainCapabilities, BrainId, BrainUnavailable, ClaimedExecutor, ContentHash,
+    HarnessId, NonEmpty, OpaqueId, SessionRef as WireSessionRef, Timestamp, UtcMilliseconds,
     UtcTimestamp, Uuid,
 };
-use byok_wire::v9::http::{MessagesSendRequest, RefusalReason};
-use byok_wire::v9::json::Json;
-use byok_wire::v9::lifecycle::{
+use byok_wire::v10::http::{MessagesSendRequest, RefusalReason};
+use byok_wire::v10::json::Json;
+use byok_wire::v10::lifecycle::{
     AdmissionMillis, AdmissionTimings, ApprovalDecision, ApprovalResolved, ApprovalResolver,
     AwaitApproval, Claim, Decline, DeclineCode, DeclineDetails, PlainAwaitApproval, PlainDecline,
     SealedSteer, Started, Steer as WireSteer, SteerRefusalReason, SteerRefused,
 };
-use byok_wire::v9::offer::Offer;
-use byok_wire::v9::sealed::SealedCategory;
-use byok_wire::v9::terminal::{
-    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, PlainCancelled,
-    PlainComplete, PlainFail, PreparedObservation, Quota, QuotaScope, Recovery, RecoveryKind,
-    ResidentMemoryOverLimit, RuntimeFailure, StepGranularity, TaskFailure, TokenCount, UsageScope,
+use byok_wire::v10::offer::Offer;
+use byok_wire::v10::sealed::SealedCategory;
+use byok_wire::v10::terminal::{
+    AgentEvidence, BrainFailure, Cancelled, Complete, Fail, InferenceUsage, MemoryChange,
+    PlainCancelled, PlainComplete, PlainFail, PreparedObservation, Quota, QuotaScope, Recovery,
+    RecoveryKind, ResidentMemoryOverLimit, StepGranularity, TaskFailure, TokenCount, UsageScope,
     UsageStep,
 };
-use byok_wire::v9::{
+use byok_wire::v10::{
     Checked, Count, Envelope, FailureReason, Int, List, MessageType, Payload, Positive, True,
 };
 use offer::Stored;
@@ -128,32 +128,32 @@ const AROUND_MESSAGE: usize = 64;
 /// How much of a tool call a person sees who has to approve it.
 pub(crate) const MOST_SUMMARY_BYTES: usize = 4096;
 
-/// What the Host may ask of a task that `runtime` runs on this device, for a claim and for a hello.
+/// What the Host may ask of a task that `brain` runs on this device, for a claim and for a hello.
 /// The Host steers only a task whose claim says that it can. See
 /// [`Work::host_approves`](crate::executions::Work::host_approves).
-pub fn capabilities(runtime: &Descriptor, host_approves: bool) -> RuntimeCapabilities {
-    capabilities_with_prepared(runtime, host_approves, false)
+pub fn capabilities(brain: &Descriptor, host_approves: bool) -> BrainCapabilities {
+    capabilities_with_prepared(brain, host_approves, false)
 }
 
-/// Same as [`capabilities`], advertising `preparedLane` when both the runtime and device support
+/// Same as [`capabilities`], advertising `preparedLane` when both the brain and device support
 /// `agent.input.preparation`.
 pub fn capabilities_with_prepared(
-    runtime: &Descriptor,
+    brain: &Descriptor,
     host_approves: bool,
     has_preparations: bool,
-) -> RuntimeCapabilities {
-    RuntimeCapabilities {
-        steer: Some(runtime.steer),
-        images: Some(runtime.images),
+) -> BrainCapabilities {
+    BrainCapabilities {
+        steer: Some(brain.steer),
+        images: Some(brain.images),
         // Which ones there are is in the hello.
-        mcp_toolsets: Some(runtime.mcp_servers),
-        resume: Some(runtime.resume),
-        approval_interactive: Some(runtime.tool_gate && host_approves),
-        skills: Some(runtime.skills),
+        mcp_toolsets: Some(brain.mcp_servers),
+        resume: Some(brain.resume),
+        approval_interactive: Some(brain.tool_gate && host_approves),
+        skills: Some(brain.skills),
         message_draft: None,
         tool_authorization_auto: None,
         durable_lane: None,
-        prepared_lane: has_preparations.then_some(runtime.prepare_input),
+        prepared_lane: has_preparations.then_some(brain.prepare_input),
         isolation: None,
     }
 }
@@ -370,7 +370,7 @@ impl TaskOutbox {
         }
     }
 
-    /// Only for a runtime that wire v9 names. The numbers beside the steps are those of the last
+    /// Only for a brain that wire v10 names. The numbers beside the steps are those of the last
     /// step, because the wire says that nobody adds them up.
     fn usage(&self, executor: &ClaimedExecutor, turn: &Turn) -> Option<InferenceUsage> {
         let usage = turn.last_usage?;
@@ -383,19 +383,19 @@ impl TaskOutbox {
             cache_write_input_tokens: tokens(usage.cache_write_tokens),
             output_tokens: tokens(usage.output_tokens),
             reasoning_tokens: None,
-            // The runtime does not tell it, and the wire forbids a sum of our own.
+            // The brain does not tell it, and the wire forbids a sum of our own.
             total_tokens: None,
         };
         let took = i64::try_from(turn.began.elapsed().as_millis()).ok();
         Some(InferenceUsage {
-            runtime: RuntimeId::new(executor.id.as_str()).ok()?,
+            brain: BrainId::new(executor.id.as_str()).ok()?,
             provider: None,
             // There is no individual response ID in the usage stream. Only
             // the successful turn can identify its model, not a step index.
             model: turn
                 .response_model
                 .as_ref()
-                .and_then(|model| byok_wire::v9::common::ModelName::new(model.as_str()).ok()),
+                .and_then(|model| byok_wire::v10::common::ModelName::new(model.as_str()).ok()),
             prompt_tokens: tokens(usage.input_tokens),
             completion_tokens: tokens(usage.output_tokens),
             cached_input_tokens: tokens(usage.cache_read_tokens),
@@ -425,7 +425,7 @@ impl TaskOutbox {
             executor: claimed(executor),
             capabilities: admitted.map(|admitted| {
                 capabilities_with_prepared(
-                    &admitted.runtime,
+                    &admitted.brain,
                     admitted.host_approves,
                     self.preparations.is_some(),
                 )
@@ -436,7 +436,7 @@ impl TaskOutbox {
                 message_helper_preflight_ms: None,
                 result_helper_preflight_ms: None,
                 toolset_probe_ms: None,
-                runtime_launch_ms: None,
+                brain_launch_ms: None,
             }),
         }
     }
@@ -653,7 +653,7 @@ fn closed_decline(reason: &str) -> Option<DeclineCode> {
 
 fn claimed(executor: &Executor) -> ClaimedExecutor {
     let Ok(id) = HarnessId::new(executor.as_str()) else {
-        unreachable!("the id of a runtime is one of an executor: {executor:?}")
+        unreachable!("the id of a brain is one of an executor: {executor:?}")
     };
     ClaimedExecutor { id }
 }
@@ -668,28 +668,28 @@ fn evidence(agent_ref: Option<AgentRef>) -> AgentEvidence {
 }
 
 fn failure(class: Option<FailureClass>) -> TaskFailure {
-    TaskFailure::Runtime(match class {
+    TaskFailure::Brain(match class {
         Some(FailureClass::Quota { resets_at, scope }) => {
             return TaskFailure::Quota(Quota {
                 resets_at: resets_at.and_then(|at| UtcTimestamp::new(at).ok()),
                 scope: scope.map(|scope| match scope {
-                    byok_runtime::QuotaScope::Account => QuotaScope::Account,
-                    byok_runtime::QuotaScope::Model => QuotaScope::Model,
+                    byok_brain::QuotaScope::Account => QuotaScope::Account,
+                    byok_brain::QuotaScope::Model => QuotaScope::Model,
                 }),
             });
         }
-        Some(FailureClass::Auth) => RuntimeFailure::Auth,
-        Some(FailureClass::RateLimited) => RuntimeFailure::RateLimited,
-        Some(FailureClass::Billing) => RuntimeFailure::Billing,
-        Some(FailureClass::ModelUnavailable) => RuntimeFailure::ModelUnavailable,
-        Some(FailureClass::InputTooLarge) => RuntimeFailure::InputTooLarge,
-        Some(FailureClass::InvalidRequest) => RuntimeFailure::InvalidRequest,
-        Some(FailureClass::Overloaded) => RuntimeFailure::Overloaded,
-        Some(FailureClass::Provider) => RuntimeFailure::Provider,
-        Some(FailureClass::RuntimeExited) => RuntimeFailure::RuntimeExited,
-        Some(FailureClass::LimitReached) => RuntimeFailure::LimitReached,
-        Some(FailureClass::OutputSchema) => RuntimeFailure::OutputSchema,
-        Some(FailureClass::Unknown) | None => RuntimeFailure::Unknown,
+        Some(FailureClass::Auth) => BrainFailure::Auth,
+        Some(FailureClass::RateLimited) => BrainFailure::RateLimited,
+        Some(FailureClass::Billing) => BrainFailure::Billing,
+        Some(FailureClass::ModelUnavailable) => BrainFailure::ModelUnavailable,
+        Some(FailureClass::InputTooLarge) => BrainFailure::InputTooLarge,
+        Some(FailureClass::InvalidRequest) => BrainFailure::InvalidRequest,
+        Some(FailureClass::Overloaded) => BrainFailure::Overloaded,
+        Some(FailureClass::Provider) => BrainFailure::Provider,
+        Some(FailureClass::BrainExited) => BrainFailure::BrainExited,
+        Some(FailureClass::LimitReached) => BrainFailure::LimitReached,
+        Some(FailureClass::OutputSchema) => BrainFailure::OutputSchema,
+        Some(FailureClass::Unknown) | None => BrainFailure::Unknown,
     })
 }
 
@@ -708,7 +708,7 @@ fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
         cause,
         retryable,
     } = refusal;
-    let cause = cause.and_then(|cause| Checked::new(RuntimeUnavailable { cause, code: None }).ok());
+    let cause = cause.and_then(|cause| Checked::new(BrainUnavailable { cause, code: None }).ok());
     let decline = |code| {
         Checked::new(PlainDecline {
             reason: FailureReason::new(&reason),
@@ -716,7 +716,7 @@ fn decline(refusal: Refusal, agent_ref: Option<AgentRef>) -> Decline {
                 retryable: Some(retryable),
                 agent_ref: agent_ref.clone(),
                 code,
-                runtime_unavailable: cause.clone(),
+                brain_unavailable: cause.clone(),
                 admission: None,
             },
         })
@@ -1110,9 +1110,9 @@ impl Tasks {
             let agent_ref = payload.and_then(|payload| {
                 let agent = member(payload, "agentRef")?;
                 Some(AgentRef {
-                    agent_id: byok_wire::v9::common::AgentId::new(string(agent, "agentId")?)
+                    agent_id: byok_wire::v10::common::AgentId::new(string(agent, "agentId")?)
                         .ok()?,
-                    profile_revision: byok_wire::v9::common::AgentProfileRevision::new(string(
+                    profile_revision: byok_wire::v10::common::AgentProfileRevision::new(string(
                         agent,
                         "profileRevision",
                     )?)

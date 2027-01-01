@@ -324,27 +324,27 @@ fn taken(outcomes: [String; 2]) -> usize {
     }
 }
 
-/// Two runtimes of the device claim the task at once, each at another Host. The winner then says
+/// Two brains of the device claim the task at once, each at another Host. The winner then says
 /// two different things at once. Returns what the Hosts took.
 async fn execute(network: Arc<Network>, device: Arc<Device>, offer: Value) -> (String, String) {
     let task = offer["task_id"].as_str().unwrap();
     let agent = &offer["payload"]["agentRef"];
-    let runtimes = ["pi", "codex"];
+    let brains = ["pi", "codex"];
     let claim = |number: usize| {
-        let runtime = json!({ "id": runtimes[number] });
-        let payload = json!({ "deviceId": device.id, "agentRef": agent, "executor": runtime });
+        let brain = json!({ "id": brains[number] });
+        let payload = json!({ "deviceId": device.id, "agentRef": agent, "executor": brain });
         message(1 + number as u8, "task.claim", task, payload)
     };
     let (first, second) = tokio::join!(
         network.report(0, &device, claim(0)),
         network.report(1, &device, claim(1)),
     );
-    let runtime = json!({ "id": runtimes[taken([first, second])] });
+    let brain = json!({ "id": brains[taken([first, second])] });
     let summaries = ["one", "two"];
     let complete = |number: usize| {
         let payload = json!({
             "summary": summaries[number], "sessionRef": "session",
-            "agentRef": agent, "executor": runtime,
+            "agentRef": agent, "executor": brain,
         });
         message(3 + number as u8, "task.complete", task, payload)
     };

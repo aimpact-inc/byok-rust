@@ -1,22 +1,22 @@
 //! Joins what an offer asks for with what this device can run.
 
 use crate::blobs::{BlobError, Download};
+use crate::brains::Brains;
 use crate::executions::{Declined, Refusal, Work, prepared_tool_surface};
 use crate::gateway::{GatePermission, Grant, Permission};
 use crate::images::Images;
 use crate::preparations::{Preparations, check_prepared_target};
-use crate::runtimes::Runtimes;
 use crate::skills::{Skills, skill_missing};
 use crate::tasks::{Assignment, TaskOutbox};
 use crate::toolsets::{TaskTools, Toolsets, WhileTaskRuns, not_here};
 use crate::workspaces::{Admission, HomeUse, Place};
 use async_trait::async_trait;
+use byok_brain::{FileRoot, McpServer, Skill, ToolGate, pipe};
 use byok_kernel::AttemptId;
 use byok_kernel::device::Offer;
-use byok_runtime::{FileRoot, McpServer, Skill, ToolGate, pipe};
-use byok_wire::v9::common::{AgentRef, BlobRef, SkillId, ToolsetId};
-use byok_wire::v9::lifecycle::DeclineCode;
-use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, Instruction};
+use byok_wire::v10::common::{AgentRef, BlobRef, SkillId, ToolsetId};
+use byok_wire::v10::lifecycle::DeclineCode;
+use byok_wire::v10::offer::{ExecutionTarget, HarnessSelection, Instruction};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
@@ -29,7 +29,7 @@ const MOST_INSTRUCTION_BYTES: usize = pipe::MAX_FRAME;
 
 /// Takes every task that the device can do.
 pub struct TaskAdmission {
-    runtimes: Runtimes,
+    brains: Brains,
     env: BTreeMap<OsString, OsString>,
     host_approves: bool,
     blobs: Arc<dyn Download>,
@@ -42,18 +42,18 @@ pub struct TaskAdmission {
 
 impl TaskAdmission {
     /// `env` is the environment of every agent. With `host_approves` the Host decides about each
-    /// use of a tool, and a runtime that cannot wait for it takes no task, except for those of
-    /// [`Runtimes::with_own_rules`]. `outbox` is the one of the executions: what opens a sealed offer
+    /// use of a tool, and a brain that cannot wait for it takes no task, except for those of
+    /// [`Brains::with_own_rules`]. `outbox` is the one of the executions: what opens a sealed offer
     /// also seals the report.
     pub fn new(
-        runtimes: Runtimes,
+        brains: Brains,
         env: BTreeMap<OsString, OsString>,
         host_approves: bool,
         blobs: Arc<dyn Download>,
         outbox: Arc<TaskOutbox>,
     ) -> Self {
         Self {
-            runtimes,
+            brains,
             env,
             host_approves,
             blobs,
@@ -66,7 +66,7 @@ impl TaskAdmission {
     }
 
     /// Sets the [`ToolGate`] that checks product-path `byok_web_search` calls before any HTTP
-    /// request is sent. Useful when `host_approves` is `false` for CLI runtimes.
+    /// request is sent. Useful when `host_approves` is `false` for CLI brains.
     pub fn with_search_gate(mut self, gate: Arc<dyn ToolGate>) -> Self {
         self.search_gate = Some(gate);
         self
@@ -175,7 +175,7 @@ impl TaskAdmission {
 impl fmt::Debug for TaskAdmission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TaskAdmission")
-            .field("runtimes", &self.runtimes)
+            .field("brains", &self.brains)
             .field("host_approves", &self.host_approves)
             .finish_non_exhaustive()
     }
@@ -239,15 +239,15 @@ impl Admission for TaskAdmission {
             launch.read_only = coordinator;
             launch.images = false;
             launch.skills = projected_skills;
-            let (chosen_runtime, mut chosen_launch, chosen_provider, requested_model_id) =
+            let (chosen_brain, mut chosen_launch, chosen_provider, requested_model_id) =
                 match &target {
                     ExecutionTarget::Harness(harness) => match &harness.selection {
                         HarnessSelection::Byok { model_id, .. } => {
                             let Some(candidate) =
-                                self.runtimes.preparer_for(harness.harness_id.as_str())
+                                self.brains.preparer_for(harness.harness_id.as_str())
                             else {
                                 return Err(Declined::Unable(Refusal {
-                                    reason: "no runtime on this device supports prepared input"
+                                    reason: "no brain on this device supports prepared input"
                                         .into(),
                                     code: Some(DeclineCode::PreparationLaneUnconfigured),
                                     cause: None,
@@ -255,12 +255,11 @@ impl Admission for TaskAdmission {
                                 }));
                             };
                             launch.executable.clone_from(&candidate.executable);
-                            launch.without_asking = self
-                                .runtimes
-                                .consents(&launch, candidate.runtime.descriptor());
+                            launch.without_asking =
+                                self.brains.consents(&launch, candidate.brain.descriptor());
                             launch.effort = harness.effort.as_ref().map(|e| e.as_str().to_owned());
                             (
-                                candidate.runtime.clone(),
+                                candidate.brain.clone(),
                                 launch,
                                 None,
                                 model_id.as_ref().map(|m| m.as_str().to_owned()),
@@ -268,21 +267,20 @@ impl Admission for TaskAdmission {
                         }
                         HarnessSelection::ByokProfile { .. } => {
                             let chosen = self
-                                .runtimes
+                                .brains
                                 .choose(&target, launch, self.host_approves)
                                 .await
                                 .map_err(Declined::Unable)?;
-                            if !chosen.runtime.descriptor().prepare_input {
+                            if !chosen.brain.descriptor().prepare_input {
                                 return Err(Declined::Unable(Refusal {
-                                    reason: "selected runtime does not support prepared input"
-                                        .into(),
+                                    reason: "selected brain does not support prepared input".into(),
                                     code: Some(DeclineCode::PreparationLaneUnconfigured),
                                     cause: None,
                                     retryable: false,
                                 }));
                             }
                             let provider = chosen.launch.provider.clone();
-                            (chosen.runtime, chosen.launch, provider, None)
+                            (chosen.brain, chosen.launch, provider, None)
                         }
                         HarnessSelection::DeviceDefault {}
                         | HarnessSelection::AdapterModel { .. }
@@ -339,11 +337,11 @@ impl Admission for TaskAdmission {
             chosen_launch.instructions = Some(pinned.system_prompt);
             chosen_launch.provider = Some(pinned.provider);
             chosen_launch.prepared = Some(pinned.launch);
-            let runtime = match brief
-                .bind(&offer.attempt, chosen_runtime, &chosen_launch)
+            let brain = match brief
+                .bind(&offer.attempt, chosen_brain, &chosen_launch)
                 .await
             {
-                Ok(runtime) => runtime,
+                Ok(brain) => brain,
                 Err(declined) => {
                     if let Some(tools) = tools {
                         tools.close().await;
@@ -352,10 +350,10 @@ impl Admission for TaskAdmission {
                 }
             };
             return Ok(Work {
-                runtime,
+                brain,
                 prompt: pinned.prompt,
                 host_approves: self.host_approves,
-                // Only a runtime with a gate prepares input.
+                // Only a brain with a gate prepares input.
                 own_rules: false,
                 time_limit,
                 images: None,
@@ -380,13 +378,13 @@ impl Admission for TaskAdmission {
                 url: String::new(),
             });
         }
-        let chosen = self.runtimes.choose(&target, launch, self.host_approves);
+        let chosen = self.brains.choose(&target, launch, self.host_approves);
         let mut chosen = chosen.await.map_err(Declined::Unable)?;
         chosen.launch.mcp_servers.clear();
         // A scope needs somebody who decides about the commands, because it does not hold for them.
         if let Some(home) = &place.reads
             && self.host_approves
-            && chosen.runtime.descriptor().file_scope
+            && chosen.brain.descriptor().file_scope
         {
             chosen.launch.file_scope = Some(vec![
                 FileRoot {
@@ -416,12 +414,12 @@ impl Admission for TaskAdmission {
             None => Arc::new(WhileTaskRuns(grant)),
         };
         let search = self
-            .runtimes
-            .search_tool(chosen.runtime.descriptor(), true, Some(permission))
+            .brains
+            .search_tool(chosen.brain.descriptor(), true, Some(permission))
             .await
             .map_err(Declined::Unable)?;
-        let runtime = brief
-            .bind(&offer.attempt, chosen.runtime, &chosen.launch)
+        let brain = brief
+            .bind(&offer.attempt, chosen.brain, &chosen.launch)
             .await?;
         let mut tools = self
             .tools(&toolsets, &offer.attempt, &agent, &place.home)
@@ -436,7 +434,7 @@ impl Admission for TaskAdmission {
             ));
         }
         Ok(Work {
-            runtime,
+            brain,
             prompt,
             host_approves: self.host_approves,
             own_rules: chosen.own_rules,

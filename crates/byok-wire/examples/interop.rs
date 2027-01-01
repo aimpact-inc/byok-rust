@@ -1,4 +1,4 @@
-//! The Rust side of the check that wire v9 is read in both directions. `interop/` drives it: one
+//! The Rust side of the check that wire v10 is read in both directions. `interop/` drives it: one
 //! JSON request per line on stdin, one JSON answer per line on stdout.
 //!
 //! An answer is `{"ok": …}`, or `{"err": "<type>::<variant>"}` when the crate refuses the input.
@@ -34,11 +34,11 @@ use byok_wire::sealed::{
     Binding, IdentityValue, Opener, ScopeEpoch, ScopeKey, ScopeKeyPackage, SealedContent,
     SealedDirection, Sealer, Target,
 };
-use byok_wire::v9::common::{ContentHash, NonEmpty, Uuid};
-use byok_wire::v9::json::Json;
-use byok_wire::v9::lifecycle::{SealedSteer, Steer};
-use byok_wire::v9::sealed::{SealedCategory, SealedChainHead, SealedInput};
-use byok_wire::v9::{Envelope, Header, Payload, Positive};
+use byok_wire::v10::common::{ContentHash, NonEmpty, Uuid};
+use byok_wire::v10::json::Json;
+use byok_wire::v10::lifecycle::{SealedSteer, Steer};
+use byok_wire::v10::sealed::{SealedCategory, SealedChainHead, SealedInput};
+use byok_wire::v10::{Envelope, Header, Payload, Positive};
 use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};

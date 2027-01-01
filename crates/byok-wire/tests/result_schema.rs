@@ -3,9 +3,9 @@
 
 #![allow(clippy::unwrap_used)]
 
-use byok_wire::v9::common::TerminalContract;
-use byok_wire::v9::json::Json;
-use byok_wire::v9::{Mismatch, ResultContract, ResultSchema, UnknownContract};
+use byok_wire::v10::common::TerminalContract;
+use byok_wire::v10::json::Json;
+use byok_wire::v10::{Mismatch, ResultContract, ResultSchema, UnknownContract};
 
 fn contract(name: &str, schema: &str) -> Result<ResultContract, UnknownContract> {
     let schema = ResultSchema::new(Json::parse(schema).unwrap()).unwrap();

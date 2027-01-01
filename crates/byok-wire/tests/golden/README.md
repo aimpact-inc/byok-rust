@@ -1,42 +1,38 @@
-# Golden fixtures of wire v9
+# Golden fixtures of wire v10
 
-Copied unchanged from `packages/protocol/src/__tests__/golden/` in
-[aimpact-inc/byok-sdk](https://github.com/aimpact-inc/byok-sdk) at commit `52a63fe122cba3e11187dca0d50c2d8989724ec9` (Apache-2.0).
-The TypeScript SDK is the authority. Replace the files as a whole; never edit a line.
+Copied unchanged from `packages/wire/src/__tests__/golden/` at the [TypeScript checkout](https://github.com/aimpact-inc/byok-sdk/tree/311872f7b1b5a32078a0964d7d309d7c2b0a3e01) used by `interop/stage.sh`. Opaque task IDs remain unchanged because sealed content binds them. Replace files as a whole.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
-| `v9.envelopes.ndjson` | `9290fe0bed3c0793514fa3a83debed14bd7c637a126e2c04c1e2889b18829439` | `golden_v9.rs` |
-| `v9.http.ndjson` | `7befec0b1796afa305383465b2b7d86b61614f2538bb861905c67aaea67595fa` | `payloads.rs` |
-| `wire-v9.schema.json` | `d76b248b6f4f4bf25209fd36dc02b9fd7b521df336896f307daad7d132148298` | M1, not read yet |
+| `v10.envelopes.ndjson` | `86bbefaac4b27bdd182bff821c91fa440d450b0ae8a4d4ae22f127818f171eed` | `golden_v10.rs` |
+| `v10.http.ndjson` | `f55e3f7275aa45552dcaae5a18d9c54ca56760da07a760befb0a42e3c4c6df19` | `payloads.rs` |
+| `wire-v10.schema.json` | `e55a871496516a7d488ae2a79b5691b76afdd3de8849be94af17ee4060f14bb4` | M1, not read yet |
 
 ## Payloads and HTTP bodies
 
-`generate-payloads.ts` writes these files from the TypeScript decoder at the same commit, with zod 4.6.7 and Bun 1.5.0.
+`generate-payloads.ts` writes the output and case files from the TypeScript decoder at the same commit, with zod 4.6.7 and Bun 1.5.0.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
-| `v9.outputs.ndjson` | `5c0e13d298438e95707c57ee96d39526a36a7724855d3980473d6b2951f64e0a` | `payloads.rs` |
-| `v9.http-outputs.ndjson` | `f6deae5f9103dc48401d4766fe207cacacf01d5cb15f78276339e5182631a02d` | `payloads.rs` |
-| `v9.cases.ndjson` | `d241645ac5c38ed03d9e23d64eb14f0af98cd7f78dcdeb9207def2800aab8a6c` | `payloads.rs` |
+| `v10.outputs.ndjson` | `2e36f8abb1e9e939177abe8765bc0ee7ac1ad84356b8c5ad585d7f7af2272632` | `payloads.rs` |
+| `v10.http-outputs.ndjson` | `7ff235323241d9213e3592e54f4238391067111e5b70519ff6b9051dabe1a268` | `payloads.rs` |
+| `v10.cases.ndjson` | `8f5504d0dfaeac996f4ad7419cc832b3e81925bdbc6c37df9f42586fe0b8e276` | `payloads.rs` |
 
-- `v9.outputs.ndjson` has the payload that the TypeScript codec writes for each active golden envelope. `v9.envelopes.ndjson` has 772 lines: 210 carry retired version 1 sealed members (kept as release evidence, refused on `sealed.v`) and 562 are active, of which 233 are `unchanged` and 329 have the same values in schema key order.
-- `v9.http-outputs.ndjson` has the same for each golden HTTP body. Of 119 lines, 103 are `unchanged` and 16 are in schema key order.
-- `v9.cases.ndjson` has valid payloads and bodies, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
+- `v10.outputs.ndjson` has the payload from the v10 TypeScript codec for each active golden envelope. `v10.envelopes.ndjson` has 775 lines: 210 carry retired version 1 sealed members (kept as release evidence, refused on `sealed.v`) and 565 are active, of which 235 are `unchanged` and 330 have the same values in schema key order.
+- `v10.http-outputs.ndjson` has the same for each golden HTTP body. Of 120 lines, 104 are `unchanged` and 16 are in schema key order.
+- `v10.cases.ndjson` has valid payloads and bodies, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
 
 Two more inputs that TypeScript takes and this crate refuses have no row in the file:
 
 - A `MessagesSendRequest` in which one entry has a lone surrogate in a key is refused as a whole batch, not as that one entry.
-- The frame is stricter: `"seq":1.0`, `"seq":-0` and `"v":9.0` are refused, and so is a top-level frame field that appears twice.
+- The frame is stricter: `"seq":1.0`, `"seq":-0` and `"v":10.0` are refused, and so is a top-level frame field that appears twice.
 
 An envelope inside `EventsPollResponse` or `MessagesSendRequest` is not rewritten: it keeps the received bytes. TypeScript writes such an entry from its parsed value, and in `MessagesSendRequest` it puts `v` and `id` first and drops a `__proto__` member. The bytes differ only when the sender did not write them that way.
 
-To replace these files, export the TypeScript sources, link their packages, and run the script:
+To replace these files, install the pinned TypeScript checkout with Bun 1.5.0, copy the three source files above, and run:
 
 ```bash
-git -C <byok-sdk> archive 52a63fe12 packages/protocol | tar x -C <export>
-ln -s <byok-sdk>/packages/protocol/node_modules <export>/packages/protocol/node_modules
-bun crates/byok-wire/tests/golden/generate-payloads.ts <export>
+bun crates/byok-wire/tests/golden/generate-payloads.ts <byok-sdk-checkout>
 ```
 
 # Golden fixtures of the signed bytes

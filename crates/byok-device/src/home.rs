@@ -18,11 +18,11 @@ mod tenants;
 use crate::memory::{self, AgentMemory, Fingerprint, MemoryAccess, MemoryBackupStore, MemoryIndex};
 use crate::restart::{Restart, RestartNeeded};
 use crate::worker::Workers;
+use byok_brain::StillRunning;
 use byok_platform::directory::{Directory, DirectoryId, DirectoryLock, FileVersion};
 use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::StillRunning;
-use byok_wire::v9::common::AgentId;
-use byok_wire::v9::terminal::MemoryChange;
+use byok_wire::v10::common::AgentId;
+use byok_wire::v10::terminal::MemoryChange;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, TryLockError};
 use std::io;
@@ -540,7 +540,7 @@ impl Changes {
 pub struct HomeLease(Option<Held>);
 
 impl HomeLease {
-    /// Where the runtimes keep what the next session of the agent needs. `None` after a release.
+    /// Where the brains keep what the next session of the agent needs. `None` after a release.
     pub(crate) fn state(&self) -> Option<io::Result<PathBuf>> {
         let held = self.0.as_ref()?;
         let name = Path::new(STATE).join(held.agent.as_str());

@@ -24,14 +24,14 @@ use byok_host::runs::{Added, ApprovalEvent, Followed, Follower, Home};
 use byok_kernel::{AttemptId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{Place as Index, RowChange, RowCheck, RunStore};
-use byok_wire::v9::common::{AgentProfileRevision, RuntimeUnavailableCause, SkillId, ToolsetId};
-use byok_wire::v9::lifecycle::{Decline, DeclineCode, DeclineDetails};
-use byok_wire::v9::offer::{AgentMemory, EgressPolicy, ExecutionTarget, Offer};
-use byok_wire::v9::terminal::{
-    AgentEvidence, Cancelled, Complete, Fail, InferenceUsage, MemoryChange, RuntimeFailure,
+use byok_wire::v10::common::{AgentProfileRevision, BrainUnavailableCause, SkillId, ToolsetId};
+use byok_wire::v10::lifecycle::{Decline, DeclineCode, DeclineDetails};
+use byok_wire::v10::offer::{AgentMemory, EgressPolicy, ExecutionTarget, Offer};
+use byok_wire::v10::terminal::{
+    AgentEvidence, BrainFailure, Cancelled, Complete, Fail, InferenceUsage, MemoryChange,
     TaskFailure,
 };
-use byok_wire::v9::{MessageType, Payload, UniqueList};
+use byok_wire::v10::{MessageType, Payload, UniqueList};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -737,7 +737,7 @@ fn failed(failure: Option<&TaskFailure>, reason: Option<String>) -> Failure {
                 scope: quota.scope.map(|scope| scope.as_str().into()),
             });
         }
-        Some(TaskFailure::Runtime(class)) => class.as_str(),
+        Some(TaskFailure::Brain(class)) => class.as_str(),
         Some(TaskFailure::MemoryStart(class)) => class.as_str(),
         Some(TaskFailure::Unrecognized(failure)) => failure.class().as_str(),
         None => "unknown",
@@ -769,11 +769,11 @@ async fn is_outdated(ended: &Ended<'_>) -> Result<bool, StoreError> {
 /// The device cannot go on with the session of the run. It has no name of its own for an agent that
 /// does not open an old session: that looks like an agent that does not start at all.
 fn lost_session(ended: &Ended<'_>, details: &DeclineDetails) -> bool {
-    let cause = details.runtime_unavailable.as_ref().map(|it| &it.cause);
+    let cause = details.brain_unavailable.as_ref().map(|it| &it.cause);
     let is_lost = match &details.code {
         Some(DeclineCode::ReaderSessionUnavailable) => true,
-        Some(DeclineCode::RuntimeUnavailable) => {
-            matches!(cause, Some(RuntimeUnavailableCause::ProbeFailed))
+        Some(DeclineCode::BrainUnavailable) => {
+            matches!(cause, Some(BrainUnavailableCause::ProbeFailed))
         }
         // It has another introduction of the Bot than the session, or no such session.
         None => details.retryable == Some(false),
@@ -792,7 +792,7 @@ pub(super) fn may_have_broken(thread: &Thread) -> bool {
     else {
         return false;
     };
-    let unclear = [RuntimeFailure::Unknown, RuntimeFailure::RuntimeExited];
+    let unclear = [BrainFailure::Unknown, BrainFailure::BrainExited];
     unclear.iter().any(|it| it.as_str() == class)
 }
 

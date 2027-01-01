@@ -7,8 +7,8 @@
 use super::{At, Given, Input};
 use crate::gateway::{Definition, Grant, GrantHolder, Listed, Permission, Tools};
 use async_trait::async_trait;
+use byok_brain::ToolCall;
 use byok_kernel::MessageId;
-use byok_runtime::ToolCall;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::{Mutex, oneshot};

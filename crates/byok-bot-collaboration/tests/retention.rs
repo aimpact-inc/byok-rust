@@ -99,7 +99,7 @@ async fn work(bots: &Bots) {
         owner: PersonId::new("owner").unwrap(),
         setup: Setup {
             provider: "provider".into(),
-            runtime: "codex".into(),
+            brain: "codex".into(),
             account: Account::Default,
             opening: "opening".into(),
             can_resume: true,

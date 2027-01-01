@@ -19,8 +19,14 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Session, SessionRef,
+    StillRunning, ToolCall, ToolGate, TurnEnd, UserInput, Verdict,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{BlobError, Download};
+use byok_device::brains::{Brains, Candidate, Scan};
 use byok_device::connection::{Introduction, Speaker};
 use byok_device::executions::{Executions, NoTurn, Outbox, Outgoing, Turn, Unsealable};
 use byok_device::gateway::{
@@ -34,21 +40,15 @@ use byok_device::identity::Secrets;
 use byok_device::mailbox::Connection;
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::tasks::TaskOutbox;
 use byok_device::toolsets::{BadToolset, RemoteToolset, Toolsets};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_kernel::device::{Execution, Message, Offer};
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, UserInput, Verdict,
-};
 use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
-use byok_wire::v9::common::{BlobRef, ClientVersion, ToolsetId};
-use byok_wire::v9::http::HomeProjectionCompletion;
+use byok_wire::v10::common::{BlobRef, ClientVersion, ToolsetId};
+use byok_wire::v10::http::HomeProjectionCompletion;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, LOCATION, WWW_AUTHENTICATE};
@@ -1654,7 +1654,7 @@ impl Outbox for RecordingOutbox {
 }
 
 #[derive(Debug)]
-struct InspectingRuntime {
+struct InspectingBrain {
     descriptor: Descriptor,
     session_ref: String,
     mutate_on_first_call: Option<Arc<Mutex<MockState>>>,
@@ -1663,20 +1663,20 @@ struct InspectingRuntime {
 #[derive(Debug)]
 struct InspectingControl {
     session_ref: String,
-    servers: Vec<byok_runtime::McpServer>,
+    servers: Vec<byok_brain::McpServer>,
     mutate_on_first_call: Option<Arc<Mutex<MockState>>>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
 }
 
 #[async_trait]
-impl Runtime for InspectingRuntime {
+impl Brain for InspectingBrain {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
 
     async fn probe(&self, _: Launch) -> Result<Found, OpenError> {
         Ok(Found {
-            executable: "/test-runtime".into(),
+            executable: "/test-brain".into(),
             version: None,
         })
     }
@@ -1885,7 +1885,7 @@ fn offer_json(task_id: &str, mode: &str, coordinator: bool, instruction: &str) -
         payload["coordinator"] = json!(true);
     }
     let envelope = json!({
-        "v": 9,
+        "v": 10,
         "id": "00000000-0000-4000-8000-000000000001",
         "ts": "2026-01-01T00:00:00Z",
         "type": "task.offer",
@@ -1982,15 +1982,15 @@ async fn execution_remote_toolset_i12_immutability_resume_drift_and_coordinator_
     let task_outbox = Arc::new(TaskOutbox::new(post, speaker, None, profiles));
     let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
 
-    let runtimes = Runtimes::new(
+    let brains = Brains::new(
         vec![Candidate {
-            runtime: Arc::new(InspectingRuntime {
+            brain: Arc::new(InspectingBrain {
                 descriptor: Descriptor {
                     id: Executor::new("pi").unwrap(),
                     mcp_servers: true,
                     resume: true,
                     read_only: true,
-                    ..ScriptedRuntime::plain().descriptor().clone()
+                    ..ScriptedBrain::plain().descriptor().clone()
                 },
                 session_ref: "sess-remote-i12".into(),
                 mutate_on_first_call: Some(mock.state.clone()),
@@ -2001,7 +2001,7 @@ async fn execution_remote_toolset_i12_immutability_resume_drift_and_coordinator_
     );
 
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         false,
         Arc::new(NoBlobs),
@@ -2172,14 +2172,14 @@ async fn remote_toolset_enforces_optional_tool_gate_before_prompting_approver() 
     let task_outbox = Arc::new(TaskOutbox::new(post, speaker, None, profiles));
     let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
 
-    let runtimes = Runtimes::new(
+    let brains = Brains::new(
         vec![Candidate {
-            runtime: Arc::new(InspectingRuntime {
+            brain: Arc::new(InspectingBrain {
                 descriptor: Descriptor {
                     id: Executor::new("pi").unwrap(),
                     mcp_servers: true,
                     resume: true,
-                    ..ScriptedRuntime::plain().descriptor().clone()
+                    ..ScriptedBrain::plain().descriptor().clone()
                 },
                 session_ref: "sess-gated".into(),
                 mutate_on_first_call: None,
@@ -2190,7 +2190,7 @@ async fn remote_toolset_enforces_optional_tool_gate_before_prompting_approver() 
     );
 
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         false,
         Arc::new(NoBlobs),
@@ -2381,14 +2381,14 @@ async fn disconnect_cancels_pending_approval_and_tool_gate() {
         let task_outbox = Arc::new(TaskOutbox::new(post, speaker, None, profiles));
         let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
 
-        let runtimes = Runtimes::new(
+        let brains = Brains::new(
             vec![Candidate {
-                runtime: Arc::new(InspectingRuntime {
+                brain: Arc::new(InspectingBrain {
                     descriptor: Descriptor {
                         id: Executor::new("pi").unwrap(),
                         mcp_servers: true,
                         resume: true,
-                        ..ScriptedRuntime::plain().descriptor().clone()
+                        ..ScriptedBrain::plain().descriptor().clone()
                     },
                     session_ref: "sess-gate-disc".into(),
                     mutate_on_first_call: None,
@@ -2399,7 +2399,7 @@ async fn disconnect_cancels_pending_approval_and_tool_gate() {
         );
 
         let admission = TaskAdmission::new(
-            runtimes,
+            brains,
             BTreeMap::new(),
             false,
             Arc::new(NoBlobs),
@@ -2828,14 +2828,14 @@ async fn null_annotations_read_only_and_http_404_session_expiry_and_rename_guard
     let profiles = Arc::new(Profiles::new(Arc::new(profile_store), Arc::new(NoReceipts)));
     let task_outbox = Arc::new(TaskOutbox::new(post, speaker, None, profiles));
     let journal = Arc::new(SqliteJournal::open(&dev_root.join("journal")).unwrap());
-    let runtimes = Runtimes::new(
+    let brains = Brains::new(
         vec![Candidate {
-            runtime: Arc::new(InspectingRuntime {
+            brain: Arc::new(InspectingBrain {
                 descriptor: Descriptor {
                     id: Executor::new("pi").unwrap(),
                     mcp_servers: true,
                     resume: true,
-                    ..ScriptedRuntime::plain().descriptor().clone()
+                    ..ScriptedBrain::plain().descriptor().clone()
                 },
                 session_ref: "sess-rename".into(),
                 mutate_on_first_call: None,
@@ -2845,7 +2845,7 @@ async fn null_annotations_read_only_and_http_404_session_expiry_and_rename_guard
         providers,
     );
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         false,
         Arc::new(NoBlobs),

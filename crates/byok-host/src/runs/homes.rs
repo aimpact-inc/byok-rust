@@ -9,12 +9,14 @@ use crate::http::secret::{content_hash, uuid_of};
 use byok_kernel::{AgentId, InstallationId, TenantId};
 use byok_store::runs::{Place, RowChange, RowCheck, RunStore, tell, write_rows};
 use byok_store::{StoreError, Versioned};
-use byok_wire::v9::PayloadError;
-use byok_wire::v9::agent::{HomeProjectionPush, OpaqueJson};
-use byok_wire::v9::common::{self, AgentRef, ContentHash, HomeAgentRef, HomeProfileRevision, Uuid};
-use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
-use byok_wire::v9::json::Json;
-use byok_wire::v9::terminal::HomeProjection;
+use byok_wire::v10::PayloadError;
+use byok_wire::v10::agent::{HomeProjectionPush, OpaqueJson};
+use byok_wire::v10::common::{
+    self, AgentRef, ContentHash, HomeAgentRef, HomeProfileRevision, Uuid,
+};
+use byok_wire::v10::http::{HomeProjectionCompletion, HomeProjectionOutcome};
+use byok_wire::v10::json::Json;
+use byok_wire::v10::terminal::HomeProjection;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -65,7 +67,7 @@ enum Taken {
 const CAPABILITY: &str = "agent-home-projection";
 /// One row for each installation, see [`Greeting`].
 const GREETINGS: &str = "agent-home-devices";
-const PREPARATION_CAPABILITY: &str = "agent-input-preparation-v9";
+const PREPARATION_CAPABILITY: &str = "agent-input-preparation-v10";
 
 /// What the last hello of an installation said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

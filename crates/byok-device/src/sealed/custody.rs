@@ -14,9 +14,9 @@ use byok_wire::member::http::{ClientRelay, PAIRING_MS, Registration};
 use byok_wire::member::{
     AnchorError, ChainError, MemberBundle, MemberChain, MemberKeys, PairingVerification,
 };
-use byok_wire::v9::Positive;
-use byok_wire::v9::common::{ContentHash, NonEmpty};
-use byok_wire::v9::sealed::SealedChainHead;
+use byok_wire::v10::Positive;
+use byok_wire::v10::common::{ContentHash, NonEmpty};
+use byok_wire::v10::sealed::SealedChainHead;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::panic::resume_unwind;

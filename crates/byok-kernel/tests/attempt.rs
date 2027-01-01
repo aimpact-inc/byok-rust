@@ -35,7 +35,7 @@ fn reports() -> Vec<Report> {
         result("sha256:a"),
         result("sha256:b"),
         Report::Failed {
-            reason: "runtime".into(),
+            reason: "brain".into(),
             retryable: true,
         },
         Report::Declined {

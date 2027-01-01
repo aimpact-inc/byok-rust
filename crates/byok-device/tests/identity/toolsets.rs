@@ -4,8 +4,14 @@ use crate::connection::{outbox, paired, transport};
 use crate::device::{Device, Nothing};
 use crate::host::{Host, PRODUCT, SERVICE, TENANT};
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Session, SessionRef,
+    StillRunning, ToolCall, ToolGate, TurnEnd, UserInput, Verdict,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::assertions::{Assertions, LIFETIME};
+use byok_device::brains::{Brains, Candidate, Scan};
 use byok_device::connection::Introduction;
 use byok_device::executions::{
     Declined, Executions, NoTurn, Outbox, Outgoing, Refusal, Turn, Unsealable,
@@ -14,7 +20,6 @@ use byok_device::gateway::{Definition, Listed, Tools as _};
 use byok_device::home::{DeviceRoot, Homes};
 use byok_device::identity::Identity;
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::search::{
     BYOK_WEB_SEARCH_TOOL, ProviderKey, Search, SearchCapability, SearchFallback, SearchRoute,
     SearchToolBackend, SearchToolProvider, SearchToolTarget, SlotChange, WebSearch,
@@ -23,14 +28,9 @@ use byok_device::toolsets::{BadToolset, TaskTools, Toolset, Toolsets};
 use byok_device::workspaces::{Admission as _, AgentWorkspaces, Place};
 use byok_kernel::device::{self, Execution, Message, Offer, Report};
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, UserInput, Verdict,
-};
 use byok_store::{SqliteJournal, SqliteProfileStore};
 use byok_wire::proof::{DeviceKeyRow, Envelope, ExpectedBinding, TaskAssertionClaims};
-use byok_wire::v9::common::ToolsetId;
+use byok_wire::v10::common::ToolsetId;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -76,7 +76,7 @@ struct Playing {
 }
 
 #[async_trait]
-impl Runtime for Agent {
+impl Brain for Agent {
     fn descriptor(&self) -> &Descriptor {
         &self.0
     }
@@ -219,7 +219,7 @@ impl Stage {
         let root = DeviceRoot::open(&root).unwrap();
         let providers = Providers::open(&root, Box::new(Nothing)).unwrap();
         let agent = |id: &str, mcp_servers, native_search| Candidate {
-            runtime: Arc::new(Agent(Descriptor {
+            brain: Arc::new(Agent(Descriptor {
                 id: Executor::new(id).unwrap(),
                 mcp_servers,
                 resume: true,
@@ -228,7 +228,7 @@ impl Stage {
                     native_search,
                     ..SearchCapability::default()
                 }),
-                ..ScriptedRuntime::plain().descriptor().clone()
+                ..ScriptedBrain::plain().descriptor().clone()
             })),
             executable: None,
         };
@@ -237,7 +237,7 @@ impl Stage {
             agent("able", true, false),
             agent("searches", true, true),
         ];
-        let mut runtimes = Runtimes::new(candidates, Arc::new(providers));
+        let mut brains = Brains::new(candidates, Arc::new(providers));
         if let Some(route) = route {
             let search = Search::open(&root, Box::new(device.secrets())).unwrap();
             let policy = WebSearch {
@@ -246,7 +246,7 @@ impl Stage {
             };
             let key = SlotChange::Set(vec![ProviderKey::new("search-key".into())]);
             search.put(policy, [("key".into(), key)].into()).unwrap();
-            runtimes = runtimes.with_search(Arc::new(search));
+            brains = brains.with_search(Arc::new(search));
         }
         let transport = transport(&identity);
         let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
@@ -254,7 +254,7 @@ impl Stage {
         let assertions = Assertions::new(identity.clone(), [AUDIENCE.to_owned()]).unwrap();
         let toolsets = Toolsets::new(assertions, vec![toolset(TOOLSET, "orders")]).unwrap();
         let admission = TaskAdmission::new(
-            runtimes,
+            brains,
             BTreeMap::new(),
             false,
             Arc::new(transport.blobs()),
@@ -284,7 +284,7 @@ impl Stage {
             .await;
         match work {
             Ok(work) => {
-                assert_eq!(work.runtime.descriptor().id.as_str(), "able");
+                assert_eq!(work.brain.descriptor().id.as_str(), "able");
                 assert!(work.launch.mcp_servers.is_empty());
                 Ok(work.tools.unwrap())
             }
@@ -368,7 +368,7 @@ async fn search_service() -> String {
 
 fn content(task: &str, session: &str, toolsets: &[&str], target: &Value) -> String {
     let mut content = json!({
-        "v": 9,
+        "v": 10,
         "id": "00000000-0000-4000-8000-000000000001",
         "ts": "2026-01-01T00:00:00Z",
         "type": "task.offer",
@@ -687,9 +687,9 @@ async fn search_gate_blocks_denied_calls_when_host_does_not_approve() {
         let root = directory.path().canonicalize().unwrap().join("root");
         let root = DeviceRoot::open(&root).unwrap();
         let providers = Providers::open(&root, Box::new(Nothing)).unwrap();
-        let runtimes = Runtimes::new(
+        let brains = Brains::new(
             vec![Candidate {
-                runtime: Arc::new(GatedAgent {
+                brain: Arc::new(GatedAgent {
                     descriptor: Descriptor {
                         id: Executor::new("searches").unwrap(),
                         mcp_servers: true,
@@ -699,7 +699,7 @@ async fn search_gate_blocks_denied_calls_when_host_does_not_approve() {
                             native_search: true,
                             ..SearchCapability::default()
                         }),
-                        ..ScriptedRuntime::plain().descriptor().clone()
+                        ..ScriptedBrain::plain().descriptor().clone()
                     },
                     calls: 1,
                 }),
@@ -721,12 +721,12 @@ async fn search_gate_blocks_denied_calls_when_host_does_not_approve() {
                 .into(),
             )
             .unwrap();
-        let runtimes = runtimes.with_search(Arc::new(search));
+        let brains = brains.with_search(Arc::new(search));
         let transport = transport(&identity);
         let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
         let profiles = Arc::new(transport.profiles(Arc::new(store)));
         let admission = TaskAdmission::new(
-            runtimes,
+            brains,
             BTreeMap::new(),
             false,
             Arc::new(transport.blobs()),
@@ -799,7 +799,7 @@ struct GatedPlaying {
 }
 
 #[async_trait]
-impl Runtime for GatedAgent {
+impl Brain for GatedAgent {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -837,17 +837,14 @@ impl Control for GatedPlaying {
         let calls = self.calls;
         tokio::spawn(async move {
             if let Some(gate) = gate {
-                // Runtime gate exempts the gateway-gated product search tool so Host is asked once.
-                let runtime_verdict = gate
+                // Brain gate exempts the gateway-gated product search tool so Host is asked once.
+                let brain_verdict = gate
                     .authorize(&ToolCall {
                         name: "mcp__byokwebsearch__byok_web_search".into(),
                         arguments: r#"{"query":"rust"}"#.into(),
                     })
                     .await;
-                assert!(
-                    matches!(runtime_verdict, Verdict::Allow),
-                    "{runtime_verdict:?}"
-                );
+                assert!(matches!(brain_verdict, Verdict::Allow), "{brain_verdict:?}");
             }
             // Listing tools under ToolGate stays unchanged and triggers neither approval nor HTTP.
             let list_body =
@@ -963,7 +960,7 @@ impl Outbox for GatePost {
 #[tokio::test]
 async fn host_approves_gates_product_search_once_at_the_gateway() {
     product_search_is_asked_once(false).await;
-    // The runtime follows the rules of its user and has no gate.
+    // The brain follows the rules of its user and has no gate.
     product_search_is_asked_once(true).await;
 }
 
@@ -975,16 +972,16 @@ async fn product_search_is_asked_once(own_rules: bool) {
     let root = directory.path().canonicalize().unwrap().join("root");
     let root = DeviceRoot::open(&root).unwrap();
     let providers = Providers::open(&root, Box::new(Nothing)).unwrap();
-    let runtimes = Runtimes::new(
+    let brains = Brains::new(
         vec![Candidate {
-            runtime: Arc::new(GatedAgent {
+            brain: Arc::new(GatedAgent {
                 descriptor: Descriptor {
                     id: Executor::new("able").unwrap(),
                     mcp_servers: true,
                     tool_gate: !own_rules,
                     resume: true,
                     read_only: true,
-                    ..ScriptedRuntime::plain().descriptor().clone()
+                    ..ScriptedBrain::plain().descriptor().clone()
                 },
                 calls: 2,
             }),
@@ -1006,15 +1003,15 @@ async fn product_search_is_asked_once(own_rules: bool) {
             .into(),
         )
         .unwrap();
-    let mut runtimes = runtimes.with_search(Arc::new(search));
+    let mut brains = brains.with_search(Arc::new(search));
     if own_rules {
-        runtimes = runtimes.with_own_rules([Executor::new("able").unwrap()].into());
+        brains = brains.with_own_rules([Executor::new("able").unwrap()].into());
     }
     let transport = transport(&identity);
     let store = SqliteProfileStore::open(&directory.path().join("profiles")).unwrap();
     let profiles = Arc::new(transport.profiles(Arc::new(store)));
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         true,
         Arc::new(transport.blobs()),

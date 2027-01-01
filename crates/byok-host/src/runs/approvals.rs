@@ -11,8 +11,8 @@ use byok_kernel::run::Change;
 use byok_kernel::{ApprovalId, AttemptId, IdError, RunId, TenantId};
 use byok_store::runs::{RowChange, RowCheck, RunStore, tell_with, write_rows};
 use byok_store::{Applied, StoreError, Versioned};
-use byok_wire::v9::lifecycle::AwaitApproval;
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v10::lifecycle::AwaitApproval;
+use byok_wire::v10::{MessageType, Payload};
 use serde::{Deserialize, Serialize};
 
 pub use byok_kernel::approval::Verdict as ApprovalVerdict;
@@ -27,7 +27,7 @@ const MAX_VERDICTS: usize = 128;
 pub struct PendingApproval {
     pub attempt: AttemptId,
     pub approval_id: ApprovalId,
-    /// Raw wire v9 request. A sealed request stays opaque to the Host.
+    /// Raw wire v10 request. A sealed request stays opaque to the Host.
     pub request: AwaitApproval,
     pub asked_at: u64,
 }

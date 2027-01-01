@@ -4,7 +4,7 @@ use super::answer::{Answer, Stop, internal, json, read, refuse, unauthorized};
 use super::{App, Failure, Owner, SMALL_BODY, secret};
 use byok_kernel::InstallationId;
 use byok_store::devices::PairingCode;
-use byok_wire::v9::http::TenantId as WireTenantId;
+use byok_wire::v10::http::TenantId as WireTenantId;
 use http::request::Parts;
 use http::{Response, StatusCode};
 use serde::Deserialize;

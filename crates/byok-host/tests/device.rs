@@ -4,9 +4,15 @@
 mod support;
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Found, Launch, OpenError, Session, SessionRef,
+    StillRunning, UserInput,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::assertions::Assertions;
 use byok_device::blobs::Upload as _;
+use byok_device::brains::{Brains, Candidate};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::{Executions, Unacknowledged};
 use byok_device::gateway::{Definition, Listed};
@@ -14,22 +20,16 @@ use byok_device::home::DeviceRoot;
 use byok_device::identity::{Identity, Secrets, Settings};
 use byok_device::mailbox::{Answer, Connection, Halt, Incoming, Receiver};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
 use byok_device::toolsets::{Toolset, Toolsets};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_kernel::{Executor, InstallationId};
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, UserInput,
-};
 use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
-use byok_wire::v9::common::{ClientVersion, ToolsetId};
-use byok_wire::v9::conn::Inventory;
-use byok_wire::v9::http::DeviceName;
-use byok_wire::v9::{Envelope, List, MessageType};
+use byok_wire::v10::common::{ClientVersion, ToolsetId};
+use byok_wire::v10::conn::Inventory;
+use byok_wire::v10::http::DeviceName;
+use byok_wire::v10::{Envelope, List, MessageType};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -65,7 +65,7 @@ impl Secrets for Memory {
 /// The agent of every offer. It repeats its instruction. With a tool of the product, it calls that with the
 /// instruction, and says the answer.
 #[derive(Debug)]
-struct Agent(ScriptedRuntime);
+struct Agent(ScriptedBrain);
 
 #[derive(Debug)]
 struct Playing {
@@ -74,7 +74,7 @@ struct Playing {
 }
 
 #[async_trait]
-impl Runtime for Agent {
+impl Brain for Agent {
     fn descriptor(&self) -> &Descriptor {
         self.0.descriptor()
     }
@@ -145,10 +145,10 @@ async fn call(server: &str, text: &str) -> String {
 
 fn pi() -> Candidate {
     Candidate {
-        runtime: Arc::new(Agent(ScriptedRuntime::new(Descriptor {
+        brain: Arc::new(Agent(ScriptedBrain::new(Descriptor {
             id: Executor::new("pi").unwrap(),
             mcp_servers: true,
-            ..ScriptedRuntime::plain().descriptor().clone()
+            ..ScriptedBrain::plain().descriptor().clone()
         }))),
         executable: None,
     }
@@ -203,7 +203,7 @@ async fn run(
         capabilities: List::new(capabilities).unwrap(),
         client_version: Some(ClientVersion::new("1.2.3").unwrap()),
         harnesses: Inventory::new(vec![]).unwrap(),
-        runtime_unavailable: None,
+        brain_unavailable: None,
         configured_toolsets: None,
     };
     let transport = HttpTransport::new(identity.clone(), introduction).unwrap();
@@ -219,9 +219,9 @@ async fn run(
         profiles,
     ));
     let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
-    let runtimes = Runtimes::new(vec![pi()], Arc::new(providers));
+    let brains = Brains::new(vec![pi()], Arc::new(providers));
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         false,
         Arc::new(transport.blobs()),

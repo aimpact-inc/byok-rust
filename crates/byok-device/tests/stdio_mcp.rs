@@ -9,8 +9,14 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Session, SessionRef,
+    StillRunning, ToolCall, ToolGate, TurnEnd, UserInput, Verdict,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{BlobError, Download};
+use byok_device::brains::{Brains, Candidate, Scan};
 use byok_device::connection::{Introduction, Speaker};
 use byok_device::executions::{Executions, NoTurn, Outbox, Outgoing, Turn, Unsealable};
 use byok_device::gateway::{GatePermission, Gateway, Limits, McpObservations, Serving, StdioSpec};
@@ -19,21 +25,15 @@ use byok_device::identity::Secrets;
 use byok_device::mailbox::Connection;
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::tasks::TaskOutbox;
 use byok_device::toolsets::{BadToolset, StdioToolset, Toolsets};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_kernel::device::{Execution, Message, Offer, Verdict as KernelVerdict};
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, UserInput, Verdict,
-};
 use byok_store::{Journal, SqliteJournal, SqliteMailbox, SqliteProfileStore};
-use byok_wire::v9::common::{BlobRef, ClientVersion, ToolsetId};
-use byok_wire::v9::http::HomeProjectionCompletion;
+use byok_wire::v10::common::{BlobRef, ClientVersion, ToolsetId};
+use byok_wire::v10::http::HomeProjectionCompletion;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -1025,10 +1025,10 @@ impl Outbox for RecordingOutbox {
     }
 }
 
-/// Test runtime that calls the first MCP server URL over HTTP, optionally checking `launch.tool_gate`
+/// Test brain that calls the first MCP server URL over HTTP, optionally checking `launch.tool_gate`
 /// first (just like built-in Pi does when `host_approves` is enabled).
 #[derive(Debug)]
-struct McpCallingRuntime {
+struct McpCallingBrain {
     descriptor: Descriptor,
     session_ref: String,
 }
@@ -1043,14 +1043,14 @@ struct McpCallingControl {
 }
 
 #[async_trait]
-impl Runtime for McpCallingRuntime {
+impl Brain for McpCallingBrain {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
 
     async fn probe(&self, _: Launch) -> Result<Found, OpenError> {
         Ok(Found {
-            executable: "/test-runtime".into(),
+            executable: "/test-brain".into(),
             version: None,
         })
     }
@@ -1172,7 +1172,7 @@ fn offer_json(task_id: &str, mode: &str, instruction: &str) -> (Offer, String) {
         json!({ "mode": "fresh" })
     };
     let envelope = json!({
-        "v": 9,
+        "v": 10,
         "id": "00000000-0000-4000-8000-000000000001",
         "ts": "2026-01-01T00:00:00Z",
         "type": "task.offer",
@@ -1268,21 +1268,21 @@ fn test_execution_with_stdio_toolset(root: PathBuf, stage: PathBuf, scenario: Sc
         )
         .unwrap();
 
-        let runtime = |id, tool_gate| Candidate {
-            runtime: Arc::new(McpCallingRuntime {
+        let brain = |id, tool_gate| Candidate {
+            brain: Arc::new(McpCallingBrain {
                 descriptor: Descriptor {
                     id,
                     mcp_servers: true,
                     resume: true,
                     tool_gate,
-                    ..ScriptedRuntime::plain().descriptor().clone()
+                    ..ScriptedBrain::plain().descriptor().clone()
                 },
                 session_ref: "sess-stdio-1".into(),
             }),
             executable: None,
         };
-        let make_runtimes = |providers: Arc<Providers>| {
-            Runtimes::new(vec![runtime(Executor::new("pi").unwrap(), true)], providers)
+        let make_brains = |providers: Arc<Providers>| {
+            Brains::new(vec![brain(Executor::new("pi").unwrap(), true)], providers)
         };
 
         // Introduction advertises configuredToolsets without claiming host-mcp-task-context.
@@ -1319,7 +1319,7 @@ fn test_execution_with_stdio_toolset(root: PathBuf, stage: PathBuf, scenario: Sc
         // Task 1: calls z_env (verifying env isolation), a_echo (denied by ToolGate!), and spawn_child.
         {
             let admission = TaskAdmission::new(
-                make_runtimes(providers),
+                make_brains(providers),
                 agent_env.clone(),
                 false,
                 Arc::new(NoBlobs),
@@ -1450,7 +1450,7 @@ fn test_execution_with_stdio_toolset(root: PathBuf, stage: PathBuf, scenario: Sc
             )
             .unwrap();
             let admission_drift = TaskAdmission::new(
-                make_runtimes(providers2),
+                make_brains(providers2),
                 agent_env.clone(),
                 false,
                 Arc::new(NoBlobs),
@@ -1494,7 +1494,7 @@ fn test_execution_with_stdio_toolset(root: PathBuf, stage: PathBuf, scenario: Sc
 
         // Task 3: host_approves = true (Host-driven ToolGate via Executions) denies one call and
         // allows one call; denied call never executes on stdio MCP server.
-        // A runtime without a gate that decides by its own rules gets the same answers for this server.
+        // A brain without a gate that decides by its own rules gets the same answers for this server.
         for own_rules in [false, true] {
             let stage_host = stage.join(format!("host_gate_{own_rules}"));
             fs::create_dir_all(&stage_host).unwrap();
@@ -1514,15 +1514,15 @@ fn test_execution_with_stdio_toolset(root: PathBuf, stage: PathBuf, scenario: Sc
                 }],
             )
             .unwrap();
-            let runtimes_host = if own_rules {
+            let brains_host = if own_rules {
                 let id = Executor::new("cli").unwrap();
-                let runtime = runtime(id.clone(), false);
-                Runtimes::new(vec![runtime], providers3).with_own_rules([id].into())
+                let brain = brain(id.clone(), false);
+                Brains::new(vec![brain], providers3).with_own_rules([id].into())
             } else {
-                make_runtimes(providers3)
+                make_brains(providers3)
             };
             let admission_host = TaskAdmission::new(
-                runtimes_host,
+                brains_host,
                 agent_env.clone(),
                 true,
                 Arc::new(NoBlobs),

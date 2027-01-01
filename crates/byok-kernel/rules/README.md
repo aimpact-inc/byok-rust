@@ -101,7 +101,7 @@ node crates/byok-kernel/rules/check.mjs               # 不用 Rust 核对三份
 - 第一次 offer 有四种，输入和输出是否密封各自独立。
 - `approval-1` 和 `approval-2` 依次来排队，`approval-18` 从不在队里。排满是 `maxWaitingApprovals` 加上 Host 正在看的那一个，文件里有差一个和刚好排满两种。
 - agent 只说 `message-1`，`message-2` 是别的消息。
-- runtime 能不能 steer 有两种，名字都是 `executor-a`，因为规则不比较它。
+- brain 能不能 steer 有两种，名字都是 `executor-a`，因为规则不比较它。
 - 请求被拒绝时，`answer` 里 `deny.reason` 是给人看的文字，不用逐字对照。
 
 ## TS 一侧怎么读 `attempt.json`

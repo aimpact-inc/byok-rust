@@ -1309,7 +1309,7 @@ mod tests {
     async fn truncates_long_and_single_line_bodies_with_clear_notice() {
         const SECRET: &str = "synthetic-web-fetch-key";
         let scratch = tempfile::tempdir().unwrap();
-        let key = byok_runtime::ProviderKey::new(SECRET.into());
+        let key = byok_brain::ProviderKey::new(SECRET.into());
         let redactor = crate::redact::Redactor::new(Some(&key), &[]);
         let overflow = Overflow::new(scratch.path().to_path_buf(), redactor).unwrap();
         let single = |key: &str| format!(r#"{{"data":"{}{key}"}}"#, "a".repeat(MAX_BYTES - 12));

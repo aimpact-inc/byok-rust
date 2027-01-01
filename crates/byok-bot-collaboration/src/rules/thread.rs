@@ -1,5 +1,5 @@
 //! One thread: what waits in it, what runs, how the last turn ended and which session of the
-//! runtime it continues.
+//! brain it continues.
 //!
 //! The row holds the open work of the thread and nothing of its history, so every command and
 //! [`Thread::status`] need this one row, however long the conversation is.
@@ -173,27 +173,27 @@ pub struct Running {
     pub cancelling: bool,
 }
 
-/// What a session of a runtime depends on. A session continues only while all of it is the same.
+/// What a session of a brain depends on. A session continues only while all of it is the same.
 /// Vendors charge the cached price only for a request that starts exactly like the one before.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Setup {
     pub provider: String,
-    pub runtime: String,
+    pub brain: String,
     pub account: Account,
     /// Digest of everything that stands before the first message: the persona, the standing
     /// instructions, the tools with their schemas, and options that a vendor's cache depends on.
     /// What changes from turn to turn has no place there. It goes into the new message.
     pub opening: String,
-    /// The runtime can continue a session in the mode that this thread needs. The main thread
-    /// needs a mode that not every runtime can continue.
+    /// The brain can continue a session in the mode that this thread needs. The main thread
+    /// needs a mode that not every brain can continue.
     pub can_resume: bool,
 }
 
-/// Which sign-in of the runtime pays.
+/// Which sign-in of the brain pays.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Account {
-    /// The one that the runtime uses by itself.
+    /// The one that the brain uses by itself.
     Default,
     Named(String),
 }
@@ -220,7 +220,7 @@ pub enum Reset {
     DeviceChanged,
     Reopen,
     ResumeFailed,
-    RuntimeChanged,
+    BrainChanged,
     AccountChanged,
     OpeningChanged,
 }
@@ -1457,8 +1457,8 @@ impl Setup {
     fn reset_by(&self, now: &Self) -> Option<Reset> {
         if self.provider != now.provider {
             Some(Reset::Retarget)
-        } else if self.runtime != now.runtime || !now.can_resume {
-            Some(Reset::RuntimeChanged)
+        } else if self.brain != now.brain || !now.can_resume {
+            Some(Reset::BrainChanged)
         } else if self.account != now.account {
             Some(Reset::AccountChanged)
         } else if self.opening != now.opening {

@@ -180,7 +180,7 @@ impl Desk for Product {
             *failures -= 1;
             return Err("the disk is away".into());
         }
-        if from.user != "7" {
+        if from.user != "7" && !(from.platform == "local" && from.user == "owner") {
             self.strangers.lock().unwrap().push(from.clone());
             return Ok(None);
         }

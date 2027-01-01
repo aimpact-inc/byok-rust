@@ -1,6 +1,6 @@
 [package]
 name = "byok-channels"
-description = "Telegram and Discord as chat platforms of a Bot"
+description = "Chat connections and onboarding for a Bot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,7 +23,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 url.workspace = true
 

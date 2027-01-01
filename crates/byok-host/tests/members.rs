@@ -14,9 +14,9 @@ use byok_wire::proof::{
     DEVICE_PROOF_HEADER, DEVICE_PROOF_KEY, DeviceProofClaims, DeviceSigningKey, Envelope, Valid,
 };
 use byok_wire::sealed::{KemRecipient, ScopeEpoch, ScopeKey};
-use byok_wire::v9::common::NonEmpty;
-use byok_wire::v9::sealed::SealedCategory;
-use byok_wire::v9::{Positive, date_time};
+use byok_wire::v10::common::NonEmpty;
+use byok_wire::v10::sealed::SealedCategory;
+use byok_wire::v10::{Positive, date_time};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use http::{Method, Request, StatusCode, header};

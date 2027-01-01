@@ -3,14 +3,14 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_brain::{OpenError, ToolCall};
 use byok_device::gateway::{
     Definition, Gateway, Grant, GrantHolder, Limits, Listed, Permission, Serving, SubmitResult,
     Tools,
 };
-use byok_runtime::{OpenError, ToolCall};
-use byok_wire::v9::common::TerminalContract;
-use byok_wire::v9::json::Json;
-use byok_wire::v9::{ResultContract, ResultSchema};
+use byok_wire::v10::common::TerminalContract;
+use byok_wire::v10::json::Json;
+use byok_wire::v10::{ResultContract, ResultSchema};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};

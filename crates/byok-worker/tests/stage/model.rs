@@ -3,7 +3,7 @@
 //! A prompt tells the model what to do: `[[say hi]]`. The last such order in the conversation
 //! counts, or the result of a tool when it is newer.
 
-use byok_runtime::Provider;
+use byok_brain::Provider;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -31,7 +31,7 @@ struct Shared {
 /// The profile of a model service, for an agent that has no configuration of its own.
 pub fn provider(base_url: String) -> Provider {
     Provider {
-        protocol: byok_runtime::Protocol::AnthropicMessages,
+        protocol: byok_brain::Protocol::AnthropicMessages,
         vendor: None,
         plan: None,
         base_url,

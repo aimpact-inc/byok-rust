@@ -4,7 +4,7 @@ use super::Environment;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_store::devices::{Device, SecretHash};
-use byok_wire::v9::json::Json;
+use byok_wire::v10::json::Json;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 
@@ -39,7 +39,7 @@ pub(super) fn hash(secret: &str) -> SecretHash {
     SecretHash(Sha256::digest(secret).into())
 }
 
-/// The text of a content hash in wire v9.
+/// The text of a content hash in wire v10.
 pub(crate) fn content_hash(content: &str) -> String {
     byok_store::blobs::BlobId::of(content.as_bytes()).to_string()
 }

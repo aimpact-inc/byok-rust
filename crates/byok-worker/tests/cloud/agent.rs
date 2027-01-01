@@ -2,12 +2,12 @@
 //! `byok-host/tests/ts/device.mjs` does the same for the published device.
 
 use async_trait::async_trait;
-use byok_kernel::Executor;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, Runtime,
-    Session, SessionRef, StillRunning, ToolText, TurnEnd, UserInput,
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Found, Launch, McpServer, OpenError, Session,
+    SessionRef, StillRunning, ToolText, TurnEnd, UserInput,
 };
+use byok_kernel::Executor;
 use byok_worker::Driver;
 use serde_json::{Value, json};
 use std::fs;
@@ -24,7 +24,7 @@ const STEP: Duration = Duration::from_millis(400);
 pub fn worker() -> ExitCode {
     byok_worker::run(vec![Driver {
         descriptor: descriptor(),
-        runtime: |_| Box::new(Agent(descriptor())),
+        brain: |_| Box::new(Agent(descriptor())),
     }])
 }
 
@@ -36,7 +36,7 @@ fn descriptor() -> Descriptor {
         mcp_servers: true,
         usage_per_request: true,
         skills: true,
-        ..ScriptedRuntime::plain().descriptor().clone()
+        ..ScriptedBrain::plain().descriptor().clone()
     }
 }
 
@@ -44,7 +44,7 @@ fn descriptor() -> Descriptor {
 struct Agent(Descriptor);
 
 #[async_trait]
-impl Runtime for Agent {
+impl Brain for Agent {
     fn descriptor(&self) -> &Descriptor {
         &self.0
     }

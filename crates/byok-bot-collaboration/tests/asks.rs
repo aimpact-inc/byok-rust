@@ -405,7 +405,7 @@ impl World {
                     run: RunId::new(format!("r{}", self.ended.len())).unwrap(),
                     setup: Setup {
                         provider: "provider".into(),
-                        runtime: "runtime".into(),
+                        brain: "brain".into(),
                         account: Account::Default,
                         opening: "1".into(),
                         can_resume: true,

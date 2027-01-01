@@ -6,9 +6,9 @@ mod support;
 use byok_bot_collaboration::content::{self, *};
 use byok_bot_collaboration::rules::*;
 use byok_bot_collaboration::{BotId, ThreadId, TurnId};
-use byok_wire::v9::json::Json;
-use byok_wire::v9::offer::{AgentMemory, Instruction, Offer, SessionSelection};
-use byok_wire::v9::terminal::ResultDocument;
+use byok_wire::v10::json::Json;
+use byok_wire::v10::offer::{AgentMemory, Instruction, Offer, SessionSelection};
+use byok_wire::v10::terminal::ResultDocument;
 use serde_json::json;
 
 fn sample(model: &str, policy: &str) -> Offer {
@@ -40,7 +40,7 @@ fn proposable(name: &str) -> Proposable {
 
 fn envelope(revision: &str, policy: &str) -> Envelope {
     Envelope {
-        profile_revision: byok_wire::v9::common::AgentProfileRevision::new(revision).unwrap(),
+        profile_revision: byok_wire::v10::common::AgentProfileRevision::new(revision).unwrap(),
         egress: sample("model", policy)
             .terms()
             .egress_policy
@@ -119,12 +119,12 @@ fn the_digest_changes_with_what_the_vendor_sees_and_with_nothing_else() {
         digest(&opening(Role::Worker), &envelope("2", "one")),
         change(|opening| opening.target = sample("other", "one").terms().target.clone()),
         change(|opening| {
-            let toolsets = vec![byok_wire::v9::common::ToolsetId::new("notes").unwrap()];
-            opening.toolsets = Some(byok_wire::v9::UniqueList::new(toolsets).unwrap());
+            let toolsets = vec![byok_wire::v10::common::ToolsetId::new("notes").unwrap()];
+            opening.toolsets = Some(byok_wire::v10::UniqueList::new(toolsets).unwrap());
         }),
         change(|opening| {
-            let skills = vec![byok_wire::v9::common::SkillId::new("review").unwrap()];
-            opening.skills = Some(byok_wire::v9::UniqueList::new(skills).unwrap());
+            let skills = vec![byok_wire::v10::common::SkillId::new("review").unwrap()];
+            opening.skills = Some(byok_wire::v10::UniqueList::new(skills).unwrap());
         }),
         change(|opening| opening.memory = AgentMemory::None),
         change(|opening| opening.tools_version = "2".into()),

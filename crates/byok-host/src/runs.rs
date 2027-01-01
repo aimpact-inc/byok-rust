@@ -46,8 +46,8 @@ use byok_store::runs::{
     Scope, WakingRow,
 };
 use byok_store::{Applied, AttemptStore, Delivery, StoreError, Versioned};
-use byok_wire::v9::Payload;
-use byok_wire::v9::offer::Offer;
+use byok_wire::v10::Payload;
+use byok_wire::v10::offer::Offer;
 use readers::Readers;
 use std::convert::Infallible;
 use std::fmt;
@@ -141,7 +141,7 @@ pub trait Follower: Send + Sync {
         _store: &dyn RunStore,
         _tenant: &TenantId,
         _installation: &InstallationId,
-        _readback: &byok_wire::v9::http::InputPreparationReadback,
+        _readback: &byok_wire::v10::http::InputPreparationReadback,
         _now: u64,
     ) -> Result<Vec<RowChange>, StoreError> {
         Ok(Vec::new())

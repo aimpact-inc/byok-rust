@@ -2,10 +2,10 @@
 
 use super::{Definition, Grant, GrantHolder, Listed, Permission, Tools};
 use async_trait::async_trait;
-use byok_runtime::ToolCall;
-use byok_wire::v9::ResultContract;
-use byok_wire::v9::json::Json;
-use byok_wire::v9::terminal::ResultDocument;
+use byok_brain::ToolCall;
+use byok_wire::v10::ResultContract;
+use byok_wire::v10::json::Json;
+use byok_wire::v10::terminal::ResultDocument;
 use serde::de::{Deserialize, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use std::fmt;

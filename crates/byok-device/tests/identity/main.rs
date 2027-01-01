@@ -22,7 +22,7 @@ use byok_device::sealed::{Custody, PairingVerification};
 use byok_platform::machine::machine_id;
 use byok_store::SqliteMemberStore;
 use byok_wire::proof::{DeviceAssertionClaims, Valid};
-use byok_wire::v9::http::{DeviceName, SecretText};
+use byok_wire::v10::http::{DeviceName, SecretText};
 use device::{Device, Fault, settings, until_stopped};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;

@@ -2,10 +2,10 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_brain::ToolCall;
 use byok_device::gateway::{Gateway, Grant, Limits, Listed, Permission, Tools};
 use byok_host::extensions::{self, Caller, Credential, Definition, Registry, Tool, ToolError};
 use byok_kernel::{AgentId, AttemptId, RunId, TenantId};
-use byok_runtime::ToolCall;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

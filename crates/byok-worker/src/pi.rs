@@ -1,7 +1,7 @@
 //! Drives pi-runtime, a program of its own, over the JSON lines of its host profile.
 //!
 //! pi only runs the loop around the model. It has no tools: it asks this process to run one of
-//! [`crate::tools`] or of the Host, so no call gets past the [`ToolGate`](byok_runtime::ToolGate). It
+//! [`crate::tools`] or of the Host, so no call gets past the [`ToolGate`](byok_brain::ToolGate). It
 //! reads nothing but the file that this module writes for it, and keeps the session in
 //! [`Launch::state`].
 //!
@@ -17,14 +17,14 @@ mod tools;
 use crate::Driver;
 use crate::tools::Tools;
 use async_trait::async_trait;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, DiscoveredModel, Event, Found, Launch, OpenError,
+    PrepareInput, PreparedOutput, Provider, ProviderAccess, ProviderKey, ProviderPreset,
+    ProviderRoute, SearchCapability, SearchCostClass, SearchFallback, SearchKeys, SearchRoute,
+    Session, SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
+};
 use byok_kernel::Executor;
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
-use byok_runtime::{
-    Control, ControlError, Descriptor, DiscoveredModel, Event, Found, Launch, OpenError,
-    PrepareInput, PreparedOutput, Provider, ProviderAccess, ProviderKey, ProviderPreset,
-    ProviderRoute, Runtime, SearchCapability, SearchCostClass, SearchFallback, SearchKeys,
-    SearchRoute, Session, SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput, pipe,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use session::Link;
@@ -70,7 +70,7 @@ const REASON_BYTES: usize = 1024;
 pub(crate) fn driver() -> Driver {
     Driver {
         descriptor: descriptor(),
-        runtime: |trees| {
+        brain: |trees| {
             Box::new(Pi {
                 descriptor: descriptor(),
                 trees,
@@ -84,7 +84,7 @@ pub(crate) fn driver() -> Driver {
 pub(crate) fn unpinned_driver() -> Driver {
     Driver {
         descriptor: descriptor(),
-        runtime: |trees| {
+        brain: |trees| {
             Box::new(Pi {
                 descriptor: descriptor(),
                 trees,
@@ -595,12 +595,12 @@ fn root(
 }
 
 // Pi accepts arbitrary provider labels and may silently clamp unknown ones. This lane
-// exposes the seven standard levels. The pinned runtime owns vendor request formats.
+// exposes the seven standard levels. The pinned brain owns vendor request formats.
 fn model_config(
     provider: &Provider,
     key: Option<&ProviderKey>,
     effort: Option<&str>,
-    reasoning: Option<&byok_runtime::PreparedReasoning>,
+    reasoning: Option<&byok_brain::PreparedReasoning>,
 ) -> Result<Value, OpenError> {
     let mut config = service::config(provider, key)?;
     if reasoning.is_some() && effort.is_none() {
@@ -658,7 +658,7 @@ fn configured(launch: &Launch) -> Result<(Provider, Value, Value), OpenError> {
 }
 
 #[async_trait]
-impl Runtime for Pi {
+impl Brain for Pi {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -721,7 +721,7 @@ impl Runtime for Pi {
             spawn_blocking(move || verify_program(executable_opt.as_deref(), pin))
                 .await
                 .map_err(failed)??;
-        let (runtime_version, runtime_commit) = match release {
+        let (brain_version, brain_commit) = match release {
             Some(pinned) => (pinned.version.clone(), pinned.commit.clone()),
             #[cfg(feature = "testing")]
             None => {
@@ -866,9 +866,9 @@ impl Runtime for Pi {
             .as_u64()
             .ok_or_else(|| failed("invalid bodyBytes in prepared_request"))?;
         Ok(PreparedOutput {
-            runtime_name: "pi-runtime".into(),
-            runtime_version,
-            runtime_commit,
+            brain_name: "pi-runtime".into(),
+            brain_version,
+            brain_commit,
             body_sha256,
             body_bytes,
             tool_definitions_json,
@@ -1463,7 +1463,7 @@ impl Control for PiControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use byok_runtime::Protocol;
+    use byok_brain::Protocol;
 
     #[test]
     fn parses_catalog_frames_and_rejects_unknown_protocols() {

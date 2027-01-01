@@ -84,7 +84,7 @@ pub enum Report {
         retryable: bool,
     },
     Cancelled,
-    /// The daemon restarted and cannot prove what the runtime did. Never retryable.
+    /// The daemon restarted and cannot prove what the brain did. Never retryable.
     Interrupted,
 }
 

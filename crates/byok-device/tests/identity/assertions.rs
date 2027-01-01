@@ -7,7 +7,7 @@ use byok_device::assertions::{AssertionError, Assertions, LIFETIME, TaskAssertio
 use byok_device::identity::{Identity, IdentityError};
 use byok_kernel::AttemptId;
 use byok_wire::proof::{AgentRef, DeviceKeyRow, ExpectedBinding, VerifyError};
-use byok_wire::v9::common::ToolsetId;
+use byok_wire::v10::common::ToolsetId;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};

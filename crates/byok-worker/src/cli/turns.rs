@@ -1,6 +1,6 @@
 //! Which input a turn answers, and what the device hears of it.
 
-use byok_runtime::{ControlError, Event, Evidence, FailureClass, ToolText, TurnEnd};
+use byok_brain::{ControlError, Event, Evidence, FailureClass, ToolText, TurnEnd};
 use oar::{
     EventBody, RawEvent, Record, ResponseBody, TokenTotals, ToolOutputPart, ToolResult, TurnOutcome,
 };
@@ -24,7 +24,7 @@ pub(super) struct Turns {
     /// The agent says which inputs a turn took. Another agent puts every input into the turn that
     /// runs, and runs no turn on its own.
     names_inputs: bool,
-    /// Wire v9 counts the input of this agent without its cache. `oar` puts the cache into the input of
+    /// Wire v10 counts the input of this agent without its cache. `oar` puts the cache into the input of
     /// every agent.
     counts_cache_apart: bool,
 }
@@ -287,7 +287,7 @@ impl Turns {
             } => {
                 let code = code.map_or("without a code".into(), |code| format!("with code {code}"));
                 let reason = format!("the agent exited {code}");
-                self.break_off(&mut state, &reason, FailureClass::RuntimeExited);
+                self.break_off(&mut state, &reason, FailureClass::BrainExited);
             }
             Record::Frame { body } => {
                 if body.ty == "command_lifecycle" {
@@ -526,7 +526,7 @@ fn class(failure: oar::FailureClass, resets_at: Option<String>) -> FailureClass 
         Oar::InvalidRequest => FailureClass::InvalidRequest,
         Oar::Overloaded => FailureClass::Overloaded,
         Oar::Provider => FailureClass::Provider,
-        Oar::RuntimeExited => FailureClass::RuntimeExited,
+        Oar::RuntimeExited => FailureClass::BrainExited,
         Oar::LimitReached => FailureClass::LimitReached,
         Oar::OutputSchema => FailureClass::OutputSchema,
         // A Host has no word for a refusal of the model.

@@ -5,14 +5,19 @@
 mod support;
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Found, Launch, OpenError, Session, SessionRef,
+    StillRunning, ToolCall, ToolGate, UserInput, Verdict as BrainVerdict,
+};
 use byok_device::admission::TaskAdmission;
+use byok_device::brains::{Brains, Candidate};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::{Executions, Unacknowledged};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{Identity, Secrets, Settings as DeviceSettings};
 use byok_device::mailbox::{Answer as DeviceAnswer, Connection, Halt, Incoming, Receiver};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_host::http::{Settings, Watch};
@@ -22,21 +27,16 @@ use byok_host::runs::{
 use byok_kernel::approval::Refusal as ApprovalRefusal;
 use byok_kernel::{AttemptId, Executor, InstallationId, TenantId};
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, ToolCall, ToolGate, UserInput, Verdict as RuntimeVerdict,
-};
 use byok_store::runs::{RowChange, RowCheck, RunStore, write_rows};
 use byok_store::{
     Applied, AttemptStore, FileBlobs, Mail, PostgresStore, SqliteJournal, SqliteMailbox,
     SqliteProfileStore, SqliteStore, StoreError,
 };
-use byok_wire::v9::common::ClientVersion;
-use byok_wire::v9::conn::Inventory;
-use byok_wire::v9::http::DeviceName;
-use byok_wire::v9::lifecycle::AwaitApproval;
-use byok_wire::v9::{Envelope, List, MessageType, Payload};
+use byok_wire::v10::common::ClientVersion;
+use byok_wire::v10::conn::Inventory;
+use byok_wire::v10::http::DeviceName;
+use byok_wire::v10::lifecycle::AwaitApproval;
+use byok_wire::v10::{Envelope, List, MessageType, Payload};
 use http::StatusCode;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -413,7 +413,7 @@ async fn approval_lifecycle_sqlite_with_cancel_revocation_and_sealed_request() {
 
     // SealedAwaitApproval passes through opaquely.
     let sealed_dev = running_task(&host, "sealed-run", 3).await;
-    let golden = include_str!("../../byok-wire/tests/golden/v9.envelopes.ndjson");
+    let golden = include_str!("../../byok-wire/tests/golden/v10.envelopes.ndjson");
     let line = golden
         .lines()
         .find(|line| {
@@ -518,19 +518,19 @@ impl Secrets for Memory {
 
 #[derive(Debug)]
 struct GatedAgent {
-    inner: ScriptedRuntime,
-    verdicts: Arc<Mutex<Vec<RuntimeVerdict>>>,
+    inner: ScriptedBrain,
+    verdicts: Arc<Mutex<Vec<BrainVerdict>>>,
 }
 
 #[derive(Debug)]
 struct GatedControl {
     control: Arc<dyn Control>,
     gate: Arc<dyn ToolGate>,
-    verdicts: Arc<Mutex<Vec<RuntimeVerdict>>>,
+    verdicts: Arc<Mutex<Vec<BrainVerdict>>>,
 }
 
 #[async_trait]
-impl Runtime for GatedAgent {
+impl Brain for GatedAgent {
     fn descriptor(&self) -> &Descriptor {
         self.inner.descriptor()
     }
@@ -639,11 +639,11 @@ async fn real_byok_device_approval_round_trip_and_watch_wakeup() {
 
     let verdicts = Arc::new(Mutex::new(Vec::new()));
     let candidate = Candidate {
-        runtime: Arc::new(GatedAgent {
-            inner: ScriptedRuntime::new(Descriptor {
+        brain: Arc::new(GatedAgent {
+            inner: ScriptedBrain::new(Descriptor {
                 id: Executor::new("pi").unwrap(),
                 tool_gate: true,
-                ..ScriptedRuntime::plain().descriptor().clone()
+                ..ScriptedBrain::plain().descriptor().clone()
             }),
             verdicts: verdicts.clone(),
         }),
@@ -654,7 +654,7 @@ async fn real_byok_device_approval_round_trip_and_watch_wakeup() {
         capabilities: List::new(capabilities).unwrap(),
         client_version: Some(ClientVersion::new("1.2.3").unwrap()),
         harnesses: Inventory::new(vec![]).unwrap(),
-        runtime_unavailable: None,
+        brain_unavailable: None,
         configured_toolsets: None,
     };
     let transport = HttpTransport::new(identity.clone(), introduction).unwrap();
@@ -670,9 +670,9 @@ async fn real_byok_device_approval_round_trip_and_watch_wakeup() {
         profiles,
     ));
     let providers = Providers::open(&root, Box::<Memory>::default()).unwrap();
-    let runtimes = Runtimes::new(vec![candidate], Arc::new(providers));
+    let brains = Brains::new(vec![candidate], Arc::new(providers));
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         true,
         Arc::new(transport.blobs()),
@@ -757,8 +757,8 @@ async fn real_byok_device_approval_round_trip_and_watch_wakeup() {
     assert_eq!(
         verdicts.lock().unwrap().clone(),
         vec![
-            RuntimeVerdict::Allow,
-            RuntimeVerdict::Deny {
+            BrainVerdict::Allow,
+            BrainVerdict::Deny {
                 reason: "blocked by policy".into(),
             },
         ]

@@ -4,11 +4,11 @@ use crate::executions::{Declined, MemoryEvidence, Refusal, Work, Workspaces};
 use crate::home::{Access, HomeError, HomeLease, Homes};
 use crate::memory::{AgentMemory, MemoryAccess};
 use async_trait::async_trait;
+use byok_brain::{Launch, SessionRef};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId};
-use byok_runtime::{Launch, SessionRef};
-use byok_wire::v9::lifecycle::DeclineCode;
-use byok_wire::v9::terminal::MemoryChange;
+use byok_wire::v10::lifecycle::DeclineCode;
+use byok_wire::v10::terminal::MemoryChange;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt;
@@ -86,7 +86,7 @@ impl Place {
             images: false,
             skills: Vec::new(),
             search: None,
-            search_keys: byok_runtime::SearchKeys::default(),
+            search_keys: byok_brain::SearchKeys::default(),
             prepared: None,
         }
     }
@@ -255,7 +255,7 @@ impl Workspaces for AgentWorkspaces {
             Ok(work) => {
                 // An offer that cannot do without it was refused by the admission.
                 let memory = held.memory.clone();
-                let memory = memory.filter(|_| work.runtime.descriptor().mcp_servers);
+                let memory = memory.filter(|_| work.brain.descriptor().mcp_servers);
                 self.held().insert(offer.attempt.clone(), held);
                 Ok(Work { memory, ..work })
             }

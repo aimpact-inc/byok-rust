@@ -6,7 +6,7 @@ use super::subagent::{self, SUBAGENT_TOOL, SubagentRunner};
 use crate::tools::{Answer, Definition, Image, Tools, definitions};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use byok_runtime::{McpServer, SearchChannelKind, SearchQuery, SearchResponse};
+use byok_brain::{McpServer, SearchChannelKind, SearchQuery, SearchResponse};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response};
@@ -890,8 +890,8 @@ mod tests {
     async fn exposure_separates_parallel_from_reads_only_and_enforces_subagent_boundaries() {
         use super::super::Pin;
         use super::super::subagent::SubagentConfig;
+        use byok_brain::{Launch, SearchKeys};
         use byok_platform::process_tree::ProcessTrees;
-        use byok_runtime::{Launch, SearchKeys};
 
         let temp = tempfile::tempdir().unwrap();
         let trees = Arc::new(ProcessTrees::open(temp.path().join("records").as_path()).unwrap());
@@ -1036,7 +1036,7 @@ mod tests {
 
     #[test]
     fn host_search_structured_content_matches_pi_runtime_contract() {
-        use byok_runtime::{SearchCitation, SearchProvenance};
+        use byok_brain::{SearchCitation, SearchProvenance};
 
         let with_citations = SearchResponse {
             summary: Some("fallback summary".into()),

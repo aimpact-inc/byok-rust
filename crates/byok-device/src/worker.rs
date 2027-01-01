@@ -1,21 +1,19 @@
 //! Sessions that run in a worker process of their own.
 //!
-//! A [`WorkerRuntime`] is an ordinary [`Runtime`]. See [`byok_runtime::pipe`] for what goes over the
+//! A [`WorkerBrain`] is an ordinary [`Brain`]. See [`byok_brain::pipe`] for what goes over the
 //! pipes. Four tasks serve a session: one writes frames, one reads them, one makes room for events
 //! and one drains stderr.
 
 use crate::restart::{Restart, RestartNeeded};
 use async_trait::async_trait;
+use byok_brain::pipe::{self, CLOSE_WITHIN, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker};
+use byok_brain::{
+    AccountStatus, AccountUsage, Brain, Control, ControlError, Descriptor, DetectedAgent,
+    DiscoveredModel, Event, Evidence, FailureClass, Found, Launch, OpenError, PrepareInput,
+    PreparedOutput, Provider, ProviderKey, ProviderPreset, Session, SessionRef, StillRunning,
+    ToolGate, TurnEnd, UserInput, Verdict,
+};
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root};
-use byok_runtime::pipe::{
-    self, CLOSE_WITHIN, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker,
-};
-use byok_runtime::{
-    AccountStatus, AccountUsage, Control, ControlError, Descriptor, DetectedAgent, DiscoveredModel,
-    Event, Evidence, FailureClass, Found, Launch, OpenError, PrepareInput, PreparedOutput,
-    Provider, ProviderKey, ProviderPreset, Runtime, Session, SessionRef, StillRunning, ToolGate,
-    TurnEnd, UserInput, Verdict,
-};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -78,20 +76,20 @@ impl Workers {
 
     /// Asks a worker what it can run. `env` is its complete environment, as [`Launch::env`] is for
     /// a session, because a driver may have to look for its agent.
-    pub async fn runtimes(
+    pub async fn brains(
         &self,
         env: BTreeMap<OsString, OsString>,
-    ) -> Result<Vec<WorkerRuntime>, OpenError> {
+    ) -> Result<Vec<WorkerBrain>, OpenError> {
         // It opens no session, so any directory that exists will do.
         let cwd = self.program.parent().unwrap_or(&self.program).to_owned();
         let mut worker = self.start(env, cwd).await?;
         let described = worker.greet().await.map_err(failed);
         worker.tree.end().await?;
-        let runtime = |descriptor| WorkerRuntime {
+        let brain = |descriptor| WorkerBrain {
             workers: self.clone(),
             descriptor,
         };
-        Ok(described?.into_iter().map(runtime).collect())
+        Ok(described?.into_iter().map(brain).collect())
     }
 
     /// Asks the worker to list coding-agent CLIs installed in `env` without probing or starting
@@ -289,10 +287,10 @@ impl Worker {
                 .ok_or(PipeError::Ended)?;
             hello.check()?;
             pipe::write(&mut self.stdin, &Hello::new(pipe::BUILD)).await?;
-            let ToDevice::Runtimes(runtimes) = self.next().await? else {
+            let ToDevice::Brains(brains) = self.next().await? else {
                 return Err(PipeError::Unexpected("the worker did not say what it runs"));
             };
-            Ok(runtimes)
+            Ok(brains)
         };
         match timeout(HELLO_WITHIN, greeting).await {
             Ok(result) => result,
@@ -307,8 +305,8 @@ impl Worker {
     async fn open(
         &mut self,
         launch: pipe::Launch,
-        key: Option<byok_runtime::ProviderKey>,
-        search_keys: byok_runtime::SearchKeys,
+        key: Option<byok_brain::ProviderKey>,
+        search_keys: byok_brain::SearchKeys,
         descriptor: &Descriptor,
     ) -> Result<SessionRef, OpenError> {
         let launch = ToWorker::Launch(Box::new(launch));
@@ -341,7 +339,7 @@ impl Worker {
         frames: impl Iterator<Item = ToWorker>,
         descriptor: &Descriptor,
     ) -> Result<ToDevice, OpenError> {
-        // `byok_runtime` has checked the launch against this descriptor.
+        // `byok_brain` has checked the launch against this descriptor.
         if !self.greet().await.map_err(failed)?.contains(descriptor) {
             return Err(failed("the worker does not run what it described before"));
         }
@@ -375,15 +373,15 @@ impl Worker {
     }
 }
 
-/// One runtime of the worker program. Every session gets a process of its own.
+/// One brain of the worker program. Every session gets a process of its own.
 #[derive(Clone, Debug)]
-pub struct WorkerRuntime {
+pub struct WorkerBrain {
     workers: Workers,
     descriptor: Descriptor,
 }
 
 #[async_trait]
-impl Runtime for WorkerRuntime {
+impl Brain for WorkerBrain {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -440,7 +438,7 @@ impl Runtime for WorkerRuntime {
 
     async fn account_status(&self, launch: Launch) -> Result<AccountStatus, OpenError> {
         let question = |launch: pipe::Launch| ToWorker::AccountStatus {
-            runtime: launch.runtime,
+            brain: launch.brain,
             records: launch.records,
             cwd: launch.cwd,
             executable: launch.executable,
@@ -453,7 +451,7 @@ impl Runtime for WorkerRuntime {
 
     async fn account_usage(&self, launch: Launch) -> Result<AccountUsage, OpenError> {
         let question = |launch: pipe::Launch| ToWorker::AccountUsage {
-            runtime: launch.runtime,
+            brain: launch.brain,
             records: launch.records,
             cwd: launch.cwd,
             executable: launch.executable,
@@ -466,7 +464,7 @@ impl Runtime for WorkerRuntime {
 
     async fn models(&self, launch: Launch) -> Result<Vec<DiscoveredModel>, OpenError> {
         let question = |launch: pipe::Launch| ToWorker::AgentModels {
-            runtime: launch.runtime,
+            brain: launch.brain,
             records: launch.records,
             cwd: launch.cwd,
             executable: launch.executable,
@@ -503,12 +501,12 @@ impl Runtime for WorkerRuntime {
 struct Parts {
     env: BTreeMap<OsString, OsString>,
     launch: pipe::Launch,
-    provider_key: Option<byok_runtime::ProviderKey>,
-    search_keys: byok_runtime::SearchKeys,
+    provider_key: Option<byok_brain::ProviderKey>,
+    search_keys: byok_brain::SearchKeys,
     tool_gate: Option<Arc<dyn ToolGate>>,
 }
 
-impl WorkerRuntime {
+impl WorkerBrain {
     /// Asks a worker of its own something that needs no session, and no secret of the launch.
     async fn ask_driver(
         &self,
@@ -555,7 +553,7 @@ impl WorkerRuntime {
         env.extend(temporary.map(|name| (name.into(), scratch.clone().into())));
         let has_search_keys = !search_keys.is_empty();
         let to_worker = pipe::Launch {
-            runtime: self.descriptor.id.clone(),
+            brain: self.descriptor.id.clone(),
             records: self.workers.records.clone().into(),
             cwd: cwd.into(),
             scratch: scratch.into(),
@@ -781,7 +779,7 @@ impl Link {
                     None => Err(PipeError::Unexpected("there is no tool gate")),
                 },
                 ToDevice::Failed(reason) => break reason,
-                ToDevice::Runtimes(_)
+                ToDevice::Brains(_)
                 | ToDevice::Found(_)
                 | ToDevice::Providers(_)
                 | ToDevice::Models(_)
@@ -849,7 +847,7 @@ impl Link {
                 TurnEnd::Failed {
                     message: reason.into(),
                     evidence: Evidence::Structured,
-                    class: FailureClass::RuntimeExited,
+                    class: FailureClass::BrainExited,
                 }
             }));
         }

@@ -1,16 +1,15 @@
-// The Host that a hosted product runs: the published `@byok-sdk/cloud` over a real Postgres, with an
+// The Host that a hosted product runs: the staged `@byok-sdk/host` over a real Postgres, with an
 // object store whose addresses are signed as those of S3 and R2. Everything listens on this machine
 // only and lives in one folder. It reads one JSON array `[command, ...arguments]` per line from
 // standard input, answers each with a line of JSON, and ends with the input.
 import { serve } from '@hono/node-server';
+import { App, Runs, createWebCrypto } from '@byok-sdk/host';
+import { tenantId } from '@byok-sdk/kernel';
 import {
-  createByokCloud, createHmacTokenSigner, createInProcessMailboxWake, createWebCrypto,
-  fullCapabilityDeclaration, tenantId,
-} from '@byok-sdk/cloud';
-import {
-  createByokPool, createPostgresCloudStores, createPostgresCoreStores, migrate, migrationsDir,
+  createByokPool, createPostgresCloudStores, createPostgresCoreStores, PostgresRunStore,
   PostgresProofReceiptRetentionAuthority,
-} from '@byok-sdk/cloud-dataplane';
+} from '@byok-sdk/store/postgres';
+import { migrate, migrationsDir } from '@byok-sdk/store/postgres/migrate';
 import { AwsV4Signer } from 'aws4fetch';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -110,22 +109,19 @@ const objectStorage = {
 const core = createPostgresCoreStores({ pool, clock, objectStorage });
 const rateLimit = { tokensPerSecond: 1_000, burst: 1_000 };
 const stores = await createPostgresCloudStores({ pool, clock, crypto, objectStorage, rateLimit });
-const declared = fullCapabilityDeclaration();
-const cloud = createByokCloud({
-  core,
-  cloud: stores,
-  clock,
-  crypto,
-  mailboxWake: createInProcessMailboxWake(),
-  proofReceiptRetention: { authority: new PostgresProofReceiptRetentionAuthority(pool) },
-  tokenSigner: createHmacTokenSigner(new Uint8Array(32).fill(3), clock),
-  // A device renews its access more than once in a test.
-  accessTokenTtlSeconds: 5,
-  capabilities: {
-    ...declared,
-    capabilities: declared.capabilities.filter((capability) => capability !== 'blobs.contentproxy'),
-  },
+const runs = new Runs(new PostgresRunStore(pool, clock), {
+  devices: stores.devices, drafts: stores.agentMessageDraft, board: core.board,
 });
+const cloud = new App({
+  runs, core, stores, clock, crypto,
+  proofReceiptRetention: { authority: new PostgresProofReceiptRetentionAuthority(pool) },
+  accessTokenTtlSeconds: 5,
+});
+const now = () => BigInt(Date.now());
+const runOf = task => {
+  if (!task.endsWith('.1')) throw Error('expected first attempt');
+  return task.slice(0, -2);
+};
 await core.quota.writeEntitlement(tenant, {
   version: 1n, hardLimitBytes: 1_000_000_000n, maxObjectBytes: 100_000_000n, maxInlineBytes: 1_000_000n,
   mailboxLimitBytes: 100_000_000n, retentionPolicyId: 'test',
@@ -199,10 +195,10 @@ const commands = {
   put,
   submit: async (deviceId, taskId, agentId, instruction, terminalProjection, images) => {
     const transfers = { workspace: 'disabled', transcript: 'disabled', artifact: 'disabled' };
-    await cloud.submitAgentExecution(tenant, {
-      taskId,
-      deviceId,
-      payload: {
+    await runs.submit(tenant, {
+      run: runOf(taskId), installation: deviceId, home: { access: 'writer' },
+      wait: 86400000n, retry: { delays: [], failures: false },
+      offer: {
         instruction,
         agentRef: { agentId, profileRevision: '1' },
         session: { mode: 'fresh' },
@@ -218,10 +214,10 @@ const commands = {
         terminalProjection: terminalProjection ?? { mode: 'none' },
         ...(images && { images }),
       },
-    });
+    }, now());
   },
-  cancel: (taskId) => cloud.cancelTask(tenant, taskId, 'user'),
-  steer: (taskId, text, images) => cloud.steerTask(tenant, taskId, { text, ...(images && { images }) }),
+  cancel: (taskId) => runs.cancel(tenant, runOf(taskId), 'user', now()).then(() => null),
+  steer: (taskId, text, images) => runs.steer(tenant, taskId, { steerId: randomUUID(), text, ...(images && { images }) }, now()),
   heard: () => heard,
   lose: (...types) => {
     lost = types;
@@ -233,9 +229,9 @@ const commands = {
   online: listen,
   /** What the product reads of a task. */
   task: async (taskId) => {
-    const attempt = await cloud.readTaskAttempt(tenant, taskId);
-    const result = await cloud.readTaskResult(tenant, taskId);
-    return { attempt, result };
+    const attempt = await runs.attempt(tenant, taskId);
+    const result = await runs.terminal(tenant, taskId);
+    return { status: attempt?.phase.phase, result: result?.envelope.payload };
   },
   /** The digest of the bytes that the store holds under this id, when they are committed. */
   content: async (blobId) => {

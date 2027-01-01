@@ -5,7 +5,7 @@
 //! from a file that the agent wrote. No driver can know every such way, so this is the one place
 //! that all of them pass.
 
-use byok_runtime::{Event, FailureClass, McpServer, ProviderKey, SearchKeys, ToolText, TurnEnd};
+use byok_brain::{Event, FailureClass, McpServer, ProviderKey, SearchKeys, ToolText, TurnEnd};
 use zeroize::Zeroizing;
 
 const REDACTED: &str = "[redacted]";
@@ -142,7 +142,7 @@ impl Redactor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use byok_runtime::{Evidence, MAX_TOOL_TEXT};
+    use byok_brain::{Evidence, MAX_TOOL_TEXT};
 
     const RANDOM: &str = "9f86d081884c7d659a2feaa0c55ad015";
 

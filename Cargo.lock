@@ -353,6 +353,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "byok-brain"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "byok-brain",
+ "byok-kernel",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "byok-channels"
 version = "0.1.0"
 dependencies = [
@@ -416,9 +430,9 @@ dependencies = [
  "async-trait",
  "base16ct",
  "base64 0.23.1",
+ "byok-brain",
  "byok-kernel",
  "byok-platform",
- "byok-runtime",
  "byok-store",
  "byok-wire",
  "bytes",
@@ -450,10 +464,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "byok-brain",
  "byok-device",
  "byok-kernel",
  "byok-platform",
- "byok-runtime",
  "byok-store",
  "byok-wire",
  "bytes",
@@ -541,20 +555,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "byok-runtime"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "byok-kernel",
- "byok-runtime",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "zeroize",
-]
-
-[[package]]
 name = "byok-store"
 version = "0.1.0"
 dependencies = [
@@ -611,12 +611,12 @@ dependencies = [
  "base16ct",
  "base64 0.23.1",
  "byok-bot-collaboration",
+ "byok-brain",
  "byok-cli",
  "byok-device",
  "byok-host",
  "byok-kernel",
  "byok-platform",
- "byok-runtime",
  "byok-store",
  "byok-wire",
  "byok-worker",

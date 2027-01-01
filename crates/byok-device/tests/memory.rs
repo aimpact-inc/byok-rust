@@ -3,6 +3,8 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{Brain as _, Descriptor};
 use byok_device::executions::{Declined, Work, Workspaces as _};
 use byok_device::gateway::Tools as _;
 use byok_device::home::{Access, DeviceRoot};
@@ -16,8 +18,6 @@ use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId};
 use byok_platform::directory::Directory;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Runtime as _};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
@@ -362,9 +362,9 @@ impl Admission for Product {
     async fn admit(&self, _: &Offer, _: &str, place: &Place) -> Result<Work, Declined> {
         Ok(Work {
             images: None,
-            runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+            brain: Arc::new(ScriptedBrain::new(Descriptor {
                 mcp_servers: true,
-                ..ScriptedRuntime::plain().descriptor().clone()
+                ..ScriptedBrain::plain().descriptor().clone()
             })),
             launch: place.launch(BTreeMap::new()),
             prompt: String::new(),

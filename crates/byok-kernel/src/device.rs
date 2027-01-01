@@ -79,11 +79,11 @@ pub enum Report {
         retryable: bool,
     },
     Cancelled,
-    /// The daemon restarted and cannot prove what the runtime did. Never retryable.
+    /// The daemon restarted and cannot prove what the brain did. Never retryable.
     Interrupted,
 }
 
-/// The runtime that admission chose.
+/// The brain that admission chose.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Runner {
     pub executor: Executor,
@@ -116,7 +116,7 @@ pub enum Input {
     Offer(Offer),
     Cancel,
     /// The state holds no trace of a steer, so these rules cannot see a repetition. The inbox of
-    /// the device gives each steer once, unless handing it to the runtime failed.
+    /// the device gives each steer once, unless handing it to the brain failed.
     Steer {
         sealed: bool,
     },
@@ -149,7 +149,7 @@ pub enum Input {
 
     // Facts of the device.
     Admitted(Runner),
-    /// Admission, the runtime, a limit, a shutdown, or a worker that died by itself ended the
+    /// Admission, the brain, a limit, a shutdown, or a worker that died by itself ended the
     /// execution.
     Fail {
         reason: String,
@@ -171,7 +171,7 @@ pub enum Input {
     /// The proof failed. The device chooses the pace of the next try.
     StopFailed,
     ApprovalRequested(ApprovalId),
-    /// A user of this device, a timeout, or a request that the runtime withdrew.
+    /// A user of this device, a timeout, or a request that the brain withdrew.
     DeviceDecided {
         approval: ApprovalId,
         verdict: Verdict,
@@ -242,16 +242,16 @@ pub enum Effect {
         approval: ApprovalId,
         allowed: bool,
     },
-    /// Answer the runtime.
+    /// Answer the brain.
     Answer {
         approval: ApprovalId,
         verdict: Verdict,
     },
-    /// Hand the steer to the runtime. When the runtime refuses it, the device does what
-    /// [`Effect::RefuseSteer`] says before it acknowledges the steer. While the runtime has not
+    /// Hand the steer to the brain. When the brain refuses it, the device does what
+    /// [`Effect::RefuseSteer`] says before it acknowledges the steer. While the brain has not
     /// answered, there is no acknowledgement.
     Steer,
-    /// Tell the coordinator that the steer did not reach the runtime.
+    /// Tell the coordinator that the steer did not reach the brain.
     RefuseSteer(NotSteered),
     /// A turn that has ended waits for an acceptance before it completes. After a refusal the device
     /// gives [`Input::Fail`].
@@ -260,14 +260,14 @@ pub enum Effect {
     },
 }
 
-/// Why a steer did not reach the runtime.
+/// Why a steer did not reach the brain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NotSteered {
-    /// The runtime cannot steer.
+    /// The brain cannot steer.
     Unsupported,
     /// No turn runs: not yet, not any more, or this device does not know the execution.
     NotActive,
-    /// The runtime takes no text of this length. Only the runtime knows that, so no rule says it.
+    /// The brain takes no text of this length. Only the brain knows that, so no rule says it.
     TooLong,
     /// What the steer names is not what the coordinator says it is. No rule reads that either.
     Invalid,
@@ -329,7 +329,7 @@ pub enum Refusal {
     NotWaiting,
     #[error("too many approval requests wait")]
     TooManyApprovals,
-    #[error("the runtime cannot steer")]
+    #[error("the brain cannot steer")]
     SteerUnsupported,
     #[error("the steer is not sealed like the input of the execution")]
     SteerSealing,
@@ -687,7 +687,7 @@ impl Execution {
         let Some(position) = approvals.iter().position(|waiting| waiting == approval) else {
             return refuse(Refusal::NotWaiting, []);
         };
-        // The Host hears of the decision before the runtime goes on.
+        // The Host hears of the decision before the brain goes on.
         let first = (position == 0).then(|| Effect::TellHost {
             approval: approval.clone(),
             allowed: verdict == Verdict::Allow,

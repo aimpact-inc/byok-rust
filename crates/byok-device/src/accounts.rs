@@ -1,18 +1,18 @@
-//! Device-managed accounts per multi-account runtime (`ADR-0066`, `M4-13`).
+//! Device-managed accounts per multi-account brain (`ADR-0066`, `M4-13`).
 //!
 //! Each managed account is an isolated CLI configuration directory under
-//! `<root>/accounts/<runtime>/<accountId>/home` (mode `0700` on Unix), listed in
+//! `<root>/accounts/<brain>/<accountId>/home` (mode `0700` on Unix), listed in
 //! `<root>/accounts/accounts.json` (mode `0600` on Unix). The SDK never reads, copies, or stores
-//! OAuth token bytes (`I9`, `ADR-0066 D8.1`); each runtime CLI owns its own credentials and the
+//! OAuth token bytes (`I9`, `ADR-0066 D8.1`); each brain CLI owns its own credentials and the
 //! device delegates status/usage probing to `byok-worker`.
 
 use crate::home::DeviceRoot;
+use byok_brain::{
+    AccountConfig, AccountIdentity, AccountStatus, AccountUsage, Brain, Descriptor, Launch,
+    OpenError,
+};
 use byok_platform::directory::{Directory, FileVersion, ReplaceError};
 use byok_platform::key_store::{self, KeyStoreError};
-use byok_runtime::{
-    AccountConfig, AccountIdentity, AccountStatus, AccountUsage, Descriptor, Launch, OpenError,
-    Runtime,
-};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,7 +39,7 @@ const OUTPUT_MAX_BYTES: usize = 64 * 1024;
 const CODE_MAX_BYTES: usize = 4096;
 /// Maximum display label length in Unicode scalar values (mirrors TS `ACCOUNT_LABEL_MAX`).
 pub const ACCOUNT_LABEL_MAX: usize = 64;
-/// Reserved identifier naming the runtime's own system default configuration directory.
+/// Reserved identifier naming the brain's own system default configuration directory.
 pub const DEFAULT_ACCOUNT_ID: &str = "default";
 
 type KeychainCleaner =
@@ -74,21 +74,21 @@ impl AccountLookupError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AccountError {
-    #[error("runtime `{0}` does not support multiple accounts")]
+    #[error("brain `{0}` does not support multiple accounts")]
     Unsupported(String),
-    #[error("account `{1}` was not found for runtime `{0}`")]
+    #[error("account `{1}` was not found for brain `{0}`")]
     NotFound(String, String),
     #[error("the system default account cannot be deleted or paused")]
     DefaultImmutable,
     #[error("account identity is invalid: {0}")]
     InvalidIdentity(&'static str),
-    #[error("the runtime did not report a signed-in account email")]
+    #[error("the brain did not report a signed-in account email")]
     MissingIdentity,
-    #[error("that account is already registered for runtime `{0}`")]
+    #[error("that account is already registered for brain `{0}`")]
     Duplicate(String),
     #[error("the account store file is invalid: {0}")]
     StoreInvalid(&'static str),
-    #[error("the runtime does not declare login arguments")]
+    #[error("the brain does not declare login arguments")]
     LoginUnsupported,
     #[error("a sign-in is already running for that account")]
     LoginBusy,
@@ -97,7 +97,7 @@ pub enum AccountError {
     #[error(transparent)]
     KeyStore(#[from] KeyStoreError),
     #[error(transparent)]
-    Runtime(#[from] OpenError),
+    Brain(#[from] OpenError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -112,7 +112,7 @@ pub type Result<T, E = AccountError> = std::result::Result<T, E>;
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAccount {
     pub id: String,
-    pub runtime: String,
+    pub brain: String,
     pub label: String,
     pub identity: AccountIdentity,
     pub paused: bool,
@@ -122,7 +122,7 @@ pub struct ManagedAccount {
     pub created_at: String,
 }
 
-/// One entry in a runtime's account list, including the implicit system default sign-in.
+/// One entry in a brain's account list, including the implicit system default sign-in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountEntry {
     Default,
@@ -133,7 +133,7 @@ pub enum AccountEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAccount {
     pub id: String,
-    pub runtime: String,
+    pub brain: String,
     pub config_dir: PathBuf,
 }
 
@@ -153,7 +153,7 @@ pub struct LoginPlan {
     pub args: Vec<String>,
 }
 
-/// Non-secret sign-in challenge parsed from a runtime login command's output.
+/// Non-secret sign-in challenge parsed from a brain login command's output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignInChallenge {
     pub url: Option<String>,
@@ -218,7 +218,7 @@ impl Drop for LoginSlot<'_> {
     }
 }
 
-/// Thread-safe registry of isolated per-runtime CLI accounts under one locked [`DeviceRoot`].
+/// Thread-safe registry of isolated per-brain CLI accounts under one locked [`DeviceRoot`].
 pub struct Accounts {
     root_path: PathBuf,
     configs: BTreeMap<String, AccountConfig>,
@@ -231,7 +231,7 @@ impl fmt::Debug for Accounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = self.state().accounts.len();
         f.debug_struct("Accounts")
-            .field("runtimes", &self.configs.keys().collect::<Vec<_>>())
+            .field("brains", &self.configs.keys().collect::<Vec<_>>())
             .field("count", &count)
             .finish_non_exhaustive()
     }
@@ -279,88 +279,88 @@ impl Accounts {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn config(&self, runtime: &str) -> Result<&AccountConfig> {
+    fn config(&self, brain: &str) -> Result<&AccountConfig> {
         self.configs
-            .get(runtime)
-            .ok_or_else(|| AccountError::Unsupported(runtime.to_owned()))
+            .get(brain)
+            .ok_or_else(|| AccountError::Unsupported(brain.to_owned()))
     }
 
-    /// Lists all accounts of `runtime` in display order, starting with [`AccountEntry::Default`].
-    pub fn list(&self, runtime: &str) -> Vec<AccountEntry> {
+    /// Lists all accounts of `brain` in display order, starting with [`AccountEntry::Default`].
+    pub fn list(&self, brain: &str) -> Vec<AccountEntry> {
         let state = self.state();
         std::iter::once(AccountEntry::Default)
             .chain(
                 state
                     .accounts
                     .iter()
-                    .filter(|account| account.runtime == runtime)
+                    .filter(|account| account.brain == brain)
                     .cloned()
                     .map(AccountEntry::Managed),
             )
             .collect()
     }
 
-    /// Lists managed accounts (all runtimes when `runtime` is `None`), preserving stored order.
-    pub fn list_managed(&self, runtime: Option<&str>) -> Vec<ManagedAccount> {
+    /// Lists managed accounts (all brains when `brain` is `None`), preserving stored order.
+    pub fn list_managed(&self, brain: Option<&str>) -> Vec<ManagedAccount> {
         let state = self.state();
         state
             .accounts
             .iter()
-            .filter(|account| runtime.is_none_or(|wanted| account.runtime == wanted))
+            .filter(|account| brain.is_none_or(|wanted| account.brain == wanted))
             .cloned()
             .collect()
     }
 
     /// Returns one managed account record without touching any credential files.
-    pub fn get(&self, runtime: &str, id: &str) -> Option<ManagedAccount> {
+    pub fn get(&self, brain: &str, id: &str) -> Option<ManagedAccount> {
         let state = self.state();
         state
             .accounts
             .iter()
-            .find(|account| account.runtime == runtime && account.id == id)
+            .find(|account| account.brain == brain && account.id == id)
             .cloned()
     }
 
-    /// Returns whether `runtime` declares multi-account isolation on this device.
-    pub fn supports(&self, runtime: &str) -> bool {
-        self.configs.contains_key(runtime)
+    /// Returns whether `brain` declares multi-account isolation on this device.
+    pub fn supports(&self, brain: &str) -> bool {
+        self.configs.contains_key(brain)
     }
 
     /// Returns the canonical configuration directory for a registered managed account (even if
     /// paused, for status/quota reads and re-login). Returns `None` if unsupported or unknown.
-    pub fn account_dir(&self, runtime: &str, id: &str) -> Option<PathBuf> {
-        if !self.configs.contains_key(runtime) || !valid_runtime(runtime) || !valid_uuid(id) {
+    pub fn account_dir(&self, brain: &str, id: &str) -> Option<PathBuf> {
+        if !self.configs.contains_key(brain) || !valid_brain(brain) || !valid_uuid(id) {
             return None;
         }
         let state = self.state();
         state
             .accounts
             .iter()
-            .any(|account| account.runtime == runtime && account.id == id)
-            .then(|| self.home_path(runtime, id))
+            .any(|account| account.brain == brain && account.id == id)
+            .then(|| self.home_path(brain, id))
     }
 
-    /// Resolves a managed account for task execution, failing closed for unsupported runtimes,
+    /// Resolves a managed account for task execution, failing closed for unsupported brains,
     /// unknown/deleted accounts, paused accounts, or missing directories.
     pub fn resolve_for_launch(
         &self,
-        runtime: &str,
+        brain: &str,
         id: &str,
     ) -> std::result::Result<PathBuf, AccountLookupError> {
-        if !self.configs.contains_key(runtime) {
+        if !self.configs.contains_key(brain) {
             return Err(AccountLookupError::Unsupported);
         }
-        if !valid_runtime(runtime) || !valid_uuid(id) {
+        if !valid_brain(brain) || !valid_uuid(id) {
             return Err(AccountLookupError::NotFound);
         }
-        let account = self.get(runtime, id).ok_or(AccountLookupError::NotFound)?;
+        let account = self.get(brain, id).ok_or(AccountLookupError::NotFound)?;
         if account.paused {
             return Err(AccountLookupError::Paused);
         }
         if account.verification_required {
             return Err(AccountLookupError::VerificationRequired);
         }
-        let home = self.home_path(runtime, id);
+        let home = self.home_path(brain, id);
         if !home.is_dir() {
             return Err(AccountLookupError::DirectoryMissing);
         }
@@ -369,19 +369,19 @@ impl Accounts {
 
     /// Allocates a fresh `0700` isolated directory for a sign-in. The account is not registered
     /// until [`Self::commit`] succeeds (`ADR-0066 D8.3`).
-    pub fn allocate(&self, runtime: &str) -> Result<PendingAccount> {
-        self.config(runtime)?;
-        if !valid_runtime(runtime) {
-            return Err(AccountError::InvalidIdentity("invalid runtime name"));
+    pub fn allocate(&self, brain: &str) -> Result<PendingAccount> {
+        self.config(brain)?;
+        if !valid_brain(brain) {
+            return Err(AccountError::InvalidIdentity("invalid brain name"));
         }
         let id = Uuid::new_v4().hyphenated().to_string();
-        let rel = Path::new(runtime).join(&id).join(HOME_DIR);
+        let rel = Path::new(brain).join(&id).join(HOME_DIR);
         let state = self.state();
         state.directory.create_dir_all(&rel)?;
         let config_dir = Directory::full_path(&self.root_path.join(rel))?;
         Ok(PendingAccount {
             id,
-            runtime: runtime.to_owned(),
+            brain: brain.to_owned(),
             config_dir,
         })
     }
@@ -395,8 +395,8 @@ impl Accounts {
         label: Option<&str>,
         default_identity: Option<&AccountIdentity>,
     ) -> Result<ManagedAccount> {
-        self.config(&pending.runtime)?;
-        if !valid_runtime(&pending.runtime) || !valid_uuid(&pending.id) {
+        self.config(&pending.brain)?;
+        if !valid_brain(&pending.brain) || !valid_uuid(&pending.id) {
             return Err(AccountError::InvalidIdentity("invalid account identity"));
         }
         if identity
@@ -411,14 +411,14 @@ impl Accounts {
             || state
                 .accounts
                 .iter()
-                .filter(|existing| existing.runtime == pending.runtime && existing.id != pending.id)
+                .filter(|existing| existing.brain == pending.brain && existing.id != pending.id)
                 .any(|existing| existing.identity.same_account(&identity));
         if is_duplicate {
-            return Err(AccountError::Duplicate(pending.runtime.clone()));
+            return Err(AccountError::Duplicate(pending.brain.clone()));
         }
         let account = ManagedAccount {
             id: pending.id.clone(),
-            runtime: pending.runtime.clone(),
+            brain: pending.brain.clone(),
             label: sanitize_label(label.unwrap_or("")),
             identity,
             paused: false,
@@ -426,7 +426,7 @@ impl Accounts {
             created_at: now_rfc3339(),
         };
         let mut next = state.accounts.clone();
-        next.retain(|existing| !(existing.runtime == account.runtime && existing.id == account.id));
+        next.retain(|existing| !(existing.brain == account.brain && existing.id == account.id));
         next.push(account.clone());
         save_accounts(&state.directory, &next)?;
         state.accounts = next;
@@ -436,7 +436,7 @@ impl Accounts {
     /// Updates a managed account's verified identity after re-login.
     pub fn update_identity(
         &self,
-        runtime: &str,
+        brain: &str,
         id: &str,
         identity: AccountIdentity,
         default_identity: Option<&AccountIdentity>,
@@ -455,25 +455,25 @@ impl Accounts {
         if !state
             .accounts
             .iter()
-            .any(|account| account.runtime == runtime && account.id == id)
+            .any(|account| account.brain == brain && account.id == id)
         {
-            return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()));
+            return Err(AccountError::NotFound(brain.to_owned(), id.to_owned()));
         }
         let is_duplicate = default_identity.is_some_and(|def| def.same_account(&identity))
             || state
                 .accounts
                 .iter()
-                .filter(|existing| existing.runtime == runtime && existing.id != id)
+                .filter(|existing| existing.brain == brain && existing.id != id)
                 .any(|existing| existing.identity.same_account(&identity));
         if is_duplicate {
-            return Err(AccountError::Duplicate(runtime.to_owned()));
+            return Err(AccountError::Duplicate(brain.to_owned()));
         }
         let mut next = state.accounts.clone();
         let Some(entry) = next
             .iter_mut()
-            .find(|account| account.runtime == runtime && account.id == id)
+            .find(|account| account.brain == brain && account.id == id)
         else {
-            return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()));
+            return Err(AccountError::NotFound(brain.to_owned(), id.to_owned()));
         };
         entry.identity = identity;
         entry.verification_required = false;
@@ -484,74 +484,74 @@ impl Accounts {
     }
 
     /// Updates a managed account's display label (trimmed and capped at [`ACCOUNT_LABEL_MAX`] chars).
-    pub fn rename(&self, runtime: &str, id: &str, label: &str) -> Result<ManagedAccount> {
+    pub fn rename(&self, brain: &str, id: &str, label: &str) -> Result<ManagedAccount> {
         if id == DEFAULT_ACCOUNT_ID {
             return Err(AccountError::DefaultImmutable);
         }
-        self.update_account(runtime, id, |account| {
+        self.update_account(brain, id, |account| {
             account.label = sanitize_label(label);
         })
     }
 
     /// Pauses or resumes a managed account. Paused accounts fail closed on launch (`I11`).
-    pub fn set_paused(&self, runtime: &str, id: &str, paused: bool) -> Result<ManagedAccount> {
+    pub fn set_paused(&self, brain: &str, id: &str, paused: bool) -> Result<ManagedAccount> {
         if id == DEFAULT_ACCOUNT_ID {
             return Err(AccountError::DefaultImmutable);
         }
-        self.update_account(runtime, id, |account| {
+        self.update_account(brain, id, |account| {
             account.paused = paused;
         })
     }
 
     /// Deletes a managed account: cleans matching macOS keychain items first (while symlinks can
     /// still resolve), removes the registry record atomically, then removes the isolated directory.
-    pub fn delete(&self, runtime: &str, id: &str) -> Result<()> {
+    pub fn delete(&self, brain: &str, id: &str) -> Result<()> {
         if id == DEFAULT_ACCOUNT_ID {
             return Err(AccountError::DefaultImmutable);
         }
-        let cfg = self.config(runtime)?.clone();
-        if !valid_runtime(runtime) || !valid_uuid(id) {
-            return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()));
+        let cfg = self.config(brain)?.clone();
+        if !valid_brain(brain) || !valid_uuid(id) {
+            return Err(AccountError::NotFound(brain.to_owned(), id.to_owned()));
         }
-        if self.get(runtime, id).is_none() {
-            return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()));
+        if self.get(brain, id).is_none() {
+            return Err(AccountError::NotFound(brain.to_owned(), id.to_owned()));
         }
-        let _slot = self.lock_login(runtime, &LoginTarget::Account(id.to_owned()))?;
-        let home = self.home_path(runtime, id);
+        let _slot = self.lock_login(brain, &LoginTarget::Account(id.to_owned()))?;
+        let home = self.home_path(brain, id);
         cleanup_keychain(&self.cleaner, &cfg, &home)?;
         {
             let mut state = self.state();
             let mut next = state.accounts.clone();
             let before = next.len();
-            next.retain(|account| !(account.runtime == runtime && account.id == id));
+            next.retain(|account| !(account.brain == brain && account.id == id));
             if next.len() == before {
-                return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()));
+                return Err(AccountError::NotFound(brain.to_owned(), id.to_owned()));
             }
             save_accounts(&state.directory, &next)?;
             state.accounts = next;
         }
-        remove_account_dir(&self.root_path, runtime, id)
+        remove_account_dir(&self.root_path, brain, id)
     }
 
     /// Cleans up the directory and keychain items of an unregistered sign-in.
-    pub fn discard(&self, runtime: &str, id: &str) -> Result<()> {
-        let cfg = self.config(runtime)?;
-        if !valid_runtime(runtime) || !valid_uuid(id) {
+    pub fn discard(&self, brain: &str, id: &str) -> Result<()> {
+        let cfg = self.config(brain)?;
+        if !valid_brain(brain) || !valid_uuid(id) {
             return Err(AccountError::InvalidIdentity("invalid account identity"));
         }
         let state = self.state();
         if state
             .accounts
             .iter()
-            .any(|account| account.runtime == runtime && account.id == id)
+            .any(|account| account.brain == brain && account.id == id)
         {
             return Err(AccountError::InvalidIdentity(
                 "account is already registered",
             ));
         }
-        let home = self.home_path(runtime, id);
+        let home = self.home_path(brain, id);
         let keychain_result = cleanup_keychain(&self.cleaner, cfg, &home);
-        let dir_result = remove_account_dir(&self.root_path, runtime, id);
+        let dir_result = remove_account_dir(&self.root_path, brain, id);
         keychain_result?;
         dir_result
     }
@@ -559,20 +559,20 @@ impl Accounts {
     /// Prepares the isolated environment and declarative login arguments for `target`.
     pub fn prepare_login(
         &self,
-        runtime: &str,
+        brain: &str,
         target: &LoginTarget,
         mut env: BTreeMap<OsString, OsString>,
     ) -> Result<LoginPlan> {
-        let cfg = self.config(runtime)?.clone();
+        let cfg = self.config(brain)?.clone();
         if cfg.login_args.is_empty() {
             return Err(AccountError::LoginUnsupported);
         }
         let pending = match target {
             LoginTarget::Default => None,
             LoginTarget::New => {
-                let pending = self.allocate(runtime)?;
+                let pending = self.allocate(brain)?;
                 if let Err(error) = cfg.apply_env(&mut env, &pending.config_dir) {
-                    let _ = self.discard(runtime, &pending.id);
+                    let _ = self.discard(brain, &pending.id);
                     return Err(error.into());
                 }
                 Some(pending)
@@ -582,8 +582,8 @@ impl Accounts {
                     return Err(AccountError::DefaultImmutable);
                 }
                 let dir = self
-                    .account_dir(runtime, id)
-                    .ok_or_else(|| AccountError::NotFound(runtime.to_owned(), id.to_owned()))?;
+                    .account_dir(brain, id)
+                    .ok_or_else(|| AccountError::NotFound(brain.to_owned(), id.to_owned()))?;
                 cfg.apply_env(&mut env, &dir)?;
                 None
             }
@@ -595,28 +595,28 @@ impl Accounts {
         })
     }
 
-    /// Probes non-secret sign-in status through `runtime` (which delegates to `byok-worker`).
+    /// Probes non-secret sign-in status through `brain` (which delegates to `byok-worker`).
     pub async fn probe_status(
         &self,
-        runtime: &dyn Runtime,
+        brain: &dyn Brain,
         account: Option<&str>,
         mut launch: Launch,
     ) -> Result<AccountStatus> {
         if let Some(id) = account {
-            self.apply_probe_env(runtime.descriptor().id.as_str(), id, &mut launch)?;
+            self.apply_probe_env(brain.descriptor().id.as_str(), id, &mut launch)?;
         }
-        Ok(runtime.account_status(launch).await?)
+        Ok(brain.account_status(launch).await?)
     }
 
-    /// Probes non-secret account quota/usage through `runtime` (which delegates to `byok-worker`).
+    /// Probes non-secret account quota/usage through `brain` (which delegates to `byok-worker`).
     pub async fn probe_usage(
         &self,
-        runtime: &dyn Runtime,
+        brain: &dyn Brain,
         account: Option<&str>,
         mut launch: Launch,
     ) -> Result<AccountUsage> {
-        let runtime_id = runtime.descriptor().id.as_str();
-        if let Some(cfg) = self.configs.get(runtime_id)
+        let brain_id = brain.descriptor().id.as_str();
+        if let Some(cfg) = self.configs.get(brain_id)
             && !cfg.usage_probe
         {
             return Ok(AccountUsage::Unsupported {
@@ -624,24 +624,24 @@ impl Accounts {
             });
         }
         if let Some(id) = account {
-            self.apply_probe_env(runtime_id, id, &mut launch)?;
+            self.apply_probe_env(brain_id, id, &mut launch)?;
         }
-        Ok(runtime.account_usage(launch).await?)
+        Ok(brain.account_usage(launch).await?)
     }
 
     /// Probes non-secret usage and projects it into a normalized [`crate::pace::AccountCapacitySnapshot`]
     /// using only declarative [`crate::pace::PaceConfig`]. Missing config falls back to `Unknown`.
     pub async fn probe_capacity(
         &self,
-        runtime: &dyn Runtime,
+        brain: &dyn Brain,
         account: Option<&str>,
         launch: Launch,
         pace_config: &crate::pace::PaceConfig,
         observed_at: u64,
     ) -> Result<crate::pace::AccountCapacitySnapshot> {
-        let usage = self.probe_usage(runtime, account, launch).await?;
+        let usage = self.probe_usage(brain, account, launch).await?;
         let key = crate::pace::AccountKey::new(
-            runtime.descriptor().id.as_str(),
+            brain.descriptor().id.as_str(),
             account.unwrap_or(DEFAULT_ACCOUNT_ID),
         );
         let cfg = pace_config.account(&key);
@@ -653,16 +653,16 @@ impl Accounts {
         ))
     }
 
-    /// Runs the runtime's login command when it can finish without reading a pasted code.
+    /// Runs the brain's login command when it can finish without reading a pasted code.
     pub async fn run_login(
         &self,
-        runtime: &dyn Runtime,
+        brain: &dyn Brain,
         executable: &Path,
         target: LoginTarget,
         base_launch: Launch,
         deadline: Duration,
     ) -> Result<LoginOutcome> {
-        self.login(runtime, executable, target, base_launch, deadline, None)
+        self.login(brain, executable, target, base_launch, deadline, None)
             .await
     }
 
@@ -672,7 +672,7 @@ impl Accounts {
     /// proceeds to identity verification and updates the registry before reporting success.
     pub async fn run_login_interactive(
         &self,
-        runtime: &dyn Runtime,
+        brain: &dyn Brain,
         executable: &Path,
         target: LoginTarget,
         base_launch: Launch,
@@ -680,7 +680,7 @@ impl Accounts {
         interaction: LoginInteraction,
     ) -> Result<LoginOutcome> {
         self.login(
-            runtime,
+            brain,
             executable,
             target,
             base_launch,
@@ -692,26 +692,24 @@ impl Accounts {
 
     async fn login(
         &self,
-        runtime: &dyn Runtime,
+        brain: &dyn Brain,
         executable: &Path,
         target: LoginTarget,
         base_launch: Launch,
         deadline: Duration,
         interaction: Option<LoginInteraction>,
     ) -> Result<LoginOutcome> {
-        let runtime_id = runtime.descriptor().id.as_str();
-        let origins = &self.config(runtime_id)?.login_origins;
-        let _slot = self.lock_login(runtime_id, &target)?;
+        let brain_id = brain.descriptor().id.as_str();
+        let origins = &self.config(brain_id)?.login_origins;
+        let _slot = self.lock_login(brain_id, &target)?;
         let LoginPlan {
             pending,
             env,
             args: login_args,
-        } = self.prepare_login(runtime_id, &target, base_launch.env.clone())?;
+        } = self.prepare_login(brain_id, &target, base_launch.env.clone())?;
         if let LoginTarget::Account(id) = &target {
             // The CLI can replace its credentials before the identity probe runs.
-            self.update_account(runtime_id, id, |account| {
-                account.verification_required = true
-            })?;
+            self.update_account(brain_id, id, |account| account.verification_required = true)?;
         }
         let mut command = Command::new(executable);
         command
@@ -728,15 +726,8 @@ impl Accounts {
             .kill_on_drop(true);
         let result = match run_bounded_login(command, deadline, origins, interaction).await {
             Ok((LoginExit::Exited(true), challenge)) => {
-                self.verify_login(
-                    runtime,
-                    target,
-                    base_launch,
-                    env,
-                    pending.as_ref(),
-                    challenge,
-                )
-                .await
+                self.verify_login(brain, target, base_launch, env, pending.as_ref(), challenge)
+                    .await
             }
             Ok((LoginExit::Exited(false), challenge)) => {
                 let reason = if challenge.url.is_none() {
@@ -753,22 +744,22 @@ impl Accounts {
         if let Some(pending) = pending
             && !matches!(result, Ok(LoginOutcome::Registered(_)))
         {
-            self.discard(runtime_id, &pending.id)?;
+            self.discard(brain_id, &pending.id)?;
         }
         result
     }
 
     async fn verify_login(
         &self,
-        runtime: &dyn Runtime,
+        brain: &dyn Brain,
         target: LoginTarget,
         base_launch: Launch,
         env: BTreeMap<OsString, OsString>,
         pending: Option<&PendingAccount>,
         challenge: SignInChallenge,
     ) -> Result<LoginOutcome> {
-        let runtime_id = runtime.descriptor().id.as_str();
-        let default_status = runtime.account_status(base_launch.clone()).await.ok();
+        let brain_id = brain.descriptor().id.as_str();
+        let default_status = brain.account_status(base_launch.clone()).await.ok();
         let default_identity = match &default_status {
             Some(AccountStatus::SignedIn { identity, .. }) => identity.as_ref(),
             _ => None,
@@ -777,7 +768,7 @@ impl Accounts {
             LoginTarget::Default => {
                 let status = match default_status {
                     Some(status) => status,
-                    None => runtime.account_status(base_launch).await?,
+                    None => brain.account_status(base_launch).await?,
                 };
                 Ok(LoginOutcome::DefaultSignedIn(status))
             }
@@ -785,9 +776,7 @@ impl Accounts {
                 let Some(pending) = pending else {
                     unreachable!("new login always allocates a pending directory");
                 };
-                let status = runtime
-                    .account_status(Launch { env, ..base_launch })
-                    .await?;
+                let status = brain.account_status(Launch { env, ..base_launch }).await?;
                 let AccountStatus::SignedIn {
                     identity: Some(identity),
                     ..
@@ -812,9 +801,7 @@ impl Accounts {
                 }
             }
             LoginTarget::Account(id) => {
-                let status = runtime
-                    .account_status(Launch { env, ..base_launch })
-                    .await?;
+                let status = brain.account_status(Launch { env, ..base_launch }).await?;
                 let AccountStatus::SignedIn {
                     identity: Some(identity),
                     ..
@@ -825,7 +812,7 @@ impl Accounts {
                         challenge,
                     });
                 };
-                match self.update_identity(runtime_id, &id, identity, default_identity) {
+                match self.update_identity(brain_id, &id, identity, default_identity) {
                     Ok(account) => Ok(LoginOutcome::Updated(account)),
                     Err(AccountError::Duplicate(_)) => Ok(LoginOutcome::Failed {
                         reason: "duplicate",
@@ -841,13 +828,13 @@ impl Accounts {
         }
     }
 
-    fn lock_login(&self, runtime: &str, target: &LoginTarget) -> Result<LoginSlot<'_>> {
+    fn lock_login(&self, brain: &str, target: &LoginTarget) -> Result<LoginSlot<'_>> {
         let id = match target {
             LoginTarget::New => "new",
             LoginTarget::Default => DEFAULT_ACCOUNT_ID,
             LoginTarget::Account(id) => id,
         };
-        let key = (runtime.to_owned(), id.to_owned());
+        let key = (brain.to_owned(), id.to_owned());
         if !self.state().logins.insert(key.clone()) {
             return Err(AccountError::LoginBusy);
         }
@@ -857,18 +844,18 @@ impl Accounts {
         })
     }
 
-    fn apply_probe_env(&self, runtime: &str, id: &str, launch: &mut Launch) -> Result<()> {
-        let cfg = self.config(runtime)?;
+    fn apply_probe_env(&self, brain: &str, id: &str, launch: &mut Launch) -> Result<()> {
+        let cfg = self.config(brain)?;
         let dir = self
-            .account_dir(runtime, id)
-            .ok_or_else(|| AccountError::NotFound(runtime.to_owned(), id.to_owned()))?;
+            .account_dir(brain, id)
+            .ok_or_else(|| AccountError::NotFound(brain.to_owned(), id.to_owned()))?;
         cfg.apply_env(&mut launch.env, &dir)?;
         Ok(())
     }
 
     fn update_account(
         &self,
-        runtime: &str,
+        brain: &str,
         id: &str,
         change: impl FnOnce(&mut ManagedAccount),
     ) -> Result<ManagedAccount> {
@@ -876,9 +863,9 @@ impl Accounts {
         let mut next = state.accounts.clone();
         let Some(entry) = next
             .iter_mut()
-            .find(|account| account.runtime == runtime && account.id == id)
+            .find(|account| account.brain == brain && account.id == id)
         else {
-            return Err(AccountError::NotFound(runtime.to_owned(), id.to_owned()));
+            return Err(AccountError::NotFound(brain.to_owned(), id.to_owned()));
         };
         change(entry);
         let updated = entry.clone();
@@ -887,8 +874,8 @@ impl Accounts {
         Ok(updated)
     }
 
-    fn home_path(&self, runtime: &str, id: &str) -> PathBuf {
-        self.root_path.join(runtime).join(id).join(HOME_DIR)
+    fn home_path(&self, brain: &str, id: &str) -> PathBuf {
+        self.root_path.join(brain).join(id).join(HOME_DIR)
     }
 }
 
@@ -1026,8 +1013,8 @@ fn cleanup_keychain(cleaner: &KeychainCleaner, cfg: &AccountConfig, home: &Path)
     Ok(())
 }
 
-fn remove_account_dir(accounts_root: &Path, runtime: &str, id: &str) -> Result<()> {
-    let path = accounts_root.join(runtime).join(id);
+fn remove_account_dir(accounts_root: &Path, brain: &str, id: &str) -> Result<()> {
+    let path = accounts_root.join(brain).join(id);
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1187,10 +1174,10 @@ fn load_accounts(directory: &Directory) -> Result<Vec<ManagedAccount>> {
     }
     let mut seen = BTreeSet::new();
     for account in &parsed.accounts {
-        if !valid_runtime(&account.runtime) || !valid_uuid(&account.id) {
+        if !valid_brain(&account.brain) || !valid_uuid(&account.id) {
             return Err(AccountError::StoreInvalid("invalid account entry"));
         }
-        if !seen.insert((account.runtime.clone(), account.id.clone())) {
+        if !seen.insert((account.brain.clone(), account.id.clone())) {
             return Err(AccountError::StoreInvalid("duplicate account entry"));
         }
     }
@@ -1219,13 +1206,13 @@ fn save_accounts(directory: &Directory, accounts: &[ManagedAccount]) -> Result<(
     Ok(())
 }
 
-fn valid_runtime(runtime: &str) -> bool {
-    let mut bytes = runtime.bytes();
+fn valid_brain(brain: &str) -> bool {
+    let mut bytes = brain.bytes();
     let Some(first) = bytes.next() else {
         return false;
     };
     first.is_ascii_lowercase()
-        && runtime.len() <= 64
+        && brain.len() <= 64
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
@@ -1242,7 +1229,7 @@ fn now_rfc3339() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    byok_wire::v9::date_time(millis)
+    byok_wire::v10::date_time(millis)
 }
 
 #[cfg(test)]
@@ -1250,8 +1237,8 @@ fn now_rfc3339() -> String {
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use byok_brain::{Found, Session};
     use byok_kernel::Executor;
-    use byok_runtime::{Found, Session};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn multi_descriptor(id: &str, env_var: &str, keychain_prefix: Option<&str>) -> Descriptor {
@@ -1265,7 +1252,7 @@ mod tests {
                 login_origins: vec!["https://auth.example".into()],
                 usage_probe: true,
             }),
-            ..byok_runtime::testing::ScriptedRuntime::plain()
+            ..byok_brain::testing::ScriptedBrain::plain()
                 .descriptor()
                 .clone()
         }
@@ -1302,13 +1289,13 @@ mod tests {
             images: false,
             skills: Vec::new(),
             search: None,
-            search_keys: byok_runtime::SearchKeys::default(),
+            search_keys: byok_brain::SearchKeys::default(),
             prepared: None,
         }
     }
 
     #[derive(Clone)]
-    struct StubRuntime {
+    struct StubBrain {
         descriptor: Descriptor,
         seen_envs: Arc<Mutex<Vec<Option<String>>>>,
         status_by_dir: Arc<BTreeMap<String, AccountStatus>>,
@@ -1317,7 +1304,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl Runtime for StubRuntime {
+    impl Brain for StubBrain {
         fn descriptor(&self) -> &Descriptor {
             &self.descriptor
         }
@@ -1474,7 +1461,7 @@ mod tests {
             Ok(p1.config_dir.clone())
         );
 
-        // Wrong runtime cannot resolve another runtime's account ID.
+        // Wrong brain cannot resolve another brain's account ID.
         assert_eq!(
             accounts.resolve_for_launch("beta", &a1.id),
             Err(AccountLookupError::NotFound)
@@ -1503,7 +1490,7 @@ mod tests {
             reopened.resolve_for_launch("alpha", &a1.id),
             Err(AccountLookupError::NotFound)
         );
-        // Deleting a runtime without keychain prefix still removes directory without keychain call.
+        // Deleting a brain without keychain prefix still removes directory without keychain call.
         let pb = reopened.allocate("beta").unwrap();
         reopened
             .commit(&pb, identity("b@example.com", None), None, None)
@@ -1575,7 +1562,7 @@ mod tests {
                 identity: Some(identity("a@example.com", None)),
             },
         );
-        let runtime = StubRuntime {
+        let brain = StubBrain {
             descriptor: desc,
             seen_envs: seen_envs.clone(),
             status_by_dir: Arc::new(status_by_dir),
@@ -1584,12 +1571,12 @@ mod tests {
         };
 
         let default_status = accounts
-            .probe_status(&runtime, None, base_launch(dir.path()))
+            .probe_status(&brain, None, base_launch(dir.path()))
             .await
             .unwrap();
         assert_eq!(default_status, AccountStatus::SignedOut { reason: None });
         let managed_status = accounts
-            .probe_status(&runtime, Some(&account.id), base_launch(dir.path()))
+            .probe_status(&brain, Some(&account.id), base_launch(dir.path()))
             .await
             .unwrap();
         assert!(matches!(
@@ -1600,7 +1587,7 @@ mod tests {
             }
         ));
         let usage = accounts
-            .probe_usage(&runtime, Some(&account.id), base_launch(dir.path()))
+            .probe_usage(&brain, Some(&account.id), base_launch(dir.path()))
             .await
             .unwrap();
         assert!(matches!(usage, AccountUsage::Available { .. }));
@@ -1612,11 +1599,11 @@ mod tests {
                 Some(pending.config_dir.to_str().unwrap().to_owned()),
             ]
         );
-        // Unknown account fails closed before invoking the runtime.
+        // Unknown account fails closed before invoking the brain.
         assert!(matches!(
             accounts
                 .probe_status(
-                    &runtime,
+                    &brain,
                     Some("00000000-0000-4000-8000-000000000099"),
                     base_launch(dir.path())
                 )
@@ -1646,7 +1633,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn relogin_keeps_an_existing_account_when_identity_probe_times_out() {
-        use byok_runtime::{Unavailable, UnavailableCause};
+        use byok_brain::{Unavailable, UnavailableCause};
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1678,7 +1665,7 @@ mod tests {
             cause: UnavailableCause::TimedOut,
             reason: "identity probe timed out".into(),
         });
-        let runtime = StubRuntime {
+        let brain = StubBrain {
             descriptor: desc.clone(),
             seen_envs: Arc::new(Mutex::new(Vec::new())),
             status_by_dir: Arc::new(BTreeMap::new()),
@@ -1688,7 +1675,7 @@ mod tests {
 
         let result = accounts
             .run_login(
-                &runtime,
+                &brain,
                 &login,
                 LoginTarget::Account(account.id.clone()),
                 base_launch(dir.path()),
@@ -1715,16 +1702,16 @@ mod tests {
         assert!(pending.config_dir.is_dir());
         assert_eq!(cleaned.load(Ordering::SeqCst), 0);
         assert!(
-            matches!(&result, Err(AccountError::Runtime(actual)) if actual == &error),
+            matches!(&result, Err(AccountError::Brain(actual)) if actual == &error),
             "{result:?}"
         );
 
-        let runtime = successful_managed_probe(runtime.descriptor.clone());
+        let brain = successful_managed_probe(brain.descriptor.clone());
         for paused in [false, true] {
             accounts.set_paused("alpha", &account.id, paused).unwrap();
             let outcome = accounts
                 .run_login(
-                    &runtime,
+                    &brain,
                     &login,
                     LoginTarget::Account(account.id.clone()),
                     base_launch(dir.path()),
@@ -1755,8 +1742,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn successful_managed_probe(descriptor: Descriptor) -> StubRuntime {
-        StubRuntime {
+    fn successful_managed_probe(descriptor: Descriptor) -> StubBrain {
+        StubBrain {
             descriptor,
             seen_envs: Arc::new(Mutex::new(Vec::new())),
             status_by_dir: Arc::new(BTreeMap::from([
@@ -1784,7 +1771,7 @@ mod tests {
         let root = DeviceRoot::open(&dir.path().canonicalize().unwrap().join("root")).unwrap();
         let desc = multi_descriptor("alpha", "ALPHA_CONFIG_DIR", None);
         let accounts = Accounts::open(&root, std::slice::from_ref(&desc)).unwrap();
-        let runtime = successful_managed_probe(desc);
+        let brain = successful_managed_probe(desc);
         let login = fake_login(
             dir.path(),
             r#"#!/bin/sh
@@ -1810,7 +1797,7 @@ IFS= read -r code && [ "$code" = 'browser-result' ]
         };
         let (outcome, ()) = tokio::join!(
             accounts.run_login_interactive(
-                &runtime,
+                &brain,
                 &login,
                 LoginTarget::New,
                 base_launch(dir.path()),
@@ -1840,7 +1827,7 @@ IFS= read -r code && [ "$code" = 'browser-result' ]
         accounts
             .commit(&old, identity("previous@example.com", None), None, None)
             .unwrap();
-        let runtime = successful_managed_probe(desc);
+        let brain = successful_managed_probe(desc);
         let login = fake_login(
             dir.path(),
             "#!/bin/sh\nprintf 'Visit https://auth.example/sign-in\\n'\nIFS= read -r code\n",
@@ -1851,7 +1838,7 @@ IFS= read -r code && [ "$code" = 'browser-result' ]
             let (stop, cancel) = oneshot::channel();
             let (outcome, _keep_cancel_open) = tokio::join!(
                 accounts.run_login_interactive(
-                    &runtime,
+                    &brain,
                     &login,
                     LoginTarget::New,
                     base_launch(dir.path()),
@@ -1949,7 +1936,7 @@ IFS= read -r code && [ "$code" = 'browser-result' ]
                 identity: Some(identity("DUP@example.com", Some("org-1"))),
             },
         );
-        let runtime = StubRuntime {
+        let brain = StubBrain {
             descriptor: desc,
             seen_envs: Arc::new(Mutex::new(Vec::new())),
             status_by_dir: Arc::new(status_by_dir),
@@ -1959,7 +1946,7 @@ IFS= read -r code && [ "$code" = 'browser-result' ]
 
         let failed = accounts
             .run_login(
-                &runtime,
+                &brain,
                 &fail_script,
                 LoginTarget::New,
                 base_launch(dir.path()),
@@ -1982,7 +1969,7 @@ IFS= read -r code && [ "$code" = 'browser-result' ]
 
         let dup = accounts
             .run_login(
-                &runtime,
+                &brain,
                 &ok_script,
                 LoginTarget::New,
                 base_launch(dir.path()),

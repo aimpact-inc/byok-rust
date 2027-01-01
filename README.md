@@ -1,5 +1,7 @@
 # byok-rust
 
+[Brain 和 wire v10 的切换要求](docs/adr/0029-brain-and-chat.md) · [聊天连接和 onboarding](crates/byok-channels/bridge/README.md)
+
 byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，agent 用用户自己的账号和模型 key 干活。
 
 它重写 [TypeScript 版 byok-sdk](https://github.com/aimpact-inc/byok-sdk)，并在重写时清掉技术债。完成后，这里验证过的结构再带回 TS 版。还在开发，不能用于产品。

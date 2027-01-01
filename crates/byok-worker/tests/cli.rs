@@ -16,16 +16,16 @@ mod gateway_stage;
 mod real;
 mod stage;
 
-use byok_device::gateway::{Gateway, Limits, SubmitResult};
-use byok_device::worker::{WorkerRuntime, Workers};
-use byok_runtime::testing::{Prompts, check_runtime};
-use byok_runtime::{
-    ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Runtime, Session,
+use byok_brain::testing::{Prompts, check_brain};
+use byok_brain::{
+    Brain, ControlError, Event, Evidence, FailureClass, Launch, McpServer, OpenError, Session,
     Skill, ToolText, TurnEnd, UserInput, open, probe,
 };
-use byok_wire::v9::common::TerminalContract;
-use byok_wire::v9::json::Json;
-use byok_wire::v9::{ResultContract, ResultSchema};
+use byok_device::gateway::{Gateway, Limits, SubmitResult};
+use byok_device::worker::{WorkerBrain, Workers};
+use byok_wire::v10::common::TerminalContract;
+use byok_wire::v10::json::Json;
+use byok_wire::v10::{ResultContract, ResultSchema};
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 #[cfg(unix)]
 use real::processes;
@@ -48,17 +48,17 @@ impl Rig {
         (self.agent.can)(read_only, without_asking)
     }
 
-    async fn runtime(&self, launch: &Launch) -> WorkerRuntime {
+    async fn brain(&self, launch: &Launch) -> WorkerBrain {
         let workers = Workers::open(self.program(), &self.stage.path("records")).unwrap();
-        let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
-        let mut runtimes = runtimes.into_iter();
-        let of_agent = |runtime: &WorkerRuntime| runtime.descriptor().id.as_str() == self.agent.id;
-        runtimes.find(of_agent).unwrap()
+        let brains = workers.brains(launch.env.clone()).await.unwrap();
+        let mut brains = brains.into_iter();
+        let of_agent = |brain: &WorkerBrain| brain.descriptor().id.as_str() == self.agent.id;
+        brains.find(of_agent).unwrap()
     }
 
     async fn open(&self, launch: Launch) -> Result<Session, OpenError> {
-        let runtime = self.runtime(&launch).await;
-        timeout(LONG, open(&runtime, launch)).await.unwrap()
+        let brain = self.brain(&launch).await;
+        timeout(LONG, open(&brain, launch)).await.unwrap()
     }
 
     async fn session(&self) -> Session {
@@ -214,12 +214,12 @@ tests! {
 
 async fn passes_the_checks_of_a_driver(rig: Rig) {
     let launch = rig.launch();
-    let runtime = rig.runtime(&launch).await;
+    let brain = rig.brain(&launch).await;
     let prompts = Prompts {
         short: "[[say hi]]",
         endless: "[[endless]]",
     };
-    check_runtime(&runtime, launch, prompts).await;
+    check_brain(&brain, launch, prompts).await;
 }
 
 async fn calls_a_tool_of_the_host(rig: Rig) {
@@ -957,15 +957,15 @@ async fn asks_the_model_for_the_effort(rig: Rig) {
 async fn tells_a_subscription_from_a_key(rig: Rig) {
     let mut launch = rig.launch();
     launch.subscription = true;
-    let runtime = rig.runtime(&launch).await;
-    let refused = probe(&runtime, launch.clone()).await;
+    let brain = rig.brain(&launch).await;
+    let refused = probe(&brain, launch.clone()).await;
     let missing = OpenError::Missing("subscription".into());
     assert_eq!(refused, Err(missing.clone()));
-    let refused = open(&runtime, launch.clone()).await;
+    let refused = open(&brain, launch.clone()).await;
     assert_eq!(refused.map(drop), Err(missing));
 
     (rig.agent.subscribe)(&rig, &mut launch);
-    let found = probe(&runtime, launch.clone()).await.unwrap();
+    let found = probe(&brain, launch.clone()).await.unwrap();
     assert_eq!(Some(found.executable), launch.executable);
 }
 
@@ -1121,7 +1121,7 @@ async fn dies_in_a_turn(rig: Rig) {
     };
     assert_eq!(
         (evidence, class),
-        (Evidence::Structured, FailureClass::RuntimeExited)
+        (Evidence::Structured, FailureClass::BrainExited)
     );
     assert!(message.contains("the agent exited"), "{message}");
     assert_eq!(next(&mut session.events).await, None);
@@ -1138,7 +1138,7 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
     const MARKER: &str = "sk-marker-7f3a-0000000000";
     let rig = Rig::new(&CODEX);
     let mut launch = rig.launch();
-    launch.provider_key = Some(byok_runtime::ProviderKey::new(MARKER.into()));
+    launch.provider_key = Some(byok_brain::ProviderKey::new(MARKER.into()));
     let mut session = rig.open(launch).await.unwrap();
     let env = rig.stage.path("tool.env");
     let order = format!("[[run env > '{}']]", env.display());
@@ -1165,7 +1165,7 @@ async fn the_key_reaches_the_provider_and_nothing_else() {
 
     // Codex passes on what the provider says, and keeps it in its own files.
     let mut launch = rig.launch();
-    launch.provider_key = Some(byok_runtime::ProviderKey::new(MARKER.into()));
+    launch.provider_key = Some(byok_brain::ProviderKey::new(MARKER.into()));
     let mut session = rig.open(launch).await.unwrap();
     let (_, end) = ask(&mut session, "[[quote]]").await;
     let TurnEnd::Failed { message, .. } = end else {
@@ -1239,17 +1239,17 @@ async fn a_server_of_the_host_that_is_not_there_refuses_the_session() {
 #[cfg(unix)]
 mod local_account_routing {
     use super::*;
+    use byok_brain::AccountIdentity;
     use byok_device::accounts::Accounts;
+    use byok_device::brains::{Brains, Candidate};
     use byok_device::home::DeviceRoot;
     use byok_device::identity::Secrets;
     use byok_device::providers::Providers;
-    use byok_device::runtimes::{Candidate, Runtimes};
     use byok_platform::key_store::KeyStoreError;
-    use byok_runtime::AccountIdentity;
-    use byok_wire::v9::Checked;
-    use byok_wire::v9::common::{HarnessId, Uuid};
-    use byok_wire::v9::lifecycle::DeclineCode;
-    use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget};
+    use byok_wire::v10::Checked;
+    use byok_wire::v10::common::{HarnessId, Uuid};
+    use byok_wire::v10::lifecycle::DeclineCode;
+    use byok_wire::v10::offer::{ExecutionTarget, HarnessSelection, HarnessTarget};
     use std::path::{Path, PathBuf};
 
     struct NoSecrets;
@@ -1285,7 +1285,7 @@ mod local_account_routing {
     async fn check(agent: &'static real::Agent) {
         let rig = Rig::new(agent);
         let launch = rig.launch();
-        let rt = rig.runtime(&launch).await;
+        let rt = rig.brain(&launch).await;
         let desc = rt.descriptor().clone();
         let id = desc.id.as_str();
         let var = desc.accounts.as_ref().unwrap().config_dir_env.as_str();
@@ -1314,11 +1314,11 @@ mod local_account_routing {
             )
             .unwrap();
         let candidates = vec![Candidate {
-            runtime: Arc::new(rt),
+            brain: Arc::new(rt),
             executable: launch.executable.clone(),
         }];
-        let runtimes = Runtimes::new(candidates, providers).with_accounts(accounts.clone());
-        let scan = runtimes
+        let brains = Brains::new(candidates, providers).with_accounts(accounts.clone());
+        let scan = brains
             .scan(&root.recover().await, launch.env.clone(), false)
             .await
             .unwrap();
@@ -1345,12 +1345,12 @@ mod local_account_routing {
             (None, &default, managed),
         ] {
             let before = session_files(other);
-            let chosen = runtimes
+            let chosen = brains
                 .choose(&target(which), launch.clone(), false)
                 .await
                 .unwrap();
             assert_eq!(chosen.launch.env[OsStr::new(var)], expected.as_os_str());
-            let mut sess = open(&*chosen.runtime, chosen.launch).await.unwrap();
+            let mut sess = open(&*chosen.brain, chosen.launch).await.unwrap();
             let (events, end) = ask(&mut sess, "[[say hello]]").await;
             assert_eq!(end, TurnEnd::Completed);
             assert_eq!(text(&events), "hello");
@@ -1364,7 +1364,7 @@ mod local_account_routing {
         let sent = rig.model.asked().len();
         accounts.set_paused(id, &row.id, true).unwrap();
         for invalid in [row.id.as_str(), "00000000-0000-4000-8000-000000000077"] {
-            let denied = runtimes
+            let denied = brains
                 .choose(&target(Some(invalid)), launch.clone(), false)
                 .await
                 .unwrap_err();

@@ -1,7 +1,7 @@
 //! Pairs the original request with the successful response at the point the gateway
-//! accepts it. No runtime event, model text, or product-specific identifier is parsed.
+//! accepts it. No brain event, model text, or product-specific identifier is parsed.
 use super::ToolAnswer;
-use byok_wire::v9::common::ToolsetId;
+use byok_wire::v10::common::ToolsetId;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 

@@ -18,7 +18,7 @@ use byok_kernel::TenantId;
 use byok_store::actions::{ActionChange, ActionStore, DueAction};
 use byok_store::runs::RunStore;
 use byok_store::{StoreError, Versioned};
-use byok_wire::v9::offer::{AgentMemory, SessionSelection};
+use byok_wire::v10::offer::{AgentMemory, SessionSelection};
 use serde_json::json;
 use stage::{Stage, Work, bot, main_thread, owner, tenant};
 use std::collections::VecDeque;

@@ -23,9 +23,9 @@ use crate::restart::Restart;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use byok_brain::{McpServer, OpenError, ToolCall};
 use byok_kernel::Digest;
 use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::{McpServer, OpenError, ToolCall};
 use hyper::header::AUTHORIZATION;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -340,7 +340,7 @@ impl Gateway {
     }
 
     /// Opens a server for one session. `read_only` is that of the launch, see
-    /// [`byok_runtime::Launch::read_only`]. The caller compares [`Serving::digest`] with that of the
+    /// [`byok_brain::Launch::read_only`]. The caller compares [`Serving::digest`] with that of the
     /// first launch before it resumes a session: with other tools, or other words about them, its
     /// whole history would cost the full price again.
     pub fn serve(
@@ -455,7 +455,7 @@ impl Serving {
         &self.secret
     }
 
-    /// For [`byok_runtime::Launch::mcp_servers`].
+    /// For [`byok_brain::Launch::mcp_servers`].
     pub fn address(&self) -> &McpServer {
         &self.address
     }

@@ -13,8 +13,8 @@ use super::{Grant, GrantHolder, Limits, Listed, Permission, Tools};
 use crate::home::Homes;
 use crate::restart::{Restart, RestartNeeded};
 use async_trait::async_trait;
+use byok_brain::{OpenError, StillRunning, ToolCall, ToolGate, Verdict};
 use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root};
-use byok_runtime::{OpenError, StillRunning, ToolCall, ToolGate, Verdict};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -95,8 +95,8 @@ impl From<StdioStartError> for OpenError {
     }
 }
 
-/// Adapts a [`ToolGate`] into a gateway [`Permission`] so any runtime calling the gateway
-/// (including runtimes without a built-in `ToolGate`) has every MCP tool call checked before
+/// Adapts a [`ToolGate`] into a gateway [`Permission`] so any brain calling the gateway
+/// (including brains without a built-in `ToolGate`) has every MCP tool call checked before
 /// execution.
 #[derive(Clone)]
 pub struct GatePermission {

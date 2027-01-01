@@ -35,9 +35,9 @@ pub struct PreparedArtifact {
     /// `artifact.envelopeDigest` checked against the offer.
     pub artifact_digest: Digest,
     pub agent_memory: String,
-    pub runtime_name: String,
-    pub runtime_version: String,
-    pub runtime_commit: String,
+    pub brain_name: String,
+    pub brain_version: String,
+    pub brain_commit: String,
     pub model_endpoint: String,
     pub model_id: String,
     pub tool_names: Vec<String>,
@@ -140,8 +140,8 @@ pub enum PreparationRefusal {
     ArtifactDigestMismatch,
     #[error("the preparation agent memory mode does not match the offer")]
     AgentMemoryMismatch,
-    #[error("the preparation runtime identity does not match the current runtime")]
-    RuntimeIdentityMismatch,
+    #[error("the preparation brain identity does not match the current brain")]
+    BrainIdentityMismatch,
     #[error("the current tool surface does not match the prepared tool set")]
     ToolSetMismatch,
     #[error("the prepared model endpoint or id is unavailable")]
@@ -162,7 +162,7 @@ impl PreparationRefusal {
             Self::RequestDigestMismatch => "preparation_request_digest_mismatch",
             Self::ArtifactDigestMismatch => "preparation_artifact_digest_mismatch",
             Self::AgentMemoryMismatch => "preparation_agent_memory_mismatch",
-            Self::RuntimeIdentityMismatch => "preparation_runtime_identity_mismatch",
+            Self::BrainIdentityMismatch => "preparation_brain_identity_mismatch",
             Self::ToolSetMismatch => "preparation_tool_set_mismatch",
             Self::ModelUnavailable => "model_unavailable",
             Self::Expired => "preparation_expired",
@@ -269,9 +269,9 @@ pub struct PinExpectation {
     pub binding_request_digest: Digest,
     pub artifact_digest: Digest,
     pub agent_memory: String,
-    pub runtime_name: String,
-    pub runtime_version: String,
-    pub runtime_commit: String,
+    pub brain_name: String,
+    pub brain_version: String,
+    pub brain_commit: String,
     pub model_endpoint: String,
     pub model_id: String,
     pub tool_names: Vec<String>,
@@ -356,11 +356,11 @@ fn verify_binding(
     if artifact.agent_memory != expected.agent_memory {
         return Err(PreparationRefusal::AgentMemoryMismatch);
     }
-    if artifact.runtime_name != expected.runtime_name
-        || artifact.runtime_version != expected.runtime_version
-        || artifact.runtime_commit != expected.runtime_commit
+    if artifact.brain_name != expected.brain_name
+        || artifact.brain_version != expected.brain_version
+        || artifact.brain_commit != expected.brain_commit
     {
-        return Err(PreparationRefusal::RuntimeIdentityMismatch);
+        return Err(PreparationRefusal::BrainIdentityMismatch);
     }
     if artifact.model_endpoint != expected.model_endpoint || artifact.model_id != expected.model_id
     {
@@ -422,9 +422,9 @@ mod tests {
             binding_request_digest: digest('a'),
             artifact_digest: digest('b'),
             agent_memory: "none".into(),
-            runtime_name: "pi-runtime".into(),
-            runtime_version: "0.1.2".into(),
-            runtime_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            brain_name: "pi-runtime".into(),
+            brain_version: "0.1.2".into(),
+            brain_commit: "0123456789abcdef0123456789abcdef01234567".into(),
             model_endpoint: "https://api.example/v1".into(),
             model_id: "model-x".into(),
             tool_names: vec!["tool_a".into()],
@@ -446,9 +446,9 @@ mod tests {
             binding_request_digest: art.binding_request_digest,
             artifact_digest: art.artifact_digest,
             agent_memory: art.agent_memory,
-            runtime_name: art.runtime_name,
-            runtime_version: art.runtime_version,
-            runtime_commit: art.runtime_commit,
+            brain_name: art.brain_name,
+            brain_version: art.brain_version,
+            brain_commit: art.brain_commit,
             model_endpoint: art.model_endpoint,
             model_id: art.model_id,
             tool_names: art.tool_names,
@@ -638,10 +638,10 @@ mod tests {
             (
                 {
                     let mut e = expectation("a1", 20);
-                    e.runtime_version = "0.1.3".into();
+                    e.brain_version = "0.1.3".into();
                     e
                 },
-                PreparationRefusal::RuntimeIdentityMismatch,
+                PreparationRefusal::BrainIdentityMismatch,
             ),
             (
                 {

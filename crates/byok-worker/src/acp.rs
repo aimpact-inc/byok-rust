@@ -4,13 +4,13 @@
 use crate::Driver;
 use crate::cli::refuse_working_dir_programs;
 use async_trait::async_trait;
-use byok_kernel::Executor;
-use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
-use byok_runtime::{
-    Control, ControlError, Descriptor, DetectedAgent, Event, Evidence, FailureClass, Found, Launch,
-    OpenError, Runtime, Session, SessionRef, StillRunning, TurnEnd, Unavailable, UnavailableCause,
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, DetectedAgent, Event, Evidence, FailureClass, Found,
+    Launch, OpenError, Session, SessionRef, StillRunning, TurnEnd, Unavailable, UnavailableCause,
     UserInput,
 };
+use byok_kernel::Executor;
+use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use oar::local::{Agent, SearchPath};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -172,7 +172,7 @@ pub(crate) fn drivers() -> Vec<Driver> {
         .into_iter()
         .map(|profile| Driver {
             descriptor: profile.descriptor(),
-            runtime: match profile.id {
+            brain: match profile.id {
                 "dsh" => |trees| Box::new(Cli::new(&DEEPSEEK, trees)),
                 "hermes" => |trees| Box::new(Cli::new(&HERMES, trees)),
                 _ => |trees| Box::new(Cli::new(&OMP, trees)),
@@ -264,7 +264,7 @@ impl Cli {
 }
 
 #[async_trait]
-impl Runtime for Cli {
+impl Brain for Cli {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }

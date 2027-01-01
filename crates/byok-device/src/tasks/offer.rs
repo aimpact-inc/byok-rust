@@ -3,21 +3,21 @@
 use crate::executions::{Declined, Refusal};
 use crate::memory::MemoryAccess;
 use crate::sealed::SealedTask;
+use byok_brain::SessionRef;
 use byok_kernel::device::OpenFault;
-use byok_runtime::SessionRef;
-use byok_wire::v9::common::{AgentRef, InputImages, NonEmpty, SkillId, ToolsetId, Uuid};
-use byok_wire::v9::lifecycle::DeclineCode;
-use byok_wire::v9::offer::{
+use byok_wire::v10::common::{AgentRef, InputImages, NonEmpty, SkillId, ToolsetId, Uuid};
+use byok_wire::v10::lifecycle::DeclineCode;
+use byok_wire::v10::offer::{
     AgentMemory, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer, PreparationBinding,
     SealedOffer, SessionSelection, TaskLimits, TerminalProjection,
 };
-use byok_wire::v9::sealed::SealedCategory;
-use byok_wire::v9::{Envelope, Payload, ResultContract};
+use byok_wire::v10::sealed::SealedCategory;
+use byok_wire::v10::{Envelope, Payload, ResultContract};
 use std::fmt;
 use std::time::Duration;
 
 /// A task that this device can take, as far as its offer says. Admission still has to find a
-/// runtime for the target.
+/// brain for the target.
 #[derive(Clone, PartialEq)]
 pub struct Assignment {
     pub agent: AgentRef,
@@ -34,7 +34,7 @@ pub struct Assignment {
     pub is_reader: bool,
     /// For [`Work::time_limit`](crate::executions::Work::time_limit).
     pub time_limit: Option<Duration>,
-    /// The agent only reads and coordinates, for [`Launch::read_only`](byok_runtime::Launch::read_only).
+    /// The agent only reads and coordinates, for [`Launch::read_only`](byok_brain::Launch::read_only).
     pub coordinator: bool,
     /// For [`Images::of_prompt`](crate::images::Images::of_prompt).
     pub images: Option<InputImages>,

@@ -3,14 +3,14 @@
 //! A new session reads `MEMORY.md` once, before its first message, and the tools of [`AgentMemory`]
 //! read and change every file. Nothing of it is in the instructions of a session, and nothing in a
 //! session changes afterwards (I12). A task whose offer lets it only read has no tool that writes.
-//! But nothing keeps an agent with tools for files from writing on every runtime, so the Host is told
+//! But nothing keeps an agent with tools for files from writing on every brain, so the Host is told
 //! afterwards what a reader of the home changed.
 
 use crate::gateway::{Definition, Grant, GrantHolder, Listed, Permission, Tools};
 use async_trait::async_trait;
+use byok_brain::ToolCall;
 use byok_platform::directory::{Directory, FileVersion, Kind, ReplaceError, links};
-use byok_runtime::ToolCall;
-use byok_wire::v9::terminal::{ChangedPath, ChangedPaths, MemoryChange, MemoryStartRefusal};
+use byok_wire::v10::terminal::{ChangedPath, ChangedPaths, MemoryChange, MemoryStartRefusal};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;

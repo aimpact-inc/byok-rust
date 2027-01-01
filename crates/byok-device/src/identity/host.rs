@@ -3,8 +3,8 @@
 use super::entry::Seed;
 use super::{IdentityError, Result};
 use crate::http::{self, Ask, Client, Request};
-use byok_wire::v9::Nullable;
-use byok_wire::v9::http::{
+use byok_wire::v10::Nullable;
+use byok_wire::v10::http::{
     Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, DeviceNotRegisteredResponse,
     PairRequest, PairResponse, PairSupersededResponse, PairingCodeInvalidResponse, SecretText,
     TokenRequest, TokenResponse,

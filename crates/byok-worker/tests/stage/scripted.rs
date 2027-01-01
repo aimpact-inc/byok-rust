@@ -8,13 +8,13 @@ mod fake_pi;
 mod stage;
 
 use async_trait::async_trait;
-use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
-use byok_runtime::pipe::{self, Hello, ToDevice, ToWorker};
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
+use byok_brain::pipe::{self, Hello, ToDevice, ToWorker};
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Found, Launch, OpenError, Session, SessionRef,
     StillRunning, ToolCall, ToolGate, UserInput, Verdict,
 };
+use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use byok_worker::Driver;
 use stage::{BREAK, LEAK, LONG, STAGE, Stage};
 use std::fs;
@@ -48,10 +48,10 @@ fn main() -> ExitCode {
     } else {
         vec![Driver {
             descriptor: stage::descriptor(),
-            runtime: |trees| {
+            brain: |trees| {
                 Box::new(Scripted {
                     trees,
-                    runtime: ScriptedRuntime::new(stage::descriptor()),
+                    brain: ScriptedBrain::new(stage::descriptor()),
                 })
             },
         }]
@@ -82,17 +82,17 @@ fn agent() -> ! {
 
 struct Scripted {
     trees: Arc<ProcessTrees>,
-    runtime: ScriptedRuntime,
+    brain: ScriptedBrain,
 }
 
 #[async_trait]
-impl Runtime for Scripted {
+impl Brain for Scripted {
     fn descriptor(&self) -> &Descriptor {
-        self.runtime.descriptor()
+        self.brain.descriptor()
     }
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
-        self.runtime.probe(launch).await
+        self.brain.probe(launch).await
     }
 
     async fn start(&self, mut launch: Launch) -> Result<Session, OpenError> {
@@ -138,7 +138,7 @@ impl Runtime for Scripted {
         let Session {
             control,
             mut events,
-        } = self.runtime.start(launch).await?;
+        } = self.brain.start(launch).await?;
         if std::env::var_os(stage::KEEP).is_some() {
             let (sender, kept) = tokio::sync::mpsc::channel(16);
             let mut from = std::mem::replace(&mut events, kept);
@@ -224,8 +224,8 @@ async fn break_protocol(way: &str) {
         .await
         .unwrap();
     let _: Hello = pipe::read(&mut stdin).await.unwrap().unwrap();
-    let runtimes = ToDevice::Runtimes(vec![stage::descriptor()]);
-    pipe::write(&mut stdout, &runtimes).await.unwrap();
+    let brains = ToDevice::Brains(vec![stage::descriptor()]);
+    pipe::write(&mut stdout, &brains).await.unwrap();
     if way == "silent" {
         if let Some(ToWorker::Launch(_)) = pipe::read(&mut stdin).await.unwrap() {
             stage().appear("worker");
@@ -240,7 +240,7 @@ async fn break_protocol(way: &str) {
             let bytes = match way {
                 "long" => u32::MAX.to_le_bytes().to_vec(),
                 "malformed" => [&5_u32.to_le_bytes()[..], b"hello"].concat(),
-                "unexpected" => pipe::encode(&ToDevice::Runtimes(Vec::new()))
+                "unexpected" => pipe::encode(&ToDevice::Brains(Vec::new()))
                     .unwrap()
                     .to_vec(),
                 "questions" => (0..100)

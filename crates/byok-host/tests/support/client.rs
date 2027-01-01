@@ -8,13 +8,13 @@ use byok_wire::sealed::{
     Binding, IdentityValue, KemRecipient, Opener, ScopeEpoch, ScopeKey, SealedContent,
     SealedDirection, Sealer, Target,
 };
-use byok_wire::v9::common::NonEmpty;
-use byok_wire::v9::json::{Json, Object};
-use byok_wire::v9::offer::{Instruction, Offer, SealedOffer};
-use byok_wire::v9::sealed::{
+use byok_wire::v10::common::NonEmpty;
+use byok_wire::v10::json::{Json, Object};
+use byok_wire::v10::offer::{Instruction, Offer, SealedOffer};
+use byok_wire::v10::sealed::{
     SealedCategories, SealedCategory, SealedFields, SealedInput, TaskSealing,
 };
-use byok_wire::v9::{Checked, MessageType, Positive};
+use byok_wire::v10::{Checked, MessageType, Positive};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use http::{Request, StatusCode, header};
@@ -197,7 +197,7 @@ impl Client {
     }
 }
 
-pub fn agent(terms: &byok_wire::v9::offer::OfferTerms) -> AgentRef {
+pub fn agent(terms: &byok_wire::v10::offer::OfferTerms) -> AgentRef {
     AgentRef {
         agent_id: terms.agent_ref.agent_id.as_str().to_owned(),
         profile_revision: terms.agent_ref.profile_revision.as_str().to_owned(),

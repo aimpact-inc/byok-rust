@@ -10,17 +10,17 @@ use crate::executions::{Declined, Refusal};
 use crate::http::{Ask, Request};
 use crate::mailbox::Lost;
 use async_trait::async_trait;
+use byok_brain::{Brain, Descriptor, Found, Launch, OpenError, Session as Opened};
 use byok_kernel::{AgentId, AttemptId};
-use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session as Opened};
 use byok_store::{ProfileStore, StoreError};
 use byok_wire::proof::canonical_json;
-use byok_wire::v9::agent::HomeProjectionPush;
-use byok_wire::v9::common::AgentRef;
-use byok_wire::v9::http::{
+use byok_wire::v10::agent::HomeProjectionPush;
+use byok_wire::v10::common::AgentRef;
+use byok_wire::v10::http::{
     Body as _, HomeProjectionCompletion, HomeProjectionOutcome, HomeProjectionReadback,
 };
-use byok_wire::v9::terminal::HomeProjection;
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v10::terminal::HomeProjection;
+use byok_wire::v10::{MessageType, Payload};
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -195,15 +195,15 @@ impl Profiles {
 }
 
 impl Brief<'_> {
-    /// Makes `runtime` keep what its session begins with. A session that began with something else,
+    /// Makes `brain` keep what its session begins with. A session that began with something else,
     /// or that nobody knows, is refused as lost: not every agent would notice, and the Host can begin
     /// another one at once.
     pub async fn bind(
         self,
         attempt: &AttemptId,
-        runtime: Arc<dyn Runtime>,
+        brain: Arc<dyn Brain>,
         launch: &Launch,
-    ) -> Result<Arc<dyn Runtime>, Declined> {
+    ) -> Result<Arc<dyn Brain>, Declined> {
         let Self {
             profiles,
             agent,
@@ -214,11 +214,7 @@ impl Brief<'_> {
         let hash = stored
             .as_ref()
             .map(|stored| stored.projection_hash.as_str());
-        let mut record = vec![
-            Some(runtime.descriptor().id.as_str()),
-            Some(&*revision),
-            hash,
-        ];
+        let mut record = vec![Some(brain.descriptor().id.as_str()), Some(&*revision), hash];
         // Codex keeps the permissions that its session began with, also after the user took them back.
         if launch.without_asking {
             record.push(Some("without_asking"));
@@ -228,7 +224,7 @@ impl Brief<'_> {
             let began = profiles.store.session(&agent, &session.0).await;
             let began = began.map_err(|_| unreadable())?;
             if began.is_none_or(|began| began != record) {
-                let why = "the session did not begin on this device with this runtime, this profile of \
+                let why = "the session did not begin on this device with this brain, this profile of \
                            the agent and this choice of the user about questions";
                 return Err(Declined::Unable(Refusal::lost_session(why)));
             }
@@ -241,7 +237,7 @@ impl Brief<'_> {
             profiles.used().insert(attempt.clone(), used);
         }
         Ok(Arc::new(Recorded {
-            runtime,
+            brain,
             store: profiles.store.clone(),
             agent,
             record,
@@ -249,22 +245,22 @@ impl Brief<'_> {
     }
 }
 
-/// A runtime whose session is known before it gets its first prompt.
+/// A brain whose session is known before it gets its first prompt.
 struct Recorded {
-    runtime: Arc<dyn Runtime>,
+    brain: Arc<dyn Brain>,
     store: Arc<dyn ProfileStore>,
     agent: AgentId,
     record: String,
 }
 
 #[async_trait]
-impl Runtime for Recorded {
+impl Brain for Recorded {
     fn descriptor(&self) -> &Descriptor {
-        self.runtime.descriptor()
+        self.brain.descriptor()
     }
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
-        self.runtime.probe(launch).await
+        self.brain.probe(launch).await
     }
 
     async fn start(&self, launch: Launch) -> Result<Opened, OpenError> {
@@ -277,7 +273,7 @@ impl Runtime for Recorded {
         launch: Launch,
         ended: watch::Receiver<bool>,
     ) -> Result<Opened, OpenError> {
-        let opened = self.runtime.start_unless(launch, ended).await?;
+        let opened = self.brain.start_unless(launch, ended).await?;
         let session = opened.control.session_ref();
         let put = self
             .store
@@ -299,7 +295,7 @@ fn unreadable() -> Declined {
     )
 }
 
-/// Wire v9 has no code for these, and TypeScript sends none.
+/// Wire v10 has no code for these, and TypeScript sends none.
 fn declined(reason: String, retryable: bool) -> Declined {
     Declined::Unable(Refusal {
         reason,

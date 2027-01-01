@@ -6,7 +6,7 @@ use base16ct::lower::encode_string as hex;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use byok_wire::proof::DeviceSigningKey;
-use byok_wire::v9::http::{Body, DeviceDigest, DeviceId, MachineId, PairRequest, TenantId};
+use byok_wire::v10::http::{Body, DeviceDigest, DeviceId, MachineId, PairRequest, TenantId};
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};

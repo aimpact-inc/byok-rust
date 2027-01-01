@@ -5,6 +5,7 @@
 //! whose answer got lost, because the service does the work of one request id once.
 
 use crate::assertions::{Assertions, TaskAssertions, ToolAssertions};
+use crate::brains::Refusal;
 use crate::executions::SendMessage;
 use crate::gateway::{
     Grant, GrantHolder, Limits, Listed, Permission, RemoteApprover, RemoteMcpStore,
@@ -16,14 +17,13 @@ use crate::http::{Ask, HttpError, Request};
 use crate::memory::AgentMemory;
 use crate::plugins::Plugins;
 use crate::restart::Restart;
-use crate::runtimes::Refusal;
 use crate::search::{BYOK_WEB_SEARCH_SERVER, SearchPoolTools};
 use async_trait::async_trait;
+use byok_brain::{ToolCall, ToolGate, Verdict};
 use byok_kernel::AttemptId;
 use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::{ToolCall, ToolGate, Verdict};
 use byok_wire::proof;
-use byok_wire::v9::common::{AgentRef, ConfiguredToolsets, ToolsetId};
+use byok_wire::v10::common::{AgentRef, ConfiguredToolsets, ToolsetId};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -161,7 +161,7 @@ impl fmt::Debug for PluginToolsets {
 
 /// The toolsets of this device.
 ///
-/// Cloning shares the same underlying registry so runtime additions and removals of user stdio or
+/// Cloning shares the same underlying registry so brain additions and removals of user stdio or
 /// remote MCP toolsets immediately take effect for subsequent task admissions and
 /// [`Introduction::with_toolsets`](crate::connection::Introduction::with_toolsets) refreshes.
 #[derive(Clone)]
@@ -548,7 +548,7 @@ impl Toolsets {
         read_state(&self.0).all_id_vec()
     }
 
-    /// Checks that every requested toolset id is configured on this device before probing runtimes
+    /// Checks that every requested toolset id is configured on this device before probing brains
     /// or spawning local stdio MCP servers.
     pub(crate) fn check(&self, ids: &[ToolsetId]) -> Result<(), Refusal> {
         let state = read_state(&self.0);
@@ -803,7 +803,7 @@ impl Toolsets {
 
 pub(crate) fn not_here(id: &str) -> Refusal {
     Refusal {
-        // Wire v9 has no code for it.
+        // Wire v10 has no code for it.
         code: None,
         cause: None,
         reason: format!("the required toolset `{id}` is not configured on this device"),
@@ -897,7 +897,7 @@ impl fmt::Debug for StdioTaskTools {
 }
 
 impl StdioTaskTools {
-    pub(crate) async fn close_checked(&self) -> Result<(), byok_runtime::StillRunning> {
+    pub(crate) async fn close_checked(&self) -> Result<(), byok_brain::StillRunning> {
         self.server.close_checked().await
     }
 
@@ -1166,7 +1166,7 @@ impl Tools for HostTools {
 }
 
 /// The offer asked for these tools. When the Host wants to decide about every call, the gate of the
-/// runtime has asked it already.
+/// brain has asked it already.
 #[async_trait]
 impl Permission for HostTools {
     async fn ask(&self, _: &ToolCall) -> Result<Grant, String> {

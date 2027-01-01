@@ -1,7 +1,7 @@
 use crate::redact::Redactor;
 use async_trait::async_trait;
-use byok_runtime::pipe::{PipeError, QUESTIONS, ToDevice};
-use byok_runtime::{ToolCall, ToolGate, Verdict};
+use byok_brain::pipe::{PipeError, QUESTIONS, ToDevice};
+use byok_brain::{ToolCall, ToolGate, Verdict};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -101,7 +101,7 @@ impl ToolGate for DeviceGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use byok_runtime::ProviderKey;
+    use byok_brain::ProviderKey;
     use std::time::Duration;
     use tokio::time::timeout;
 

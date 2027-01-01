@@ -64,7 +64,7 @@ impl Verdict {
         matches!(self, Self::Approve)
     }
 
-    /// Wire v9 `task.approval_resolved` carries no rejection reason, so cross-authority comparison
+    /// Wire v10 `task.approval_resolved` carries no rejection reason, so cross-authority comparison
     /// checks only approve vs reject.
     pub fn same_decision(&self, other: &Self) -> bool {
         self.is_approve() == other.is_approve()

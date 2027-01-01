@@ -1,5 +1,7 @@
 # ADR-0005 先说 wire v9，不预定 v10
 
+> SDK 执行引擎名称、协议版本和聊天范围的后续决定见 [ADR-0029](0029-brain-and-chat.md)。
+
 ## 决定
 
 1. Rust 版的两端都先实现 wire v9，与 TS 版互通。

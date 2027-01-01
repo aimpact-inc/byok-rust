@@ -78,7 +78,7 @@ struct Annotations {
     read_only_hint: bool,
 }
 
-/// Lower case words with `-` or `_` between them. Toolset ids of wire v9 may also have dots, which no
+/// Lower case words with `-` or `_` between them. Toolset ids of wire v10 may also have dots, which no
 /// vendor takes in the name of a tool. Without `__`, the full name of a tool has one meaning.
 fn is_toolset_name(name: &str) -> bool {
     let is_word = |word: &str| {

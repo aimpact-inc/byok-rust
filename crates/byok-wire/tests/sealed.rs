@@ -26,14 +26,14 @@ use byok_wire::sealed::{
     Binding, BlobSeal, IdentityValue, KemRecipient, OpenError, Opener, PackageError, ScopeEpoch,
     ScopeKey, ScopeKeyPackage, SealError, SealedContent, SealedDirection, Sealer, Target,
 };
-use byok_wire::v9::common::{ContentHash, NonEmpty, UtcMilliseconds};
-use byok_wire::v9::json::{Json, Object};
-use byok_wire::v9::sealed::{
+use byok_wire::v10::common::{ContentHash, NonEmpty, UtcMilliseconds};
+use byok_wire::v10::json::{Json, Object};
+use byok_wire::v10::sealed::{
     Ciphertext, ContentMac, PaddedLength, SealedCategories, SealedCategory, SealedChainHead,
     SealedFields, SealedKeyId, SealedNonce, SealedSalt, SealedScope, SealedSender, SealedSignature,
     SealedSuite,
 };
-use byok_wire::v9::{Int, Positive};
+use byok_wire::v10::{Int, Positive};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use support::{ScriptedRng, SeededRng, hex};
@@ -534,7 +534,7 @@ fn a_long_content_travels_as_a_blob() {
     };
     let ciphertext = upload.ciphertext().to_vec();
     let sealed = upload.finish("blob-1".to_owned(), "application/octet-stream".to_owned());
-    byok_wire::v9::sealed::SealedInput::new(sealed.clone()).unwrap();
+    byok_wire::v10::sealed::SealedInput::new(sealed.clone()).unwrap();
 
     let opener = Opener {
         scope_id: &scope_id,

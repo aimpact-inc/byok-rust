@@ -1,17 +1,18 @@
-// This suite runs from an isolated consumer of the packed v2 SDK. See run.sh.
-import { canonicalizeJson } from '@byok-sdk/core';
-import { sha256 } from '@byok-sdk/core/crypto';
-import {
-  SEALED_CONTENT_VERSION, applyMemberChainEntries, emptyMemberChainState,
-  generateScopeKey, openSealedContent, sealContent, type SealedContentHeaderV2,
-} from '@byok-sdk/core/sealed-payload';
-import { createEnvelope, decodeEnvelope, encodeEnvelope } from '@byok-sdk/protocol';
+// This suite runs from an isolated consumer of the staged v10 SDK. See run.sh.
+import { canonicalizeJson } from '@byok-sdk/wire/internal';
+import { sha256 } from '@byok-sdk/wire/crypto';
+import { MemberChain, type SealedContentHeaderV2 } from '@byok-sdk/wire/sealed-payload';
+// Only the test boundary can inject the disposable bytes shared with Rust.
+import { scopeKeyFromBytes } from './sealed-source/scope-key.ts';
+import { Opener, Sealer } from './sealed-source/sealed-content.ts';
+import { randomBytes } from 'node:crypto';
+import { VERSION, createEnvelope, decodeEnvelope, encodeEnvelope } from '@byok-sdk/wire';
 import {
   type Case, type Rust, RUST, TS, awkwardText, b64, check, equal, flip, flipByte,
   id, runCases, scopedMembers, unb64, uuid,
 } from './interop';
 
-equal(SEALED_CONTENT_VERSION, 2, 'the packed core must write signed v2 contents');
+equal(VERSION, 10, 'the TypeScript peer must use wire v10');
 const maxBytes = 1024 * 1024;
 
 function fixture(blob: boolean) {
@@ -23,7 +24,7 @@ function fixture(blob: boolean) {
     categories: ['task-input'] as const, notAfter: null,
   };
   const plaintext = { text: awkwardText(), nested: [null, true, 9007199254740991], fill: 'x'.repeat(blob ? 400_000 : 500) };
-  const scopeKey = generateScopeKey();
+  const scopeKey = randomBytes(32);
   const args = { ...identity, tenantId, scopeId: `scope-${id()}`, epoch: 2, maxBytes };
   return { args, binding, plaintext, scopeKey };
 }
@@ -44,12 +45,11 @@ async function rustWrites(rust: Rust, blob: boolean) {
   const made = await rust.ok('seal', {
     ...args, messageId: uuid(), content: canonicalizeJson(plaintext), scopeKey: b64(scopeKey),
   });
-  const applied = await applyMemberChainEntries(
-    emptyMemberChainState(args.tenantId), made.entries.map((entry: string) => JSON.parse(entry)),
+  const applied = await MemberChain.empty(args.tenantId).apply( made.entries.map((entry: string) => JSON.parse(entry)),
   );
   check(applied.ok, 'TS refused the Rust member chain');
-  const chain = applied.state;
-  const policy = chain.scopes.get(args.scopeId);
+  const chain = applied.chain;
+  const policy = chain.scope(args.scopeId);
   check(policy && policy.categories.includes('task-input'), 'scope does not allow task input');
   const envelope = decodeEnvelope(made.sealed.envelope);
   check(envelope.type === 'task.steer' && envelope.payload.sealed !== undefined, 'expected a sealed steer');
@@ -65,14 +65,17 @@ async function rustWrites(rust: Rust, blob: boolean) {
     equal(ciphertextRef.contentHash, await hashOf(bytes), 'blob hash');
   }
   let keyReads = 0;
-  const open = (received: SealedContentHeaderV2, data: Uint8Array) => {
-    const sender = chain.members.get(received.sender);
+  const open = async (received: SealedContentHeaderV2, data: Uint8Array) => {
+    const sender = chain.member(received.sender);
     check(sender && policy.members.includes(received.sender), 'sender missing from verified scope');
-    return openSealedContent({
-      header: received, ciphertext: data, binding, senderSigningPublicJwk: sender.signingPublicJwk,
-      sealing: { scopeId: args.scopeId, epoch: args.epoch }, maxContentLength: maxBytes,
-      scopeKey: async () => { keyReads++; return scopeKey; },
-    });
+    const opener = new Opener({ scopeId: args.scopeId, minEpoch: args.epoch, binding });
+    const verified = await opener.verify(
+      ciphertextRef ? { ...received, ciphertextRef } : { ...received, ciphertext: b64(data) },
+      sender, ciphertextRef ? data : undefined,
+    );
+    if (!verified.ok) return verified;
+    keyReads++;
+    return verified.verified.open(scopeKeyFromBytes(scopeKey), maxBytes);
   };
   const other = policy.members.find(member => member !== header.sender)!;
   for (const [name, altered, data] of changes(header, bytes, other)) {
@@ -93,11 +96,15 @@ async function hashOf(data: Uint8Array) {
 async function tsWrites(rust: Rust, blob: boolean) {
   const { args, binding, plaintext, scopeKey } = fixture(blob);
   const { client, device, entries, head } = await scopedMembers(args.tenantId, args.scopeId);
-  const { header, ciphertext } = await sealContent({
-    scopeKey, scope: { id: args.scopeId, epoch: args.epoch }, chainHead: head,
+  const sealed = await new Sealer({
+    scopeKey: scopeKeyFromBytes(scopeKey), scopeId: args.scopeId, epoch: args.epoch, chainHead: head,
     sender: { signingPublicJwk: client.keys.signing.publicJwk, signingPrivateKey: client.keys.signing.privateKey },
-    category: 'task-input', binding, plaintext, maxContentLength: maxBytes,
-  });
+    category: 'task-input', binding,
+  }).seal(plaintext, maxBytes);
+  equal(sealed.kind, blob ? 'blob' : 'inline', 'ciphertext location');
+  const fields = sealed.kind === 'blob' ? sealed.upload.finish({ blobId: 'blob-1', contentType: 'application/octet-stream' }) : sealed.fields;
+  const { ciphertext: inline, ciphertextRef: _ref, ...header } = fields;
+  const ciphertext = sealed.kind === 'blob' ? sealed.upload.ciphertext : unb64(inline);
   const input = async (received: SealedContentHeaderV2, data: Uint8Array) => {
     const location = blob
       ? { ciphertextRef: { blobId: 'blob-1', contentHash: await hashOf(data), size: data.length, contentType: 'application/octet-stream' } }

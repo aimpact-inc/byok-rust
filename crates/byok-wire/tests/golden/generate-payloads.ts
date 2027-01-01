@@ -1,4 +1,4 @@
-// Writes v9.outputs.ndjson, v9.http-outputs.ndjson and v9.cases.ndjson from the TypeScript decoder.
+// Writes v10.outputs.ndjson, v10.http-outputs.ndjson and v10.cases.ndjson from the TypeScript decoder.
 // README.md says how to run it. The decoder gives every verdict; this file only gives the inputs.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -6,9 +6,9 @@ import { isDeepStrictEqual } from 'node:util';
 
 const [checkout] = process.argv.slice(2);
 if (checkout === undefined) throw new Error('usage: bun generate-payloads.ts <byok-sdk checkout>');
-const { decodeEnvelope } = await import(pathToFileURL(`${checkout}/packages/protocol/src/codec.ts`).href);
-const { SERVER_TO_DAEMON_TYPES } = await import(pathToFileURL(`${checkout}/packages/protocol/src/messages.ts`).href);
-const http: any = await import(pathToFileURL(`${checkout}/packages/protocol/src/http-api.ts`).href);
+const { decodeEnvelope } = await import(pathToFileURL(`${checkout}/packages/wire/src/codec.ts`).href);
+const { SERVER_TO_DAEMON_TYPES } = await import(pathToFileURL(`${checkout}/packages/wire/src/messages.ts`).href);
+const http: any = await import(pathToFileURL(`${checkout}/packages/wire/src/http-api.ts`).href);
 const here = (name: string) => new URL(name, import.meta.url);
 const goldenLines = (name: string) => readFileSync(here(name), 'utf8').trimEnd().split('\n');
 const WITHOUT_TASK_ID = [
@@ -26,12 +26,12 @@ function decode(type: string, payload: string): Outcome {
   }
   const task = WITHOUT_TASK_ID.includes(type) ? '' : '"task_id":"t",';
   const seq = SERVER_TO_DAEMON_TYPES.includes(type) ? '"seq":1,' : '';
-  const line = `{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"${type}",${task}${seq}"payload":${payload}}`;
+  const line = `{"v":10,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"${type}",${task}${seq}"payload":${payload}}`;
   try {
     return { output: JSON.stringify(decodeEnvelope(line).payload) };
   } catch (error: any) {
-    if (error.issues === undefined) return { paths: [''] };
-    return { paths: issuePaths(error.issues.issues, []) };
+    if (error.cause?.issues === undefined) return { paths: [''] };
+    return { paths: issuePaths(error.cause.issues, []) };
   }
 }
 
@@ -61,16 +61,16 @@ function record(name: string, lines: [line: number, text: string, output: string
 }
 
 const envelopeRows: [number, string, string][] = [];
-for (const [index, line] of goldenLines('v9.envelopes.ndjson').entries()) {
+for (const [index, line] of goldenLines('v10.envelopes.ndjson').entries()) {
   const parsed = JSON.parse(line);
-  // Lines with a version 1 sealed content stay in v9.envelopes.ndjson as release evidence and are refused on sealed.v.
+  // Lines with a version 1 sealed content stay in v10.envelopes.ndjson as release evidence and are refused on sealed.v.
   if (parsed.payload?.sealed?.v === 1) continue;
   const text = JSON.stringify(parsed.payload);
   if (!line.endsWith(`"payload":${text}}`)) throw new Error(`golden line ${index + 1} is not JSON.stringify text`);
   envelopeRows.push([index + 1, text, JSON.stringify(decodeEnvelope(line).payload)]);
 }
-record('v9.outputs.ndjson', envelopeRows);
-record('v9.http-outputs.ndjson', goldenLines('v9.http.ndjson').map((line, index) => {
+record('v10.outputs.ndjson', envelopeRows);
+record('v10.http-outputs.ndjson', goldenLines('v10.http.ndjson').map((line, index) => {
   const { surface, body } = JSON.parse(line);
   const outcome = decode(surface, body);
   if (!('output' in outcome)) throw new Error(`golden ${surface} is refused at ${outcome.paths}`);
@@ -116,7 +116,7 @@ const egressPolicy = {
 };
 const providerProfile = { profileRef: 'main', profileRevision: '4', profileHash: hash, requiredCapabilities: ['image-input'] };
 const usage = {
-  runtime: 'codex', provider: 'openai', model: 'm', promptTokens: 1, completionTokens: 2, cachedInputTokens: 0,
+  brain: 'codex', provider: 'openai', model: 'm', promptTokens: 1, completionTokens: 2, cachedInputTokens: 0,
   reasoningTokens: 0, stepGranularity: 'step',
   steps: [{ scope: 'root', model: 'm', inputTokens: 1, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 2, reasoningTokens: 0, totalTokens: 3 }],
   stepsTruncated: true, durationMs: 5, clientVersion: '0.57.0', reportedAt: '2026-01-02T00:05:00.000Z',
@@ -128,8 +128,8 @@ const evidence = {
   agentHomeMemoryChange: { outcome: 'reader-attributed', paths: ['MEMORY.md'] },
   residentMemoryOverLimit: { byteCount: 9000 },
 };
-const admission = { totalMs: 9, agentHomeWaitMs: 1, messageHelperPreflightMs: 1, resultHelperPreflightMs: 1, toolsetProbeMs: 1, runtimeLaunchMs: 1 };
-const runtimeUnavailable = { cause: 'environment_unavailable', code: 'shell_timeout' };
+const admission = { totalMs: 9, agentHomeWaitMs: 1, messageHelperPreflightMs: 1, resultHelperPreflightMs: 1, toolsetProbeMs: 1, brainLaunchMs: 1 };
+const brainUnavailable = { cause: 'environment_unavailable', code: 'shell_timeout' };
 const agentPath = ['reviewer'];
 const mcp = { server: 'docs', tool: 'search' };
 const spill = { field: 'input', totalBytes: 100, omittedBytes: 90, contentType: 'application/json' };
@@ -137,7 +137,7 @@ const schema = { type: 'object', properties: { a: { type: ['string', 'null'], mi
 
 const homeAgentRef = { agentId: 'agent-1', profileRevision: '7' };
 const contentRequest = {
-  surface: 'workspace', actor: { kind: 'user', id: 'u' }, agentRef, sessionRef: 's', runtime: 'pi', cwd: '/agents/agent-1',
+  surface: 'workspace', actor: { kind: 'user', id: 'u' }, agentRef, sessionRef: 's', brain: 'pi', cwd: '/agents/agent-1',
   policyRevision: 'p1', target: 'notes/today.md', mimeType: 'text/plain', decodeAs: 'utf8',
 };
 const message = { agentRef, sessionRef: 's', contract: 'example.message.v1', messageId: uuid, cursor: 1 };
@@ -154,12 +154,12 @@ const digest = 'A'.repeat(43);
 const ingress = { activityMaxEvents: 50, activityMaxBytes: 65536 };
 const hex64 = 'a'.repeat(64);
 const commit40 = 'b'.repeat(40);
-const packageRuntime = {
+const packageBrain = {
   packageName: '@acme/pi', packageVersion: '0.87.1', tarballIntegrity: 'sha512-abc+/123==',
   provenanceDigest: hex64, closureDigest: hex64, upstreamCommit: commit40,
   envelopeFormat: 'v3', requestFormat: 'openai-completions', compilerVersion: 3,
 };
-const programRuntime = { name: 'pi-runtime', version: '0.1.0', commit: commit40 };
+const programBrain = { name: 'pi-runtime', version: '0.1.0', commit: commit40 };
 const preparationReceiptPackage = {
   reference: 'prep-1',
   state: 'prepared',
@@ -174,11 +174,11 @@ const preparationReceiptPackage = {
     source: { revision: 'r1', digest: 'd1' },
     target: { endpoint: 'https://provider.example/v1', modelId: 'm' },
     policyRevision: 'limits-1',
-    runtime: packageRuntime,
+    brain: packageBrain,
     requestDigest: 'req-digest-1',
     accountingPolicyRef: {
       revision: 'acct-1',
-      ruledRuntime: '@acme/pi@0.87.1',
+      ruledBrain: '@acme/pi@0.87.1',
       ruledTarget: { endpoint: 'https://provider.example/v1', modelId: 'm' },
       ruledResidualKeys: ['stream'],
     },
@@ -229,7 +229,7 @@ const preparationReceiptProgram = {
     source: { revision: 'r1', digest: 'd1' },
     target: { endpoint: 'https://provider.example/v1', modelId: 'm' },
     policyRevision: 'limits-1',
-    runtime: programRuntime,
+    brain: programBrain,
     requestDigest: 'req-digest-2',
   },
   ready: true,
@@ -284,8 +284,8 @@ const bases: Record<string, [type: string, payload: any]> = {
     admission,
   }],
   started: ['task.started', {}],
-  decline: ['task.decline', { reason: 'no runtime', retryable: true, agentRef, code: 'runtime_unavailable', runtimeUnavailable, admission }],
-  'decline.sealed': ['task.decline', { sealed: output, retryable: true, agentRef, code: 'runtime_unavailable', runtimeUnavailable, admission }],
+  decline: ['task.decline', { reason: 'no brain', retryable: true, agentRef, code: 'brain_unavailable', brainUnavailable, admission }],
+  'decline.sealed': ['task.decline', { sealed: output, retryable: true, agentRef, code: 'brain_unavailable', brainUnavailable, admission }],
   progress: ['task.progress', {
     seq: -1,
     events: [
@@ -323,8 +323,8 @@ const bases: Record<string, [type: string, payload: any]> = {
   'approval-resolved': ['task.approval_resolved', { approvalId: '', decision: 'approve', resolvedBy: 'local', at: '2026-01-01T00:00:00+08:00' }],
   'steer-refused': ['task.steer_refused', { steerMessageId: uuid, reason: 'task_not_active' }],
   hello: ['conn.hello', {
-    protocolVersions: [9], capabilities: ['blob-upload'], deviceId: 'd', productId: 'p', clientVersion: '0.57.0',
-    harnesses: [harness], runtimeUnavailable: [unavailable], configuredToolsets: ['docs'], cursor: -1,
+    protocolVersions: [10], capabilities: ['blob-upload'], deviceId: 'd', productId: 'p', clientVersion: '0.57.0',
+    harnesses: [harness], brainUnavailable: [unavailable], configuredToolsets: ['docs'], cursor: -1,
   }],
   egress: ['agent.egress.reliable', {
     agentRef, sessionRef: 's', policyRevision: 'p1', eventId: uuid, cursor: 1, payload: { b: 1, a: [null] }, contentHash: hash, byteCount: 19,
@@ -361,7 +361,7 @@ const bases: Record<string, [type: string, payload: any]> = {
       options: { cacheRetention: 'short', maxTokens: 4096, temperature: 0.5, toolChoice: 'auto', reasoningEffort: 'medium' },
     },
     deadlineAt: '2026-01-01T00:01:00.000+08:00', context: { inline: '{}' }, requiredToolsets: ['team'],
-    accountingPolicyRef: { revision: 'r', ruledRuntime: 'pi', ruledTarget: { endpoint: 'e', modelId: 'm' }, ruledResidualKeys: ['stream'] },
+    accountingPolicyRef: { revision: 'r', ruledBrain: 'pi', ruledTarget: { endpoint: 'e', modelId: 'm' }, ruledResidualKeys: ['stream'] },
   }],
   'preparation.blob': ['agent.input.preparation', {
     agentMemory: 'none', requestId: uuid, agentRef, profileId: 'profile', policyRevision: 'limits-1', source: { revision: 'r1', digest: 'd' },
@@ -386,12 +386,12 @@ const bases: Record<string, [type: string, payload: any]> = {
   'token-request': ['TokenRequest', { deviceId: 'd', nonce: 'n', signature: 's' }],
   'token-response': ['TokenResponse', { accessToken: 't', expiresIn: 1800 }],
   presence: ['PresencePublishRequest', {
-    level: 'online', detail: 'ready', configuredToolsets: ['docs'], clientVersion: '0.57.0', protocolVersions: [9],
-    harnesses: [harness], runtimeUnavailable: [unavailable],
+    level: 'online', detail: 'ready', configuredToolsets: ['docs'], clientVersion: '0.57.0', protocolVersions: [10],
+    harnesses: [harness], brainUnavailable: [unavailable],
   }],
   'poll-query': ['EventsPollQuery', { afterSeq: 1, cursor: 0 }],
   'poll-response': ['EventsPollResponse', { events: [{ any: 1 }, 'text', null], cursor: -1, ingress }],
-  'send-request': ['MessagesSendRequest', { messages: [{ v: 9, id: uuid, type: 'anything' }] }],
+  'send-request': ['MessagesSendRequest', { messages: [{ v: 10, id: uuid, type: 'anything' }] }],
   'send-response': ['MessagesSendResponse', { accepted: 1, rejected: 1, ingress, outcomes: [{ id: uuid, outcome: 'rejected', reason: 'not_permitted' }] }],
   'blob-request': ['CreateBlobRequest', { size: 5, contentType: 'text/plain', contentHash: hash }],
   'blob-response': ['CreateBlobResponse', { blobId: 'b', uploadUrl: '/byok/blobs/b/content?sig=s' }],
@@ -586,7 +586,7 @@ accept('images.most', 'steer', ['images', fill(image, 16)]);
 refuse('images.too-many', 'steer', 'Items', 'images', ['images', fill(image, 17)]);
 refuse('images.none', 'steer', 'Items', 'images', ['images', []]);
 refuse('images.media-type', 'steer', 'Vocabulary', 'images.0.mediaType', ['images.0.mediaType', 'image/svg+xml']);
-refuse('runtime-id.unknown', 'complete', 'Vocabulary', 'usage.runtime', ['usage.runtime', 'grok']);
+refuse('brain-id.unknown', 'complete', 'Vocabulary', 'usage.brain', ['usage.brain', 'grok']);
 
 // blob.ts
 refuseEach('blob.hash', 'artifact', 'Format', 'blobRef.contentHash', {
@@ -812,10 +812,10 @@ refuse('admission.negative', 'claim', 'Integer', 'admission.totalMs', ['admissio
 accept('decline.unknown-code', 'decline', ['code', 'gpu_missing-2']);
 refuseEach('decline.code', 'decline', 'Format', 'code', { upper: 'Busy', digit: '1a', empty: '', long: 'a'.repeat(65), space: 'a b' });
 accept('decline.code.longest', 'decline', ['code', 'a'.repeat(64)]);
-accept('decline.unknown-cause', 'decline', ['runtimeUnavailable', { cause: 'gpu_missing' }]);
-refuse('decline.cause', 'decline', 'Format', 'runtimeUnavailable.cause', ['runtimeUnavailable', { cause: 'Not Installed' }]);
-refuse('decline.environment-code', 'decline', 'Relation', 'runtimeUnavailable', ['runtimeUnavailable.cause', 'not_installed']);
-refuse('decline.environment-token', 'decline', 'Format', 'runtimeUnavailable.code', ['runtimeUnavailable.code', 'A']);
+accept('decline.unknown-cause', 'decline', ['brainUnavailable', { cause: 'gpu_missing' }]);
+refuse('decline.cause', 'decline', 'Format', 'brainUnavailable.cause', ['brainUnavailable', { cause: 'Not Installed' }]);
+refuse('decline.environment-code', 'decline', 'Relation', 'brainUnavailable', ['brainUnavailable.cause', 'not_installed']);
+refuse('decline.environment-token', 'decline', 'Format', 'brainUnavailable.code', ['brainUnavailable.code', 'A']);
 for (const code of ['reader_session_unavailable', 'coordinator_unsupported']) {
   accept(`decline.${code}`, 'decline', ['code', code], ['retryable', false]);
   refuse(`decline.${code}.retryable`, 'decline', 'Relation', '', ['code', code]);
@@ -841,8 +841,8 @@ refuseEach('approval-resolved.at', 'approval-resolved', 'Format', 'at', {
   'leap-second': '2026-06-30T23:59:60Z', date: '2025-02-29T00:00:00Z', lower: '2026-01-01t00:00:00z', space: '2026-01-01 00:00:00Z',
 });
 accept('approval-resolved.at.fraction', 'approval-resolved', ['at', '2026-01-01T00:00:00.123456789-23:59']);
-accept('steer-refused.unknown', 'steer-refused', ['reason', 'runtime_busy']);
-refuse('steer-refused.reason', 'steer-refused', 'Format', 'reason', ['reason', 'Runtime busy']);
+accept('steer-refused.unknown', 'steer-refused', ['reason', 'brain_busy']);
+refuse('steer-refused.reason', 'steer-refused', 'Format', 'reason', ['reason', 'Brain busy']);
 
 // ---------------------------------------------------------------------------
 // agent-event.ts
@@ -1044,13 +1044,13 @@ function filled(id: string, base: string, path: string, count: number, unit = 'a
 }
 
 for (const base of ['hello', 'presence']) {
-  items(`${base}.versions`, base, 'protocolVersions', 16, () => 9);
+  items(`${base}.versions`, base, 'protocolVersions', 16, () => 10);
   range(`${base}.version`, base, 'protocolVersions.0', 0, 2147483647);
   filled(`${base}.client`, base, 'clientVersion', 128);
   items(`${base}.harnesses`, base, 'harnesses', 64, (index) => ({ ...harness, id: `h${index}` }));
   refuse(`${base}.harness-twice`, base, 'Duplicate', 'harnesses.1', ['harnesses', [harness, harness]]);
-  items(`${base}.unavailable`, base, 'runtimeUnavailable', 64, (index) => ({ ...unavailable, id: `h${index}` }));
-  refuse(`${base}.unavailable-twice`, base, 'Duplicate', 'runtimeUnavailable.1', ['runtimeUnavailable', [unavailable, { ...unavailable, retryable: false }]]);
+  items(`${base}.unavailable`, base, 'brainUnavailable', 64, (index) => ({ ...unavailable, id: `h${index}` }));
+  refuse(`${base}.unavailable-twice`, base, 'Duplicate', 'brainUnavailable.1', ['brainUnavailable', [unavailable, { ...unavailable, retryable: false }]]);
   items(`${base}.toolsets`, base, 'configuredToolsets', 64, (index) => `t${index}`);
   refuse(`${base}.toolsets-twice`, base, 'Duplicate', 'configuredToolsets.1', ['configuredToolsets', ['a', 'a']]);
 }
@@ -1074,8 +1074,8 @@ refuse('caps.default-unsupported', 'hello', 'Relation', `${caps}.defaultModelMod
 refuse('caps.too-many-defaults', 'hello', 'Items', `${caps}.defaultModelModes`, [`${caps}.defaultModelModes`, fill('byok', 4)]);
 accept('caps.no-defaults', 'hello', [`${caps}.defaultModelModes`, []]);
 filled('caps.provider', 'hello', `${caps}.byokProviderId`, 128);
-accept('unavailable.open-cause', 'hello', ['runtimeUnavailable.0.cause', 'gpu_missing']);
-refuse('unavailable.cause', 'hello', 'Format', 'runtimeUnavailable.0.cause', ['runtimeUnavailable.0.cause', 'GPU']);
+accept('unavailable.open-cause', 'hello', ['brainUnavailable.0.cause', 'gpu_missing']);
+refuse('unavailable.cause', 'hello', 'Format', 'brainUnavailable.0.cause', ['brainUnavailable.0.cause', 'GPU']);
 
 // ---------------------------------------------------------------------------
 // messages-agent.ts and agent-egress.ts
@@ -1101,7 +1101,7 @@ refuse('read.surface', 'read', 'Vocabulary', 'surface', ['surface', 'home']);
 refuse('read.actor-kind', 'read', 'Vocabulary', 'actor.kind', ['actor.kind', 'host']);
 filled('read.actor', 'read', 'actor.id', 512);
 refuse('read.actor-control', 'read', 'Format', 'actor.id', ['actor.id', 'a\u007f']);
-refuse('read.runtime', 'read', 'Vocabulary', 'runtime', ['runtime', 'grok']);
+refuse('read.brain', 'read', 'Vocabulary', 'brain', ['brain', 'grok']);
 filled('read.target', 'read', 'target', 1024);
 refuseEach('read.target', 'read', 'Format', 'target', {
   absolute: '/a', backslash: 'a\\b', dot: './a', dots: 'a/..', 'empty-segment': 'a//b', trailing: 'a/', control: 'a\u0000',
@@ -1192,7 +1192,7 @@ refuse('disposition.mac', 'disposition.sealed', 'Format', 'contentMac', ['conten
 // ---------------------------------------------------------------------------
 
 for (const path of ['profileId', 'policyRevision', 'source.revision', 'source.digest', 'selection.model.id', 'selection.model.name',
-  'selection.model.provider', 'accountingPolicyRef.revision', 'accountingPolicyRef.ruledRuntime',
+  'selection.model.provider', 'accountingPolicyRef.revision', 'accountingPolicyRef.ruledBrain',
   'accountingPolicyRef.ruledTarget.modelId', 'accountingPolicyRef.ruledResidualKeys.0']) {
   filled(`preparation.${path}`, 'preparation', path, 512);
   refuse(`preparation.${path}.control`, 'preparation', 'Format', path, [path, 'a\n']);
@@ -1310,24 +1310,24 @@ refuse('prep-completion.ready-false-without-reasons', 'preparation-completion.pr
 items('prep-completion.reasons', 'preparation-completion', 'receipt.readinessReasons', 16, () => 'failed');
 refuse('prep-completion.reason-value', 'preparation-completion', 'Vocabulary', 'receipt.readinessReasons.0', ['receipt.readinessReasons', ['unknown']]);
 refuse('prep-completion.expires', 'preparation-completion', 'Format', 'receipt.artifactExpiresAt', ['receipt.artifactExpiresAt', '2026-01-01T00:00']);
-refuseEach('prep-completion.tarball', 'preparation-completion', 'Format', 'receipt.binding.runtime.tarballIntegrity', {
+refuseEach('prep-completion.tarball', 'preparation-completion', 'Format', 'receipt.binding.brain.tarballIntegrity', {
   prefix: 'sha256-abc', empty: 'sha512-', padOnly: 'sha512-==', threePads: 'sha512-a===', urlChar: 'sha512-a_b',
 });
-accept('prep-completion.tarball-one-pad', 'preparation-completion', ['receipt.binding.runtime.tarballIntegrity', 'sha512-abc=']);
-accept('prep-completion.tarball-no-pad', 'preparation-completion', ['receipt.binding.runtime.tarballIntegrity', 'sha512-abc']);
+accept('prep-completion.tarball-one-pad', 'preparation-completion', ['receipt.binding.brain.tarballIntegrity', 'sha512-abc=']);
+accept('prep-completion.tarball-no-pad', 'preparation-completion', ['receipt.binding.brain.tarballIntegrity', 'sha512-abc']);
 for (const field of ['provenanceDigest', 'closureDigest']) {
-  refuseEach(`prep-completion.${field}`, 'preparation-completion', 'Format', `receipt.binding.runtime.${field}`, {
+  refuseEach(`prep-completion.${field}`, 'preparation-completion', 'Format', `receipt.binding.brain.${field}`, {
     short: 'a'.repeat(63), long: 'a'.repeat(65), upper: 'A'.repeat(64), prefixed: hash,
   });
 }
-range('prep-completion.compiler-version', 'preparation-completion', 'receipt.binding.runtime.compilerVersion', 0, MAX_SAFE);
-refuse('prep-completion.runtime-mix-package', 'preparation-completion', 'UnknownField', 'receipt.binding.runtime.name', ['receipt.binding.runtime.name', 'pi-runtime']);
-refuse('prep-completion.runtime-mix-program', 'preparation-completion.program', 'UnknownField', 'receipt.binding.runtime.packageName', ['receipt.binding.runtime.packageName', '@acme/pi']);
-refuseEach('prep-completion.program-commit', 'preparation-completion.program', 'Format', 'receipt.binding.runtime.commit', {
+range('prep-completion.compiler-version', 'preparation-completion', 'receipt.binding.brain.compilerVersion', 0, MAX_SAFE);
+refuse('prep-completion.brain-mix-package', 'preparation-completion', 'UnknownField', 'receipt.binding.brain.name', ['receipt.binding.brain.name', 'pi-runtime']);
+refuse('prep-completion.brain-mix-program', 'preparation-completion.program', 'UnknownField', 'receipt.binding.brain.packageName', ['receipt.binding.brain.packageName', '@acme/pi']);
+refuseEach('prep-completion.program-commit', 'preparation-completion.program', 'Format', 'receipt.binding.brain.commit', {
   short: 'a'.repeat(39), long: 'a'.repeat(41), upper: 'A'.repeat(40), nonHex: `${'a'.repeat(39)}g`, newline: `${'a'.repeat(40)}\n`,
 });
-filled('prep-completion.program-name', 'preparation-completion.program', 'receipt.binding.runtime.name', 512);
-filled('prep-completion.program-version', 'preparation-completion.program', 'receipt.binding.runtime.version', 512);
+filled('prep-completion.program-name', 'preparation-completion.program', 'receipt.binding.brain.name', 512);
+filled('prep-completion.program-version', 'preparation-completion.program', 'receipt.binding.brain.version', 512);
 range('prep-completion.request-bytes', 'preparation-completion', 'receipt.artifact.requestBytes', 0, MAX_SAFE);
 range('prep-completion.projection-bytes', 'preparation-completion', 'receipt.artifact.projectionBytes', 0, MAX_SAFE);
 refuse('prep-completion.projection-version', 'preparation-completion', 'Integer', 'receipt.artifact.projection.version', ['receipt.artifact.projection.version', 2]);
@@ -1403,6 +1403,6 @@ for (const row of rows as { id?: string }[]) {
   if (row.id !== undefined && seen.has(row.id)) throw new Error(`the id ${row.id} repeats`);
   if (row.id !== undefined) seen.add(row.id);
 }
-writeFileSync(here('v9.cases.ndjson'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+writeFileSync(here('v10.cases.ndjson'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
 const swept = rows.reduce((sum, row: any) => sum + (row.sweep?.length ?? 0), 0);
 console.log(`${Object.keys(bases).length} bases with ${swept} swept edits, ${seen.size} cases, ${rows.filter((row: any) => row.refused).length} refused`);

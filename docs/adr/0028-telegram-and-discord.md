@@ -1,5 +1,7 @@
 # ADR-0028 Telegram 和 Discord 的收发归 SDK
 
+> SDK 执行引擎名称、协议版本和聊天范围的后续决定见 [ADR-0029](0029-brain-and-chat.md)。
+
 关联：[ADR-0006](0006-sdk-and-product-boundary.md)、[ADR-0008](0008-bot-collaboration-crate.md)
 
 ## 决定

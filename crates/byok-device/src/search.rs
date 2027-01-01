@@ -29,7 +29,7 @@ use url::{Host, Url};
 use zeroize::Zeroizing;
 
 pub use crate::providers::{KeyState, Place};
-pub use byok_runtime::{
+pub use byok_brain::{
     BYOK_WEB_SEARCH_SERVER, BYOK_WEB_SEARCH_TOOL, MagpieSearch, Protocol, Provider, ProviderKey,
     SearchCapability, SearchChannelKind, SearchCitation, SearchCostClass, SearchFallback,
     SearchKeys, SearchPolicy, SearchPoolStrategy, SearchProvenance, SearchQuery, SearchResponse,
@@ -122,7 +122,7 @@ pub struct ConfiguredSearch {
     pub slots: Vec<SlotStatus>,
 }
 
-/// Resolved policy and keys attached to a launch for a search-capable runtime.
+/// Resolved policy and keys attached to a launch for a search-capable brain.
 #[derive(Clone, Debug)]
 pub struct ResolvedSearch {
     pub search: WebSearch,
@@ -533,7 +533,7 @@ fn validate_policy(search: &WebSearch) -> Result<()> {
 }
 
 /// Exposes the device-hosted HTTP Search API pool as a read-only MCP tool (`byok_web_search`)
-/// without sending API keys into any child runtime environment (`ADR-0024` §3.2 Channel 3, `I9`).
+/// without sending API keys into any child brain environment (`ADR-0024` §3.2 Channel 3, `I9`).
 pub struct SearchPoolTools {
     resolved: ResolvedSearch,
     allow_extra_fee: bool,

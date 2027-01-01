@@ -24,9 +24,9 @@ use byok_kernel::attempt::{self, Command, Report};
 use byok_kernel::retention::Keep;
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, TenantId};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
-use byok_wire::v9::http::HomeProjectionOutcome;
-use byok_wire::v9::offer::{Instruction, Offer, OfferTerms};
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v10::http::HomeProjectionOutcome;
+use byok_wire::v10::offer::{Instruction, Offer, OfferTerms};
+use byok_wire::v10::{MessageType, Payload};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,7 +84,7 @@ impl Product for Fixed {
             device: device(),
             device_limit: DeviceLimit::new(16).unwrap(),
             provider: "fast".into(),
-            runtime: "codex".into(),
+            brain: "codex".into(),
             account: Account::Default,
             can_resume: true,
             target: offer.terms().target.clone(),

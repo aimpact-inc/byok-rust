@@ -12,8 +12,8 @@ use byok_wire::member::http::{
 };
 use byok_wire::member::{MAX_CHAIN_ENTRIES, MAX_CHAIN_ENTRY_BYTES};
 use byok_wire::proof::{DEVICE_PROOF_HEADER, DEVICE_PROOF_KEY, DeviceProofClaims, Valid};
-use byok_wire::v9::Positive;
-use byok_wire::v9::common::NonEmpty;
+use byok_wire::v10::Positive;
+use byok_wire::v10::common::NonEmpty;
 use serde_json::Value;
 use std::time::Duration;
 use url::form_urlencoded;

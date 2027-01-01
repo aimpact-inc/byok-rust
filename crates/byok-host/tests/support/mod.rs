@@ -19,7 +19,7 @@ use byok_kernel::{AttemptId, Digest, InstallationId, RunId, TenantId};
 use byok_store::blobs::Limits;
 use byok_store::runs::RunError;
 use byok_store::{Applied, FileBlobs, SqliteStore};
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v10::{MessageType, Payload};
 use ed25519_dalek::{Signer as _, SigningKey};
 use http::request::Parts;
 use http::{Method, Request, Response, StatusCode, header};
@@ -503,7 +503,7 @@ pub fn message(number: u8, kind: &str, task: &str, payload: Value) -> Value {
         full.as_object_mut().unwrap().remove("executor");
     }
     json!({
-        "v": 9,
+        "v": 10,
         "id": format!("00000000-0000-4000-8000-{number:012}"),
         "ts": "2027-01-15T08:00:00.000Z",
         "type": kind,

@@ -5,7 +5,7 @@ use super::subagent::SubagentRunner;
 use super::tools::PiTools;
 use crate::redact::Redactor;
 use crate::tools::{BashHandoff, Image, attached};
-use byok_runtime::{
+use byok_brain::{
     ControlError, Event, Evidence, FailureClass, Launch, PreparedHistoryMessage, Protocol,
     ProviderKey, QuotaScope, RateLimits, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd,
     UserInput, Verdict,
@@ -86,7 +86,7 @@ struct Out {
 struct Attribution {
     requests: BTreeSet<String>,
     waiting: bool,
-    model: Option<byok_runtime::ResponseModel>,
+    model: Option<byok_brain::ResponseModel>,
     ambiguous: bool,
 }
 
@@ -108,7 +108,7 @@ impl Attribution {
     fn answer(&mut self, message: &Value) {
         let reported = message["responseModel"]
             .as_str()
-            .and_then(|name| byok_runtime::ResponseModel::try_from(name.to_owned()).ok());
+            .and_then(|name| byok_brain::ResponseModel::try_from(name.to_owned()).ok());
         if !std::mem::take(&mut self.waiting)
             || reported.is_none()
             || self.model.is_some() && self.model != reported
@@ -118,7 +118,7 @@ impl Attribution {
         self.model = reported;
     }
 
-    fn confirmed(self) -> Option<byok_runtime::ResponseModel> {
+    fn confirmed(self) -> Option<byok_brain::ResponseModel> {
         self.model.filter(|_| !self.ambiguous && !self.waiting)
     }
 }
@@ -664,7 +664,7 @@ impl Link {
                 Err(error) => break error.to_string(),
             }
         };
-        self.end_as(&mut self.state(), &reason, FailureClass::RuntimeExited);
+        self.end_as(&mut self.state(), &reason, FailureClass::BrainExited);
     }
 
     fn frame(self: &Arc<Self>, frame: &Value) {
@@ -1100,7 +1100,7 @@ fn output(
         ));
     }
     // pi-runtime wraps an external tool's raw response in `result.details.externalToolResult`.
-    // Project successful `todo` calls onto wire v9's `output.result.details.tasks` contract so
+    // Project successful `todo` calls onto wire v10's `output.result.details.tasks` contract so
     // Host `todo_progress` folds Pi's step counts without exposing `details` to the model.
     if tool_name == "todo"
         && !failed
@@ -1281,7 +1281,7 @@ mod tests {
                 subscription: false,
                 resume: None,
                 provider_key: Some(ProviderKey::new(KEY.into())),
-                mcp_servers: vec![byok_runtime::McpServer {
+                mcp_servers: vec![byok_brain::McpServer {
                     name: "host".into(),
                     url: "http://127.0.0.1:9/capability-secret-token-123456".into(),
                 }],
@@ -1292,7 +1292,7 @@ mod tests {
                 images: true,
                 skills: Vec::new(),
                 search: None,
-                search_keys: byok_runtime::SearchKeys::default(),
+                search_keys: byok_brain::SearchKeys::default(),
                 prepared: None,
             };
             let records = tempfile::tempdir().unwrap();
@@ -1677,9 +1677,9 @@ mod tests {
     #[test]
     fn todo_tool_execution_end_projects_details_for_wire_progress_and_skips_errors_and_other_tools()
     {
-        use byok_wire::v9::common::ToolCallId;
-        use byok_wire::v9::event::{AgentEvent, TodoProgress, ToolValue, todo_progress};
-        use byok_wire::v9::json::Json;
+        use byok_wire::v10::common::ToolCallId;
+        use byok_wire::v10::event::{AgentEvent, TodoProgress, ToolValue, todo_progress};
+        use byok_wire::v10::json::Json;
 
         let pi = Pi::new(16);
         let todo_result = json!({

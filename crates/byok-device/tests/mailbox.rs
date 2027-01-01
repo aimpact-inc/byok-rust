@@ -9,11 +9,11 @@ use byok_device::mailbox::{
     Answer, Connection, Halt, Incoming, Lost, MOST_LIVE_BYTES, Post, Receiver, Transport,
 };
 use byok_store::{Letter, Mailbox, SqliteMailbox, StoreError, Waiting};
-use byok_wire::v9::http::{
+use byok_wire::v10::http::{
     Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
     RefusalReason,
 };
-use byok_wire::v9::{Count, Envelope, MessageType};
+use byok_wire::v10::{Count, Envelope, MessageType};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,7 +28,7 @@ const HOLD: Duration = Duration::from_secs(50);
 fn frame(name: &str, id: u64, task: &str, seq: Option<u64>, payload: &str) -> String {
     let seq = seq.map_or(String::new(), |seq| format!(r#""seq":{seq},"#));
     format!(
-        r#"{{"v":9,"id":"00000000-0000-4000-8000-{id:012}","ts":"2026-01-01T00:00:00Z","type":"{name}","task_id":"{task}",{seq}"payload":{payload}}}"#
+        r#"{{"v":10,"id":"00000000-0000-4000-8000-{id:012}","ts":"2026-01-01T00:00:00Z","type":"{name}","task_id":"{task}",{seq}"payload":{payload}}}"#
     )
 }
 
@@ -433,7 +433,7 @@ async fn a_type_that_is_not_known_holds_the_cursor_and_nothing_else() {
     let unknown = [
         // Of a later version, of another major version, and not for a device.
         frame("task.teleport", 2, "task-1", Some(2), "{}"),
-        approve(3).replace(r#""v":9"#, r#""v":10"#),
+        approve(3).replace(r#""v":10"#, r#""v":9"#),
         frame("task.claim", 4, "task-1", Some(4), "{}"),
     ];
     host.state().mail = BTreeMap::from([
@@ -532,8 +532,8 @@ async fn a_page_that_contradicts_itself_has_no_effect() {
         page(&[], "-1"),
         page(&[&one], "0"),
         page(&[&one, r#"["task.approve",2]"#], "2"),
-        page(&[&one, r#"{"v":9,"type":"task.approve"}"#], "2"),
-        page(&[&one, r#"{"v":9,"seq":2}"#], "2"),
+        page(&[&one, r#"{"v":10,"type":"task.approve"}"#], "2"),
+        page(&[&one, r#"{"v":10,"seq":2}"#], "2"),
         page(
             &[&one, &approve(2).replace(r#""seq":2"#, r#""seq":-2"#)],
             "2",

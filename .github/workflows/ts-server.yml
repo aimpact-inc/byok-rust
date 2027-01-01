@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  # The device against the published `@byok-sdk/server`. It needs Node and the npm registry, which
+  # The device against the staged TypeScript Host. It needs Node and the npm registry, which
   # `cargo test` never does.
   pairing:
     runs-on: ubuntu-latest
@@ -22,6 +22,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.3
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
       - name: Install the toolchain that rust-toolchain.toml pins
         run: rustup toolchain install
       - run: crates/byok-device/tests/ts/run.sh

@@ -8,8 +8,8 @@
 
 pub mod model;
 
-use byok_runtime::testing::{Prompts, ScriptedRuntime};
-use byok_runtime::{Descriptor, Launch, Runtime, UserInput};
+use byok_brain::testing::{Prompts, ScriptedBrain};
+use byok_brain::{Brain, Descriptor, Launch, UserInput};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -88,7 +88,7 @@ impl Stage {
             images: false,
             skills: Vec::new(),
             search: None,
-            search_keys: byok_runtime::SearchKeys::default(),
+            search_keys: byok_brain::SearchKeys::default(),
             prepared: None,
         }
     }
@@ -261,6 +261,6 @@ pub fn descriptor() -> Descriptor {
         provider_key: true,
         images: true,
         skills: true,
-        ..ScriptedRuntime::plain().descriptor().clone()
+        ..ScriptedBrain::plain().descriptor().clone()
     }
 }

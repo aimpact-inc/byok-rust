@@ -21,12 +21,12 @@ use crate::skills::{CODEX_SKILL_ARGS, StagedCodex, stage_claude, stage_codex, va
 use crate::tools::Workspace;
 use app_server::Rules;
 use async_trait::async_trait;
-use byok_kernel::Executor;
-use byok_runtime::{
-    AccountConfig, AccountStatus, AccountUsage, Control, ControlError, Descriptor, DiscoveredModel,
-    FailureClass, Found, Launch, OpenError, ProviderKey, Runtime, SearchCapability,
+use byok_brain::{
+    AccountConfig, AccountStatus, AccountUsage, Brain, Control, ControlError, Descriptor,
+    DiscoveredModel, FailureClass, Found, Launch, OpenError, ProviderKey, SearchCapability,
     SearchCostClass, Session, SessionRef, StillRunning, Unavailable, UnavailableCause, UserInput,
 };
+use byok_kernel::Executor;
 use oar::{
     ApprovalPolicy, ConfigurationCategory, ControlOutcome, EventBody, Installation,
     InstallationCode, ListModelsResult, McpServer, McpStartupStatus, ModelEntry, ProbeOptions,
@@ -66,11 +66,11 @@ pub fn drivers() -> Vec<Driver> {
     vec![
         Driver {
             descriptor: CODEX.descriptor(),
-            runtime: |_| Box::new(Cli::new(&CODEX)),
+            brain: |_| Box::new(OarBrain::new(&CODEX)),
         },
         Driver {
             descriptor: CLAUDE.descriptor(),
-            runtime: |_| Box::new(Cli::new(&CLAUDE)),
+            brain: |_| Box::new(OarBrain::new(&CLAUDE)),
         },
     ]
 }
@@ -80,15 +80,15 @@ pub fn more_drivers() -> Vec<Driver> {
     vec![
         Driver {
             descriptor: GROK.descriptor(),
-            runtime: |_| Box::new(Cli::new(&GROK)),
+            brain: |_| Box::new(OarBrain::new(&GROK)),
         },
         Driver {
             descriptor: OPENCODE.descriptor(),
-            runtime: |_| Box::new(Cli::new(&OPENCODE)),
+            brain: |_| Box::new(OarBrain::new(&OPENCODE)),
         },
         Driver {
             descriptor: AGY.descriptor(),
-            runtime: |_| Box::new(Cli::new(&AGY)),
+            brain: |_| Box::new(OarBrain::new(&AGY)),
         },
     ]
 }
@@ -688,12 +688,12 @@ impl Agent {
 }
 
 #[derive(Debug)]
-struct Cli {
+struct OarBrain {
     agent: &'static Agent,
     descriptor: Descriptor,
 }
 
-impl Cli {
+impl OarBrain {
     fn new(agent: &'static Agent) -> Self {
         Self {
             agent,
@@ -741,7 +741,7 @@ fn failed(error: oar::Error) -> OpenError {
 }
 
 #[async_trait]
-impl Runtime for Cli {
+impl Brain for OarBrain {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -847,8 +847,8 @@ impl Runtime for Cli {
             })?),
             Some(ApprovalPolicy::Decline) | None => None,
         };
-        let runtime = oar::runtime(self.agent.oar).map_err(failed)?;
-        let session = runtime
+        let brain = oar::runtime(self.agent.oar).map_err(failed)?;
+        let session = brain
             .session(&installation, options)
             .await
             .map_err(failed)?;
@@ -1244,7 +1244,7 @@ mod tests {
             images: false,
             skills: Vec::new(),
             search: None,
-            search_keys: byok_runtime::SearchKeys::default(),
+            search_keys: byok_brain::SearchKeys::default(),
             prepared: None,
         };
         let options = CLAUDE.options(launch, Vec::new(), Vec::new()).unwrap();

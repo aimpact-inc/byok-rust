@@ -2,22 +2,22 @@
 //! `tests/golden/README.md` says how `generate-payloads.ts` recorded them.
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
-use byok_wire::v9::agent::OpaqueJson;
-use byok_wire::v9::common::{
+use byok_wire::v10::agent::OpaqueJson;
+use byok_wire::v10::common::{
     AgentId, AgentProfileRevision, AgentRef, ClaimedExecutor, HarnessId, SessionRef,
 };
-use byok_wire::v9::event::ToolValue;
-use byok_wire::v9::http::{self, Body};
-use byok_wire::v9::json::{Json, Object};
-use byok_wire::v9::lifecycle::{Decline, Started, SteerRefusalReason};
-use byok_wire::v9::lifecycle::{DeclineCode, DeclineDetails, PlainDecline};
-use byok_wire::v9::offer::SessionSelection;
-use byok_wire::v9::offer::{ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer};
-use byok_wire::v9::split::Output as Outgoing;
-use byok_wire::v9::terminal::{
+use byok_wire::v10::event::ToolValue;
+use byok_wire::v10::http::{self, Body};
+use byok_wire::v10::json::{Json, Object};
+use byok_wire::v10::lifecycle::{Decline, Started, SteerRefusalReason};
+use byok_wire::v10::lifecycle::{DeclineCode, DeclineDetails, PlainDecline};
+use byok_wire::v10::offer::SessionSelection;
+use byok_wire::v10::offer::{ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer};
+use byok_wire::v10::split::Output as Outgoing;
+use byok_wire::v10::terminal::{
     AgentEvidence, Cancelled, PlainCancelled, ResultDocument, TaskFailure,
 };
-use byok_wire::v9::{
+use byok_wire::v10::{
     Checked, DecodeError, Envelope, FailureReason, Header, MessageType, Payload, PayloadError,
     ResultSchema, Rule,
 };
@@ -25,11 +25,11 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashSet};
 
-const ENVELOPES: &str = include_str!("golden/v9.envelopes.ndjson");
-const OUTPUTS: &str = include_str!("golden/v9.outputs.ndjson");
-const HTTP: &str = include_str!("golden/v9.http.ndjson");
-const HTTP_OUTPUTS: &str = include_str!("golden/v9.http-outputs.ndjson");
-const CASES: &str = include_str!("golden/v9.cases.ndjson");
+const ENVELOPES: &str = include_str!("golden/v10.envelopes.ndjson");
+const OUTPUTS: &str = include_str!("golden/v10.outputs.ndjson");
+const HTTP: &str = include_str!("golden/v10.http.ndjson");
+const HTTP_OUTPUTS: &str = include_str!("golden/v10.http-outputs.ndjson");
+const CASES: &str = include_str!("golden/v10.cases.ndjson");
 
 /// The messages that must not carry a `task_id`.
 const WITHOUT_TASK_ID: [&str; 5] = [
@@ -89,7 +89,7 @@ fn a_typed_golden_payload_has_the_bytes_of_the_typescript_codec() {
     }
     assert_eq!(
         (checked.len(), retired, golden.len(), unchanged),
-        (562, 210, 772, 233)
+        (565, 210, 775, 235)
     );
 }
 
@@ -121,14 +121,14 @@ fn a_golden_http_body_has_the_bytes_of_the_typescript_codec() {
     }
     assert_eq!(
         (HTTP_OUTPUTS.lines().count(), golden.len(), unchanged),
-        (119, 119, 103)
+        (120, 120, 104)
     );
     assert_eq!(surfaces.len(), GOLDEN_SURFACES);
 }
 
 #[test]
 fn a_batch_keeps_the_received_bytes_of_an_envelope() {
-    let envelope = r#"{ "v":9, "id":"00000000-0000-4000-8000-000000000001", "extra":1.0 }"#;
+    let envelope = r#"{ "v":10, "id":"00000000-0000-4000-8000-000000000001", "extra":1.0 }"#;
     let body = format!(r#"{{"messages":[{envelope}]}}"#);
     let request = http::MessagesSendRequest::decode(&body).unwrap();
     assert_eq!(request.messages()[0].text(), envelope);
@@ -302,7 +302,7 @@ fn decode(kind: &str, payload: &str) -> Decoded {
         r#""task_id":"t","#
     };
     let line = format!(
-        r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{kind}",{task}"seq":1,"payload":{payload}}}"#
+        r#"{{"v":10,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{kind}",{task}"seq":1,"payload":{payload}}}"#
     );
     let envelope = Envelope::decode(&line).unwrap();
     envelope.typed().map(|payload| payload.encode())
@@ -638,7 +638,7 @@ fn a_built_reason_is_bounded_as_a_received_one() {
             retryable: Some(false),
             agent_ref: None,
             code: Some(DeclineCode::new("gpu_missing").unwrap()),
-            runtime_unavailable: None,
+            brain_unavailable: None,
             admission: None,
         },
     };
@@ -651,16 +651,16 @@ fn a_built_reason_is_bounded_as_a_received_one() {
 
 fn read(message_type: &str, payload: &str) -> Payload {
     let line = format!(
-        r#"{{"v":9,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{message_type}","task_id":"t","payload":{payload}}}"#
+        r#"{{"v":10,"id":"00000000-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","type":"{message_type}","task_id":"t","payload":{payload}}}"#
     );
     Envelope::decode(&line).unwrap().typed().unwrap()
 }
 
 #[test]
 fn a_task_used_the_tokens_of_all_its_requests() {
-    let used = |runtime: &str, numbers: &str| {
+    let used = |brain: &str, numbers: &str| {
         let said = format!(
-            r#"{{"executor":{{"id":"x"}},"usage":{{"runtime":"{runtime}",{numbers}"clientVersion":"1","reportedAt":"2026-01-01T00:00:00.000Z"}}}}"#
+            r#"{{"executor":{{"id":"x"}},"usage":{{"brain":"{brain}",{numbers}"clientVersion":"1","reportedAt":"2026-01-01T00:00:00.000Z"}}}}"#
         );
         let Payload::TaskCancelled(said) = read("task.cancelled", &said) else {
             panic!()
@@ -675,17 +675,17 @@ fn a_task_used_the_tokens_of_all_its_requests() {
     let steps = format!(r#"{last}"steps":[{step},{step}],"#);
     let whole = r#""steps":[{"scope":"root","inputTokens":10,"totalTokens":7},{"scope":"root"}],"#;
     let nothing = format!(r#"{last}"steps":[{{"scope":"root"}}],"#);
-    for (runtime, of_last, of_steps) in [
+    for (brain, of_last, of_steps) in [
         ("claude", 111, 2222),
         ("codex", 11, 22),
         ("pi", 11, 22),
         ("agy", 11, 22),
     ] {
-        assert_eq!(used(runtime, last), Some(of_last), "{runtime}");
-        assert_eq!(used(runtime, &steps), Some(of_steps), "{runtime}");
-        assert_eq!(used(runtime, whole), Some(7), "{runtime}");
-        assert_eq!(used(runtime, &nothing), Some(of_last), "{runtime}");
-        assert_eq!(used(runtime, ""), None, "{runtime}");
+        assert_eq!(used(brain, last), Some(of_last), "{brain}");
+        assert_eq!(used(brain, &steps), Some(of_steps), "{brain}");
+        assert_eq!(used(brain, whole), Some(7), "{brain}");
+        assert_eq!(used(brain, &nothing), Some(of_last), "{brain}");
+        assert_eq!(used(brain, ""), None, "{brain}");
     }
 }
 
@@ -767,7 +767,7 @@ fn a_task_with_sealed_output_says_only_closed_codes_in_plain() {
 }
 
 #[test]
-fn a_value_that_v9_does_not_know_is_visible_as_unrecognized() {
+fn a_value_that_v10_does_not_know_is_visible_as_unrecognized() {
     let known = DeclineCode::new("not_found").unwrap();
     assert_eq!(known, DeclineCode::NotFound);
     let newer = DeclineCode::new("gpu_missing").unwrap();
@@ -777,7 +777,7 @@ fn a_value_that_v9_does_not_know_is_visible_as_unrecognized() {
     let Payload::TaskFail(fail) = read("task.fail", payload) else {
         panic!("a task.fail reads as another type")
     };
-    let byok_wire::v9::terminal::Fail::Plain(fail) = *fail else {
+    let byok_wire::v10::terminal::Fail::Plain(fail) = *fail else {
         panic!("a plain fail reads as sealed")
     };
     let Some(TaskFailure::Unrecognized(failure)) = fail.failure else {
@@ -817,7 +817,7 @@ fn a_token_of_another_vocabulary_keeps_the_rules_of_its_text() {
             retryable: None,
             agent_ref: None,
             code: Some(DeclineCode::Unrecognized(token)),
-            runtime_unavailable: None,
+            brain_unavailable: None,
             admission: None,
         },
     };

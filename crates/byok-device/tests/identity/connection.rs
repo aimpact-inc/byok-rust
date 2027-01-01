@@ -8,9 +8,9 @@ use byok_device::mailbox::{Connection, Halt, Lost, Transport};
 use byok_device::profiles::Profiles;
 use byok_device::tasks::TaskOutbox;
 use byok_store::SqliteMailbox;
-use byok_wire::v9::conn::Inventory;
-use byok_wire::v9::http::{Entry, EventsPollQuery, MessagesSendRequest};
-use byok_wire::v9::{Count, List};
+use byok_wire::v10::conn::Inventory;
+use byok_wire::v10::http::{Entry, EventsPollQuery, MessagesSendRequest};
+use byok_wire::v10::{Count, List};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -22,7 +22,7 @@ fn introduction() -> Introduction {
         capabilities: List::new(vec![]).unwrap(),
         client_version: None,
         harnesses: Inventory::new(vec![]).unwrap(),
-        runtime_unavailable: None,
+        brain_unavailable: None,
         configured_toolsets: None,
     }
 }
@@ -54,7 +54,7 @@ fn query() -> EventsPollQuery {
 }
 
 fn message() -> MessagesSendRequest {
-    let text = r#"{"v":9,"id":"00000000-0000-4000-8000-000000000001"}"#;
+    let text = r#"{"v":10,"id":"00000000-0000-4000-8000-000000000001"}"#;
     MessagesSendRequest::new(vec![Entry::new(text).unwrap()]).unwrap()
 }
 
@@ -208,7 +208,7 @@ async fn the_hello_names_the_device_and_a_host_can_refuse_it() {
     assert_eq!(hello["type"], "conn.hello");
     let id = identity.installation().unwrap().device_id;
     let expected = json!({
-        "protocolVersions": [9],
+        "protocolVersions": [10],
         "capabilities": [],
         "deviceId": id.as_str(),
         "productId": PRODUCT,

@@ -7,7 +7,7 @@ use crate::canonical::canonical_bytes;
 use crate::crypto::sha256;
 use crate::hpke::P256PublicKey;
 use crate::typed::public_jwk;
-use crate::v9::common::NonEmpty;
+use crate::v10::common::NonEmpty;
 
 const DOMAIN: &[u8] = b"byok-member-fingerprint-v1\n";
 const GROUPS: usize = 5;

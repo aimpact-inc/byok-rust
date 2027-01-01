@@ -264,7 +264,7 @@ fn reports_in(mailbox: &Path) -> Result<usize, Failure> {
 
 /// Derives a valid default [`DeviceName`] from the OS hostname.
 ///
-/// POSIX `gethostname` may return up to 255 bytes while wire v9 `DeviceName` caps at 64 UTF-16
+/// POSIX `gethostname` may return up to 255 bytes while wire v10 `DeviceName` caps at 64 UTF-16
 /// code units with no control characters. Explicit `--name` values are validated fail-closed via
 /// `DeviceName::new` instead of calling this helper.
 fn default_device_name(raw: &str) -> Option<DeviceName> {

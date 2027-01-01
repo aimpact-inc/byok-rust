@@ -9,7 +9,7 @@ use byok_kernel::retention::Keep;
 use byok_store::Applied;
 use byok_store::blobs::{BlobError, BlobId, Upload, read};
 use byok_store::runs::RunError;
-use byok_wire::v9::lifecycle::Artifact;
+use byok_wire::v10::lifecycle::Artifact;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame};

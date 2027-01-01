@@ -7,7 +7,7 @@ mod stage;
 
 use byok_device::executions::{Declined, Workspaces};
 use byok_kernel::device::{Message, Report};
-use byok_wire::v9::lifecycle::DeclineCode;
+use byok_wire::v10::lifecycle::DeclineCode;
 use desk::{DECLINE, Desk, SILENT, WAIT, attempt, offer};
 use stage::{LONG, PROMPTS, Stage};
 use std::time::{Duration, Instant};
@@ -189,8 +189,8 @@ async fn a_lost_worker_that_is_not_proven_ended_asks_for_a_restart() {
     let lost = desk::of(&stage, "lost");
     fs::create_dir(&lost.0).unwrap();
     let launch = lost.launch();
-    let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
-    let session = byok_runtime::open(&runtimes[0], launch).await.unwrap();
+    let brains = workers.brains(launch.env.clone()).await.unwrap();
+    let session = byok_brain::open(&brains[0], launch).await.unwrap();
     // Nobody can say any more whom the worker had started.
     stage::freeze(&lost.pid("worker"));
     let agent = format!(".{}.", lost.pid("agent"));

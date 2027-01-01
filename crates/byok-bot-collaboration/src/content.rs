@@ -19,15 +19,15 @@ use crate::rules::{
 };
 use crate::{BotId, ThreadId};
 use byok_host::schedule::Schedule;
-use byok_wire::v9::common::{
+use byok_wire::v10::common::{
     AgentId, AgentProfileRevision, AgentRef, SkillId, TerminalContract, ToolsetId,
 };
-use byok_wire::v9::json::Json;
-use byok_wire::v9::offer::{
+use byok_wire::v10::json::Json;
+use byok_wire::v10::offer::{
     AgentMemory, EgressPolicy, ExecutionTarget, Instruction, Offer, OfferTerms, PlainOffer,
     SessionSelection, TerminalProjection,
 };
-use byok_wire::v9::{Checked, Payload, PayloadError, ResultSchema, True, UniqueList};
+use byok_wire::v10::{Checked, Payload, PayloadError, ResultSchema, True, UniqueList};
 use serde::Serialize;
 use serde_json::json;
 
@@ -123,7 +123,7 @@ pub struct FrozenOpening<'a> {
     /// The agent works itself, with tools that can change something. A device lets it change nothing
     /// without them.
     pub(crate) has_task_tools: bool,
-    pub(crate) message_egress: Option<byok_wire::v9::offer::MessageEgress>,
+    pub(crate) message_egress: Option<byok_wire::v10::offer::MessageEgress>,
 }
 
 impl Opening {
@@ -205,7 +205,7 @@ impl FrozenOpening<'_> {
                 (SessionSelection::Fresh {}, text)
             }
             Plan::Resume { session } => {
-                let session_ref = byok_wire::v9::common::SessionRef::new(session.as_str())?;
+                let session_ref = byok_wire::v10::common::SessionRef::new(session.as_str())?;
                 (SessionSelection::Resume { session_ref }, message.to_owned())
             }
         };

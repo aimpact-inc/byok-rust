@@ -6,6 +6,12 @@
 mod pairing;
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch,
+    McpServer, OpenError, ProviderKey, QuotaScope, Session, SessionRef, StillRunning, ToolCall,
+    ToolGate, ToolText, TurnEnd, UserInput, Verdict,
+};
 use byok_device::blobs::{BlobError, Download, Upload};
 use byok_device::connection::Speaker;
 use byok_device::executions::{
@@ -20,21 +26,15 @@ use byok_device::tasks::{Assignment, MOST_TRIES, REPORT_REFUSED, TaskOutbox, Tas
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::device::{Execution, Offer};
 use byok_kernel::{AttemptId, Digest, Executor};
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, McpServer,
-    OpenError, ProviderKey, QuotaScope, Runtime, Session, SessionRef, StillRunning, ToolCall,
-    ToolGate, ToolText, TurnEnd, UserInput, Verdict,
-};
 use byok_store::{Entry, Journal, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError};
-use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash, RuntimeUnavailableCause};
-use byok_wire::v9::http::{
+use byok_wire::v10::common::{BlobRef, BrainUnavailableCause, ClientVersion, ContentHash};
+use byok_wire::v10::http::{
     ActivityIngress, Body, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
     HomeProjectionOutcome, MessagesSendRequest, MessagesSendResponse,
 };
-use byok_wire::v9::lifecycle::DeclineCode;
-use byok_wire::v9::offer::Instruction;
-use byok_wire::v9::{Count, Envelope, Int, Positive};
+use byok_wire::v10::lifecycle::DeclineCode;
+use byok_wire::v10::offer::Instruction;
+use byok_wire::v10::{Count, Envelope, Int, Positive};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -188,13 +188,13 @@ struct Playing {
 }
 
 #[async_trait]
-impl Runtime for Agent {
+impl Brain for Agent {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
 
     async fn probe(&self, _launch: Launch) -> Result<Found, OpenError> {
-        unreachable!("the admission here knows its runtime")
+        unreachable!("the admission here knows its brain")
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
@@ -438,8 +438,8 @@ impl Admission for Admit {
         if prompt == ABSENT {
             return Err(Declined::Unable(Refusal {
                 reason: "no pi".into(),
-                code: Some(DeclineCode::RuntimeUnavailable),
-                cause: Some(RuntimeUnavailableCause::NotInstalled),
+                code: Some(DeclineCode::BrainUnavailable),
+                cause: Some(BrainUnavailableCause::NotInstalled),
                 retryable: true,
             }));
         }
@@ -454,7 +454,7 @@ impl Admission for Admit {
         launch.read_only = assignment.coordinator;
         launch.instructions = Some("You are Ada.".into());
         Ok(Work {
-            runtime: Arc::new(self.0.clone()),
+            brain: Arc::new(self.0.clone()),
             launch,
             host_approves: prompt == ASK
                 || prompt == FINAL_USAGE
@@ -514,7 +514,7 @@ impl Host {
         let mut state = self.state.lock().unwrap();
         let seq = state.inbox.len() + 1;
         let mut message = json!({
-            "v": 9,
+            "v": 10,
             "id": id(seq),
             "ts": "2026-01-01T00:00:00Z",
             "type": name,
@@ -746,7 +746,7 @@ impl Device {
                 resume: true,
                 read_only: true,
                 steer: true,
-                ..ScriptedRuntime::plain().descriptor().clone()
+                ..ScriptedBrain::plain().descriptor().clone()
             },
             events,
         };
@@ -885,7 +885,7 @@ async fn a_task_goes_from_its_offer_to_its_report() {
         "finalMessage": "Done.",
         "sessionRef": "session-1",
         "usage": {
-            "runtime": "pi",
+            "brain": "pi",
             "model": "served-a",
             "promptTokens": 30,
             "completionTokens": 4,
@@ -1051,7 +1051,7 @@ async fn a_long_value_of_a_tool_lies_at_the_host() {
     assert_eq!(events.len(), 7);
 }
 
-/// Nothing keeps a reader from it on every runtime, so the Host has to know.
+/// Nothing keeps a reader from it on every brain, so the Host has to know.
 #[tokio::test(start_paused = true)]
 async fn the_report_of_a_reader_says_whether_the_memory_changed() {
     let path = json!(["MEMORY.md"]);
@@ -1568,7 +1568,7 @@ async fn an_unresponsive_interrupt_cannot_hold_the_timeout_report() {
     let took = Duration::from_millis(fail["usage"]["durationMs"].as_u64().unwrap());
     assert_eq!(
         took,
-        Duration::from_secs(3) + byok_runtime::pipe::CLOSE_WITHIN
+        Duration::from_secs(3) + byok_brain::pipe::CLOSE_WITHIN
     );
 }
 
@@ -1595,7 +1595,7 @@ async fn what_this_device_cannot_do_is_declined_with_a_code() {
     let policy = policy();
     let preparation = json!({ "reference": "r", "requestDigest": "d" });
     let document = json!({
-        "mode": "result-document", "contract": "bot-turn-outcome.v9", "schema": { "type": "object" },
+        "mode": "result-document", "contract": "bot-turn-outcome.v10", "schema": { "type": "object" },
     });
     let missing = "offer_capability_missing";
     for (changes, code) in [
@@ -1824,8 +1824,8 @@ async fn the_refusal_of_the_admission_reaches_the_host() {
         "reason": "no pi",
         "retryable": true,
         "agentRef": agent_ref(),
-        "code": "runtime_unavailable",
-        "runtimeUnavailable": { "cause": "not_installed" },
+        "code": "brain_unavailable",
+        "brainUnavailable": { "cause": "not_installed" },
     });
     assert_eq!(decline, expected);
 }
@@ -2127,9 +2127,9 @@ async fn a_host_that_does_not_know_progress_is_spared_and_gets_the_report() {
 
 #[tokio::test]
 async fn codex_and_claude_todo_progress_reaches_the_host() {
-    use byok_wire::v9::event::{TodoProgress, received_todo_progress};
-    use byok_wire::v9::lifecycle::Progress;
-    use byok_wire::v9::{MessageType, Payload};
+    use byok_wire::v10::event::{TodoProgress, received_todo_progress};
+    use byok_wire::v10::lifecycle::Progress;
+    use byok_wire::v10::{MessageType, Payload};
 
     let codex_plan = json!({
         "explanation": "Finishing task",
@@ -2204,9 +2204,9 @@ async fn codex_and_claude_todo_progress_reaches_the_host() {
 
 #[tokio::test]
 async fn pi_todo_progress_reaches_the_host() {
-    use byok_wire::v9::event::{TodoProgress, received_todo_progress};
-    use byok_wire::v9::lifecycle::Progress;
-    use byok_wire::v9::{MessageType, Payload};
+    use byok_wire::v10::event::{TodoProgress, received_todo_progress};
+    use byok_wire::v10::lifecycle::Progress;
+    use byok_wire::v10::{MessageType, Payload};
 
     // Matches the exact JSON envelope emitted by `byok-worker/src/pi/session.rs` for `todo`.
     let pi_todo_output = json!({

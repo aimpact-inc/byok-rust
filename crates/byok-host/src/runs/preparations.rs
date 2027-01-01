@@ -10,13 +10,13 @@ use crate::http::secret::uuid_of;
 use byok_kernel::{InstallationId, TenantId};
 use byok_store::runs::{Place, RowChange, RunStore, tell, write_rows};
 use byok_store::{StoreError, Versioned};
-use byok_wire::v9::common::{AgentRef, NonEmpty, Timestamp, Uuid};
-use byok_wire::v9::http::{
+use byok_wire::v10::common::{AgentRef, NonEmpty, Timestamp, Uuid};
+use byok_wire::v10::http::{
     Body as _, InputPreparationCompletionRequest, InputPreparationReadback,
     InputPreparationReadbackState,
 };
-use byok_wire::v9::input_preparation::InputPreparation;
-use byok_wire::v9::{MessageType, Payload, date_time};
+use byok_wire::v10::input_preparation::InputPreparation;
+use byok_wire::v10::{MessageType, Payload, date_time};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const AREA: &str = "input-preparations";

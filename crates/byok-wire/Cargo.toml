@@ -1,6 +1,6 @@
 [package]
 name = "byok-wire"
-description = "Wire v9 codec, checked against the golden lines of the TypeScript SDK"
+description = "Wire v10 codec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

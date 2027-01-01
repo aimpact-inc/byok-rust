@@ -19,9 +19,9 @@ use crate::hpke::{self, P256PrivateKey, P256PublicKey};
 use crate::object;
 use crate::scalar::{content_hash, has_control, is_base64url, is_slug, is_trimmed};
 use crate::typed::{Version, positive, public_jwk, text};
-use crate::v9::Positive;
-use crate::v9::common::{ContentHash, UtcMilliseconds};
-use crate::v9::common::{ProviderProfileRef, ProviderProfileRevision};
+use crate::v10::Positive;
+use crate::v10::common::{ContentHash, UtcMilliseconds};
+use crate::v10::common::{ProviderProfileRef, ProviderProfileRevision};
 
 /// The longest secret, in UTF-8 bytes.
 pub const MAX_SECRET_BYTES: usize = MAX_PADDED_BYTES - LENGTH_BYTES;

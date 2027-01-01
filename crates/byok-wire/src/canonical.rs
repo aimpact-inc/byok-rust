@@ -5,7 +5,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::scalar::MAX_SAFE_INTEGER;
-use crate::v9::json::{Json, Number, Object, write_string};
+use crate::v10::json::{Json, Number, Object, write_string};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CanonicalError {

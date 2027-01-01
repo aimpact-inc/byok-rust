@@ -46,7 +46,7 @@ const PAGE: usize = 64;
 /// Other writers can win a race. The caller may repeat the call after this many.
 const MAX_CONFLICTS: usize = 32;
 
-/// Why a write or a read was refused. The text is the code of wire v9.
+/// Why a write or a read was refused. The text is the code of wire v10.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Refusal {
     #[error("coordination_input_invalid")]

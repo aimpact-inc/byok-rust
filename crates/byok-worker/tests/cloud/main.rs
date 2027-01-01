@@ -1,5 +1,5 @@
 //! The device against the hosted Host of the TypeScript SDK, over a real Postgres and an object store
-//! with signed addresses. The published TypeScript device does the same tasks, and the Host has to
+//! with signed addresses. The staged TypeScript device does the same tasks, and the Host has to
 //! read the same from both.
 //!
 //! `byok-device/tests/ts/cloud.sh` installs the packages and starts this program. It has no test
@@ -49,14 +49,14 @@ fn main() -> ExitCode {
     let mut host = Host::start(&place);
     let mut differ = Vec::new();
     for (name, play) in scenes {
-        let [ts, rust] = [Kind::Published, Kind::Own].map(|kind| {
+        let [ts, rust] = [Kind::TypeScript, Kind::Own].map(|kind| {
             let device = Device::pair(&place, &mut host, kind);
             play(&mut host, device)
         });
         if ts == rust {
             println!("ok {name}");
         } else {
-            println!("DIFFERENT {name}, - published, + own");
+            println!("DIFFERENT {name}, - TypeScript, + own");
             show_difference(&ts, &rust);
             differ.push(name);
         }
@@ -93,7 +93,7 @@ const SCENES: [(&str, Scene); 10] = [
 
 fn show_difference(ts: &Value, rust: &Value) {
     let place = tempfile::tempdir().unwrap();
-    let files = [("published", ts), ("own", rust)].map(|(name, value)| {
+    let files = [("typescript", ts), ("own", rust)].map(|(name, value)| {
         let file = place.path().join(name);
         fs::write(&file, format!("{value:#}\n")).unwrap();
         file
@@ -194,7 +194,7 @@ impl Host {
         name: &str,
         instruction: Value,
     ) -> String {
-        let task = format!("{}-{name}", device.id);
+        let task = format!("{}-{name}.1", device.id);
         self.ask(json!(["submit", device.id, task, agent, instruction]));
         task
     }
@@ -208,7 +208,9 @@ impl Host {
         let mut messages = Vec::new();
         for message in heard {
             if message["type"] == "task.progress" {
-                events.extend(message["payload"]["events"].as_array().unwrap().clone());
+                for event in message["payload"]["events"].as_array().unwrap() {
+                    append_event(&mut events, event);
+                }
                 assert_eq!(message["outcome"], "accepted", "{message}");
             } else {
                 messages.push(message);
@@ -217,10 +219,29 @@ impl Host {
         let mut read = self.ask(json!(["task", task]));
         let mut read = json!({
             "messages": messages, "events": events,
-            "status": read["attempt"]["status"].take(), "result": read["result"].take(),
+            "status": read["status"].take(), "result": read["result"].take(),
         });
         plain(&mut read, device);
         read
+    }
+}
+
+/// A redactor can hold the last characters while they might start a secret.
+/// Compare the text stream without losing message boundaries or any other fields.
+fn append_event(events: &mut Vec<Value>, event: &Value) {
+    fn plain_text(event: &Value) -> Option<&str> {
+        if event["type"] != "progress" || event.as_object()?.len() != 2 {
+            return None;
+        }
+        event["text"].as_str()
+    }
+    if let Some(next) = plain_text(event)
+        && let Some(previous) = events.last_mut()
+        && let Some(text) = plain_text(previous)
+    {
+        previous["text"] = json!(format!("{text}{next}"));
+    } else {
+        events.push(event.clone());
     }
 }
 
@@ -263,7 +284,7 @@ fn plain(value: &mut Value, device: &Device) {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    Published,
+    TypeScript,
     Own,
 }
 
@@ -295,7 +316,7 @@ impl Device {
         let mut device = Self {
             kind,
             program: match kind {
-                Kind::Published => place.scripts.join("device.mjs"),
+                Kind::TypeScript => place.scripts.join("device.mjs"),
                 Kind::Own => place.programs.path().join("byok"),
             },
             url: host.url.clone(),
@@ -341,7 +362,7 @@ impl Device {
         let log = log.create(true).append(true).open(place.join("log"));
         let log = log.unwrap();
         let mut command = match self.kind {
-            Kind::Published => {
+            Kind::TypeScript => {
                 let mut command = Command::new("node");
                 command.arg(&self.program);
                 command
@@ -369,7 +390,7 @@ impl Device {
         command
     }
 
-    /// The published device pairs with the code when it starts.
+    /// The staged TypeScript device pairs with the code when it starts.
     fn start(&mut self, code: Option<&str>) {
         let mut command = self.command(&["run"]);
         if let Some(code) = code {
@@ -419,7 +440,7 @@ fn returns_a_document(host: &mut Host, device: Device) -> Value {
         "type": "object", "properties": { "answer": { "type": "string" } }, "required": ["answer"],
     });
     let asked = json!({ "mode": "result-document", "contract": "interop.v1", "schema": schema });
-    let task = format!("{}-document", device.id);
+    let task = format!("{}-document.1", device.id);
     host.ask(json!([
         "submit", device.id, task, "agent", "[submit]", asked
     ]));
@@ -475,7 +496,7 @@ fn sees_images(host: &mut Host, device: Device) -> Value {
         json!([{ "blob": blob, "mediaType": "image/png" }])
     };
     let (first, second) = (image("first"), image("second"));
-    let task = format!("{}-images", device.id);
+    let task = format!("{}-images.1", device.id);
     host.ask(json!([
         "submit", device.id, task, "agent", "[wait]", null, first
     ]));
@@ -526,7 +547,7 @@ fn is_killed(host: &mut Host, mut device: Device) -> Value {
     host.until(&device, &at_work, "task.fail");
 
     host.ask(json!(["lose", "task.complete"]));
-    // The published device leaves the home of the first agent locked, as it may start no process here
+    // The staged TypeScript device leaves the home of the first agent locked, as it may start no process here
     // to look for the last owner.
     let done = host.submit_to("other", &device, "done", json!("[count]"));
     host.until(&device, &done, "task.complete");

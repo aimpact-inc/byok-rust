@@ -15,11 +15,11 @@ use byok_kernel::run::Run;
 use byok_kernel::{AttemptId, RunId, TenantId};
 use byok_store::StoreError;
 use byok_store::runs::{News, RunStore};
-use byok_wire::v9::Payload;
-use byok_wire::v9::event::{
+use byok_wire::v10::Payload;
+use byok_wire::v10::event::{
     AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, is_readable_todo_result,
 };
-use byok_wire::v9::lifecycle::Progress;
+use byok_wire::v10::lifecycle::Progress;
 use bytes::Bytes;
 use http::request::Parts;
 use http::{Response, StatusCode};

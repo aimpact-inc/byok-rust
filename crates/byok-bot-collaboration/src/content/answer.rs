@@ -7,9 +7,9 @@ use crate::rules::{
 };
 use crate::{CardId, QuestionId, ThreadId, TurnId};
 use byok_host::schedule::Schedule;
-use byok_wire::v9::ResultContract;
-use byok_wire::v9::offer::{Offer, TerminalProjection};
-use byok_wire::v9::terminal::ResultDocument;
+use byok_wire::v10::ResultContract;
+use byok_wire::v10::offer::{Offer, TerminalProjection};
+use byok_wire::v10::terminal::ResultDocument;
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;

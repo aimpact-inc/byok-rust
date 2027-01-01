@@ -1,29 +1,38 @@
-// A Host on the published TypeScript SDK, for `tests/identity/ts.rs`. It reads commands from
+// A Host on the staged TypeScript SDK, for `tests/identity/ts.rs`. It reads commands from
 // standard input and ends with it.
 import { serve } from '@hono/node-server';
-import { createByokServer } from '@byok-sdk/server';
+import { openEmbeddedHost } from '@byok-sdk/host/node';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 
 const productId = 'product';
-const server = createByokServer({ productId });
+let projectionReceipt;
+const progress = [];
+const server = await openEmbeddedHost({
+  productId, path: join(import.meta.dirname, `host-${process.pid}.sqlite`), keepMs: 8n * 86400000n,
+  observer: {
+    onInboundCommitted({ envelope }) { if (envelope.type === 'task.progress') progress.push(envelope.payload); },
+    onAgentHomeProjectionCompleted(receipt) { projectionReceipt = receipt; },
+  },
+});
+const { tenant, app, runs } = server;
 const url = await new Promise((resolve) => {
-  serve({ fetch: server.hono.fetch, hostname: '127.0.0.1', port: 0 }, ({ port }) =>
+  serve({ fetch: server.fetch, hostname: '127.0.0.1', port: 0 }, ({ port }) =>
     resolve(`http://127.0.0.1:${port}`),
   );
 });
 
 const agentRef = { agentId: 'agent', profileRevision: '1' };
-const projectionId = '00000000-0000-4000-8000-000000000001';
 
 const commands = {
   url: () => url,
-  code: async () => (await server.pairing.createPairingCode({ productId })).code,
-  devices: async () => (await server.machines.list()).map((machine) => machine.deviceId),
+  code: async () => (await server.createPairingCode()).code,
+  devices: async () => (await app.listMachines(tenant)).map((machine) => machine.deviceId),
   harnesses: async () =>
-    (await server.machines.list()).flatMap((machine) => (machine.harnesses ?? []).map(({ id }) => id)),
+    (await app.listMachines(tenant)).flatMap((machine) => (machine.harnesses ?? []).map(({ id }) => id)),
   revoke: async (deviceId) => {
-    await server.devices.revoke(deviceId);
+    await app.revokeDevice(tenant, deviceId);
     return true;
   },
   // The instructions of the agent, and their hash.
@@ -31,18 +40,15 @@ const commands = {
     const projection = { persona: 'Be brief.', schemaVersion: 'bot-profile.v1' };
     const digest = createHash('sha256').update(JSON.stringify(projection)).digest('hex');
     const projectionHash = `sha256:${digest}`;
-    const payload = { requestId: projectionId, agentRef, projectionHash, projection };
-    await server.enqueueAgentHomeProjection({ deviceId, payload });
+    await runs.giveHome(tenant, deviceId, agentRef.agentId, projection.persona, 1n);
     return projectionHash;
   },
-  projected: async (deviceId) =>
-    (await server.readAgentHomeProjection(deviceId, agentRef, projectionId)).status,
-  // A task for the device, with the id `task-1`.
+  projected: async () => projectionReceipt?.status ?? 'waiting',
   submit: async (deviceId) => {
-    await server.executions.submit({
-      taskId: 'task-1',
-      deviceId,
-      payload: {
+    await runs.submit(tenant, {
+      run: 'task', installation: deviceId, home: {access:'writer'}, wait:86400000n,
+      retry: { delays: [], failures:false },
+      offer: {
         instruction: 'hello',
         agentRef,
         session: { mode: 'fresh' },
@@ -59,14 +65,13 @@ const commands = {
         },
         terminalProjection: { mode: 'none' },
       },
-    });
+    }, BigInt(Date.now()));
     return true;
   },
   // The last message of the device about the task, and what the Host shows of its progress.
   ended: async () => {
-    const terminal = await server.tasks.deviceTerminal('task-1');
-    const timeline = await server.tasks.timeline('task-1');
-    return [terminal?.envelope ?? null, timeline?.items ?? null];
+    const terminal = await runs.terminal(tenant,'task.1');
+    return [terminal?.envelope ?? null, progress];
   },
 };
 
@@ -74,4 +79,5 @@ for await (const line of createInterface({ input: process.stdin })) {
   const [command, argument] = line.split(' ');
   console.log(JSON.stringify(await commands[command](argument)));
 }
+await server.close();
 process.exit(0);

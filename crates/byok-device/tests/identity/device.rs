@@ -4,7 +4,7 @@ use crate::host::PRODUCT;
 use byok_device::home::DeviceRoot;
 use byok_device::identity::{Identity, IdentityError, Secrets, Settings};
 use byok_platform::key_store::KeyStoreError;
-use byok_wire::v9::http::DeviceName;
+use byok_wire::v10::http::DeviceName;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};

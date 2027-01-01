@@ -16,7 +16,7 @@ use byok_wire::proof::{
     Claims as _, DEVICE_ASSERTION_MAX_TTL_MS, DeviceKeyRow, Envelope, ExpectedBinding,
     TaskAssertionClaims,
 };
-use byok_wire::v9::common::Uuid;
+use byok_wire::v10::common::Uuid;
 use http_body::Body;
 use serde::Deserialize;
 use serde_json::value::RawValue;

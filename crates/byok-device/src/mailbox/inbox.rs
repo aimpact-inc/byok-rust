@@ -1,7 +1,7 @@
 use super::{Incoming, Lost, Post, Receiver, Transport, Trouble, count, pause};
 use crate::executions::Unacknowledged;
-use byok_wire::v9::http::{EventsPollQuery, EventsPollResponse};
-use byok_wire::v9::{Direction, Envelope, MessageType, VERSION};
+use byok_wire::v10::http::{EventsPollQuery, EventsPollResponse};
+use byok_wire::v10::{Direction, Envelope, MessageType, VERSION};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::future::Future;

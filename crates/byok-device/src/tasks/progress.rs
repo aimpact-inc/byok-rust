@@ -8,16 +8,16 @@ use crate::blobs::{BlobError, Upload};
 use crate::connection::{Speaker, frame};
 use crate::mailbox::Post;
 use crate::sealed::{Membership, SealedTask};
+use byok_brain::{Event, ToolText, TurnEnd};
 use byok_kernel::AttemptId;
-use byok_runtime::{Event, ToolText, TurnEnd};
-use byok_wire::v9::common::{BlobRef, ToolCallId};
-use byok_wire::v9::event::{
+use byok_wire::v10::common::{BlobRef, ToolCallId};
+use byok_wire::v10::event::{
     AgentEvent, HARNESS_TODO_TOOLS, ReceivedEvent, Spill, SpilledBytes, SpilledContentType,
     SpilledField, ToolValue, UnstoredReason, is_readable_todo_result,
 };
-use byok_wire::v9::json::{Json, Object};
-use byok_wire::v9::lifecycle::{PlainProgress, Progress};
-use byok_wire::v9::{Count, Payload, SafeInteger};
+use byok_wire::v10::json::{Json, Object};
+use byok_wire::v10::lifecycle::{PlainProgress, Progress};
+use byok_wire::v10::{Count, Payload, SafeInteger};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -36,7 +36,7 @@ const MOST_EVENT_BYTES: usize = 64 * 1024;
 const PAUSE: Duration = Duration::from_millis(250);
 
 /// How much of one stream can wait for its uploads. A content has at most
-/// [`MAX_TOOL_TEXT`](byok_runtime::MAX_TOOL_TEXT), and a few bytes for escapes.
+/// [`MAX_TOOL_TEXT`](byok_brain::MAX_TOOL_TEXT), and a few bytes for escapes.
 const MOST_UPLOADS: usize = 8;
 const MOST_WAITING_BYTES: usize = 1024 * 1024;
 const MOST_REASON_BYTES: usize = 512;
@@ -564,7 +564,7 @@ fn size(event: &AgentEvent) -> usize {
 
 /// The value of a tool as the Host may have it. A longer one, or JSON that nests deeper than a
 /// reader follows, gives way to its start and its end. Then the last part is all of it as JSON,
-/// unless the runtime has cut it already.
+/// unless the brain has cut it already.
 fn shown(
     field: SpilledField,
     text: Option<ToolText>,
@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn overflow_keeps_latest_pi_todo_result_and_drops_failed_todo() {
-        use byok_wire::v9::event::{TodoProgress, todo_progress};
+        use byok_wire::v10::event::{TodoProgress, todo_progress};
 
         let pi_output = serde_json::json!({
             "result": {
@@ -885,7 +885,7 @@ mod tests {
 
     #[test]
     fn overflow_does_not_evict_valid_todo_for_malformed_or_spilled_unnamed_call() {
-        use byok_wire::v9::event::{TodoProgress, todo_progress};
+        use byok_wire::v10::event::{TodoProgress, todo_progress};
 
         let valid_output = serde_json::json!({
             "result": {

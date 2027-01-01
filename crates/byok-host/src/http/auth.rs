@@ -10,13 +10,13 @@ use byok_kernel::{InstallationId, TenantId};
 use byok_store::StoreError;
 use byok_store::devices::{AccessToken, Device, Enrolled, Enrollment, Revocation};
 use byok_store::runs::RunError;
-use byok_wire::v9::http::{
+use byok_wire::v10::http::{
     Body, ChallengeRequest, ChallengeResponse, DeviceDigest, DeviceId, DeviceNotRegisteredCode,
     DeviceNotRegisteredResponse, InvalidCodeCode, InvalidCodeError, PairRequest, PairResponse,
     PairSupersededResponse, PairingCodeInvalidResponse, SecretText, SupersededCode,
     SupersededError, TenantId as WireTenantId, TokenRequest, TokenResponse,
 };
-use byok_wire::v9::{Nullable, Positive};
+use byok_wire::v10::{Nullable, Positive};
 use http::request::Parts;
 use http::{Response, StatusCode, header};
 

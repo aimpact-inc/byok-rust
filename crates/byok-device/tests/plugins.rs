@@ -24,8 +24,14 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Session, SessionRef,
+    StillRunning, ToolCall, TurnEnd, UserInput,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{BlobError, Download};
+use byok_device::brains::{Brains, Candidate, Scan};
 use byok_device::connection::{Introduction, Speaker};
 use byok_device::executions::{Executions, NoTurn, Outbox, Outgoing, Turn, Unsealable};
 use byok_device::gateway::{
@@ -40,7 +46,6 @@ use byok_device::plugins::{
 };
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes, Scan};
 use byok_device::skills::Skills;
 use byok_device::tasks::TaskOutbox;
 use byok_device::toolsets::{BadToolset, RemoteToolset, Toolsets};
@@ -49,14 +54,9 @@ use byok_kernel::device::{Execution, Message, Offer};
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Executor, MessageId};
 use byok_platform::directory::Directory;
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
-    SessionRef, StillRunning, ToolCall, TurnEnd, UserInput,
-};
 use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
-use byok_wire::v9::common::{BlobRef, ClientVersion, SkillId, ToolsetId};
-use byok_wire::v9::http::HomeProjectionCompletion;
+use byok_wire::v10::common::{BlobRef, ClientVersion, SkillId, ToolsetId};
+use byok_wire::v10::http::HomeProjectionCompletion;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
@@ -454,7 +454,7 @@ fn install_source_isolation_restart_and_full_removal() {
     assert_eq!(server_rec.url, "https://api.example.com/mcp");
     assert_eq!(server_rec.auth, RemoteAuth::None);
 
-    // Wire v9 Introduction advertises unprefixed toolset IDs without host-mcp-task-context.
+    // Wire v10 Introduction advertises unprefixed toolset IDs without host-mcp-task-context.
     let toolsets = Toolsets::plugins(plugins.clone(), None, None);
     let intro = Introduction::of_tasks("1.0.0", Scan::default())
         .unwrap()
@@ -1359,7 +1359,7 @@ impl RemoteApprover for ScriptedApprover {
 type PauseGate = Arc<Mutex<Option<(Arc<Notify>, Arc<Notify>)>>>;
 
 #[derive(Debug)]
-struct PluginTestRuntime {
+struct PluginTestBrain {
     descriptor: Descriptor,
     session_ref: String,
     pause_gate: PauseGate,
@@ -1374,14 +1374,14 @@ struct PluginTestControl {
 }
 
 #[async_trait]
-impl Runtime for PluginTestRuntime {
+impl Brain for PluginTestBrain {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
 
     async fn probe(&self, _: Launch) -> Result<Found, OpenError> {
         Ok(Found {
-            executable: "/test-runtime".into(),
+            executable: "/test-brain".into(),
             version: None,
         })
     }
@@ -1567,7 +1567,7 @@ fn plugin_offer(
         payload["requiredToolsets"] = json!(toolsets);
     }
     let envelope = json!({
-        "v": 9,
+        "v": 10,
         "id": "00000000-0000-4000-8000-000000000001",
         "ts": "2026-01-01T00:00:00Z",
         "type": "task.offer",
@@ -1671,16 +1671,16 @@ async fn end_to_end_allowlist_unattended_readonly_live_upgrade_i12_and_removal()
     let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
 
     let pause_gate = Arc::new(Mutex::new(None));
-    let runtimes = Runtimes::new(
+    let brains = Brains::new(
         vec![Candidate {
-            runtime: Arc::new(PluginTestRuntime {
+            brain: Arc::new(PluginTestBrain {
                 descriptor: Descriptor {
                     id: Executor::new("pi").unwrap(),
                     mcp_servers: true,
                     skills: true,
                     resume: true,
                     read_only: true,
-                    ..ScriptedRuntime::plain().descriptor().clone()
+                    ..ScriptedBrain::plain().descriptor().clone()
                 },
                 session_ref: "sess-plugin-e2e".into(),
                 pause_gate: pause_gate.clone(),
@@ -1693,7 +1693,7 @@ async fn end_to_end_allowlist_unattended_readonly_live_upgrade_i12_and_removal()
     // Unattended toolsets (`approver: None`): non-allowlisted tools MUST be refused without calling remote.
     let toolsets = Toolsets::plugins(plugins.clone(), None, None);
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         false,
         Arc::new(NoBlobs),
@@ -2765,7 +2765,7 @@ fn corrupted_index_toolset_cap_failed_reserve_and_bounds_fail_closed() {
         );
     }
 
-    // 2. Wire v9 `ConfiguredToolsets` 64-item global cap across reserved + plugin servers, plus
+    // 2. Wire v10 `ConfiguredToolsets` 64-item global cap across reserved + plugin servers, plus
     //    failed `Toolsets::with_remote` not leaking `reserve_toolset`.
     {
         let (_tmp, root) = temp_root();

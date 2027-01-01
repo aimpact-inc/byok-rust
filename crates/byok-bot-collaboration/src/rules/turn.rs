@@ -187,7 +187,7 @@ impl Coalesce {
     pub const WINDOW_MS: u64 = 10_000;
     pub const MAX_MESSAGES: usize = 8;
     pub const MAX_BYTES: usize = 8192;
-    /// The images of one turn, as wire v9 allows them.
+    /// The images of one turn, as wire v10 allows them.
     pub const MAX_IMAGES: usize = 16;
 
     /// `context_bytes` is the space for everything that a turn reads. The messages of one turn

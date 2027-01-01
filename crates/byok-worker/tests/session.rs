@@ -5,15 +5,14 @@
 mod stage;
 
 use async_trait::async_trait;
-use byok_device::worker::{WorkerRuntime, Workers};
-use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
-use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
-use byok_runtime::testing::check_runtime;
-use byok_runtime::{
-    ControlError, Event, Evidence, FailureClass, Launch, OpenError, Protocol, Provider,
-    ProviderKey, Runtime, Session, ToolCall, ToolGate, TurnEnd, UnavailableCause, Verdict, open,
-    probe,
+use byok_brain::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
+use byok_brain::testing::check_brain;
+use byok_brain::{
+    Brain, ControlError, Event, Evidence, FailureClass, Launch, OpenError, Protocol, Provider,
+    ProviderKey, Session, ToolCall, ToolGate, TurnEnd, UnavailableCause, Verdict, open, probe,
 };
+use byok_device::worker::{WorkerBrain, Workers};
+use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root};
 use stage::{BREAK, DONE, KEEP, LEAK, LONG, PROMPTS, Stage};
 use std::ffi::OsString;
 use std::fs;
@@ -35,16 +34,16 @@ fn stage() -> (TempDir, Stage) {
     (directory, stage)
 }
 
-async fn runtime(stage: &Stage, launch: &Launch) -> Result<WorkerRuntime, OpenError> {
+async fn brain(stage: &Stage, launch: &Launch) -> Result<WorkerBrain, OpenError> {
     let workers = Workers::open(PROGRAM.into(), &stage.path("records")).unwrap();
-    let mut runtimes = workers.runtimes(launch.env.clone()).await?;
-    assert_eq!(runtimes.len(), 1);
-    Ok(runtimes.remove(0))
+    let mut brains = workers.brains(launch.env.clone()).await?;
+    assert_eq!(brains.len(), 1);
+    Ok(brains.remove(0))
 }
 
 async fn session(stage: &Stage, launch: Launch) -> Session {
-    let runtime = runtime(stage, &launch).await.unwrap();
-    open(&runtime, launch).await.unwrap()
+    let brain = brain(stage, &launch).await.unwrap();
+    open(&brain, launch).await.unwrap()
 }
 
 async fn next(events: &mut Receiver<Event>) -> Option<Event> {
@@ -70,7 +69,7 @@ fn failure(events: &[Event]) -> &str {
         Some(Event::TurnEnded(TurnEnd::Failed {
             message,
             evidence: Evidence::Structured,
-            class: FailureClass::RuntimeExited,
+            class: FailureClass::BrainExited,
         })) => message,
         other => panic!("{other:?}"),
     }
@@ -80,9 +79,9 @@ fn failure(events: &[Event]) -> &str {
 async fn a_worker_process_passes_the_checks_of_a_driver() {
     let (_directory, stage) = stage();
     let launch = stage.launch();
-    let runtime = runtime(&stage, &launch).await.unwrap();
-    assert_eq!(runtime.descriptor(), &stage::descriptor());
-    check_runtime(&runtime, launch, PROMPTS).await;
+    let brain = brain(&stage, &launch).await.unwrap();
+    assert_eq!(brain.descriptor(), &stage::descriptor());
+    check_brain(&brain, launch, PROMPTS).await;
     stage.assert_gone();
 }
 
@@ -136,10 +135,10 @@ async fn an_agent_that_cannot_run_is_not_available() {
     for name in ["HOME", "USERPROFILE"] {
         launch.env.insert(name.into(), stage.path("tmp").into());
     }
-    let runtimes = workers.unwrap().runtimes(launch.env.clone()).await.unwrap();
-    assert_eq!(runtimes.len(), 9);
-    for runtime in &runtimes {
-        let descriptor = runtime.descriptor();
+    let brains = workers.unwrap().brains(launch.env.clone()).await.unwrap();
+    assert_eq!(brains.len(), 9);
+    for brain in &brains {
+        let descriptor = brain.descriptor();
         launch.without_asking = descriptor.only_without_asking;
         launch.provider = descriptor.provider.then(|| Provider {
             protocol: Protocol::AnthropicMessages,
@@ -156,7 +155,7 @@ async fn an_agent_that_cannot_run_is_not_available() {
             headers: std::collections::BTreeMap::new(),
         });
         // Only a probe searches.
-        let refused = open(runtime, launch.clone()).await.map(drop);
+        let refused = open(brain, launch.clone()).await.map(drop);
         assert_eq!(refused, Err(OpenError::Missing("executable".into())));
         let other = std::env::current_exe().unwrap();
         for (executable, is_there) in [(stage.path("nothing"), false), (other, true)] {
@@ -164,8 +163,8 @@ async fn an_agent_that_cannot_run_is_not_available() {
                 executable: Some(executable),
                 ..launch.clone()
             };
-            let found = probe(runtime, launch.clone()).await.map(drop);
-            let refused = open(runtime, launch).await.map(drop);
+            let found = probe(brain, launch.clone()).await.map(drop);
+            let refused = open(brain, launch).await.map(drop);
             assert_eq!(found, refused);
             let Err(OpenError::Unavailable(why)) = refused else {
                 panic!("{refused:?}");
@@ -192,9 +191,9 @@ async fn a_probe_finds_the_agent_and_its_subscription() {
         .insert("HOME".into(), stage.path("workspace").into());
     let program = env!("CARGO_BIN_EXE_byok-worker").into();
     let workers = Workers::open(program, &stage.path("records")).unwrap();
-    let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
+    let brains = workers.brains(launch.env.clone()).await.unwrap();
 
-    let unknown = |found: Result<byok_runtime::Found, OpenError>| match found {
+    let unknown = |found: Result<byok_brain::Found, OpenError>| match found {
         Err(OpenError::Unavailable(why)) => why.cause == UnavailableCause::Unrecognized,
         _ => false,
     };
@@ -222,12 +221,12 @@ async fn a_probe_finds_the_agent_and_its_subscription() {
             "error: unknown command",
         ),
     ] {
-        let of_agent = |runtime: &&WorkerRuntime| runtime.descriptor().id.as_str() == id;
-        let runtime = runtimes.iter().find(of_agent).unwrap();
+        let of_agent = |brain: &&WorkerBrain| brain.descriptor().id.as_str() == id;
+        let brain = brains.iter().find(of_agent).unwrap();
         let program = bin.join(id);
         symlink(AGENT, &program).unwrap();
         fs::write(bin.join("version"), version).unwrap();
-        let found = probe(runtime, launch.clone()).await.unwrap();
+        let found = probe(brain, launch.clone()).await.unwrap();
         assert_eq!(found.executable, program);
         assert!(version.contains(&found.version.unwrap()));
 
@@ -237,22 +236,22 @@ async fn a_probe_finds_the_agent_and_its_subscription() {
         };
         let account = bin.join("account");
         fs::write(&account, plan).unwrap();
-        assert!(probe(runtime, subscription.clone()).await.is_ok());
+        assert!(probe(brain, subscription.clone()).await.is_ok());
         for other in others {
             fs::write(&account, other).unwrap();
-            let refused = probe(runtime, subscription.clone()).await;
+            let refused = probe(brain, subscription.clone()).await;
             let missing = OpenError::Missing("subscription".into());
             assert_eq!(refused, Err(missing), "{other}");
         }
         fs::write(&account, silent).unwrap();
-        assert!(unknown(probe(runtime, subscription).await), "{silent}");
+        assert!(unknown(probe(brain, subscription).await), "{silent}");
 
         fs::write(bin.join("version"), version.replace(['1', '2'], "0")).unwrap();
         let old = Launch {
             executable: Some(program),
             ..launch.clone()
         };
-        let Err(OpenError::Unavailable(why)) = probe(runtime, old).await else {
+        let Err(OpenError::Unavailable(why)) = probe(brain, old).await else {
             panic!("an old agent was accepted");
         };
         assert_eq!(why.cause, UnavailableCause::TooOld, "{why}");
@@ -262,7 +261,7 @@ async fn a_probe_finds_the_agent_and_its_subscription() {
 #[cfg(unix)]
 #[tokio::test]
 async fn grok_build_reports_login_separately_from_subscription_and_model_availability() {
-    use byok_runtime::AccountStatus;
+    use byok_brain::AccountStatus;
     use std::os::unix::fs::symlink;
     let (_directory, stage) = stage();
     let bin = stage.path("bin");
@@ -288,7 +287,7 @@ async fn grok_build_reports_login_separately_from_subscription_and_model_availab
     )
     .unwrap();
     let grok = workers
-        .runtimes(launch.env.clone())
+        .brains(launch.env.clone())
         .await
         .unwrap()
         .into_iter()
@@ -346,9 +345,9 @@ async fn an_agent_lists_the_models_that_a_launch_can_name() {
     launch.executable = Some(bin.join("codex"));
     let program = env!("CARGO_BIN_EXE_byok-worker").into();
     let workers = Workers::open(program, &stage.path("records")).unwrap();
-    let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
-    let mut runtimes = runtimes.into_iter();
-    let codex = runtimes.find(|r| r.descriptor().id.as_str() == "codex");
+    let brains = workers.brains(launch.env.clone()).await.unwrap();
+    let mut brains = brains.into_iter();
+    let codex = brains.find(|r| r.descriptor().id.as_str() == "codex");
     let models = codex.unwrap().models(launch).await.unwrap();
     let models: Vec<_> = models.into_iter().map(|m| (m.id, m.name)).collect();
     let expected = [
@@ -450,7 +449,7 @@ async fn a_worker_of_another_build_is_refused() {
     let (_directory, stage) = stage();
     let mut launch = stage.launch();
     launch.env.insert(BREAK.into(), "build".into());
-    let refused = runtime(&stage, &launch).await.unwrap_err();
+    let refused = brain(&stage, &launch).await.unwrap_err();
     assert!(
         matches!(&refused, OpenError::Failed(reason) if reason.contains("another build")),
         "{refused}"
@@ -462,11 +461,9 @@ async fn a_worker_that_never_opens_its_session_is_given_up_and_ended() {
     let (_directory, stage) = stage();
     let mut launch = stage.launch();
     launch.env.insert(BREAK.into(), "silent".into());
-    let runtime = timeout(LONG * 2, runtime(&stage, &launch)).await;
-    let runtime = runtime
-        .expect("the worker did not describe itself")
-        .unwrap();
-    let opening = tokio::spawn(async move { open(&runtime, launch).await });
+    let brain = timeout(LONG * 2, brain(&stage, &launch)).await;
+    let brain = brain.expect("the worker did not describe itself").unwrap();
+    let opening = tokio::spawn(async move { open(&brain, launch).await });
     let deadline = Instant::now() + LONG;
     while !stage.is_up("worker") {
         assert!(Instant::now() < deadline, "the worker got no launch");
@@ -795,12 +792,12 @@ impl RawWorker {
         pipe::write(&mut self.stdin, &hello).await.unwrap();
         let hello: Option<Hello> = pipe::read(&mut self.stdout).await.unwrap();
         hello.unwrap().check().unwrap();
-        assert!(matches!(self.next().await, ToDevice::Runtimes(_)));
+        assert!(matches!(self.next().await, ToDevice::Brains(_)));
     }
 
     async fn launch(&mut self, stage: &Stage, provider_key: bool, tool_gate: bool) {
         let launch = pipe::Launch {
-            runtime: stage::descriptor().id,
+            brain: stage::descriptor().id,
             records: stage.path("records").into(),
             cwd: stage.path("workspace").into(),
             scratch: stage.path("scratch").into(),
@@ -893,8 +890,8 @@ async fn a_bad_frame_of_the_device_ends_the_session() {
 #[cfg(unix)]
 #[tokio::test]
 async fn generic_acp_drivers_pass_conformance_and_redact_gateway_secrets() {
-    use byok_runtime::McpServer;
-    use byok_runtime::testing::Prompts;
+    use byok_brain::McpServer;
+    use byok_brain::testing::Prompts;
     use std::os::unix::fs::PermissionsExt;
 
     const SECRET: &str = "gwsecret_9f8e7d6c5b4a3210";
@@ -989,20 +986,20 @@ for line in sys.stdin:
     assert!(detected_ids.contains(&"cursor"), "{detected_ids:?}");
     assert!(detected_ids.contains(&"agy"), "{detected_ids:?}");
 
-    let runtimes = workers.runtimes(base_launch.env.clone()).await.unwrap();
+    let brains = workers.brains(base_launch.env.clone()).await.unwrap();
     assert!(
-        !runtimes
+        !brains
             .iter()
             .any(|r| r.descriptor().id.as_str() == "cursor")
     );
     for id in ["dsh", "hermes", "omp"] {
-        let runtime = runtimes
+        let brain = brains
             .iter()
             .find(|r| r.descriptor().id.as_str() == id)
             .unwrap_or_else(|| panic!("missing {id}"));
-        assert!(runtime.descriptor().only_without_asking);
-        assert!(!runtime.descriptor().read_only);
-        assert!(runtime.descriptor().mcp_servers);
+        assert!(brain.descriptor().only_without_asking);
+        assert!(!brain.descriptor().read_only);
+        assert!(brain.descriptor().mcp_servers);
 
         let mut launch = base_launch.clone();
         launch.executable = Some(exe.clone());
@@ -1011,8 +1008,8 @@ for line in sys.stdin:
             name: "host".into(),
             url: format!("http://127.0.0.1:9999/mcp/{SECRET}"),
         }];
-        check_runtime(
-            runtime,
+        check_brain(
+            brain,
             launch.clone(),
             Prompts {
                 short: "[[short]]",
@@ -1021,7 +1018,7 @@ for line in sys.stdin:
         )
         .await;
 
-        let mut session = open(runtime, launch.clone()).await.unwrap();
+        let mut session = open(brain, launch.clone()).await.unwrap();
         session.control.prompt("[[secret]]".into()).await.unwrap();
         let mut text = String::new();
         while let Some(event) = timeout(Duration::from_secs(10), session.events.recv())
@@ -1047,12 +1044,12 @@ for line in sys.stdin:
         let hooks = launch.cwd.join(".agents/hooks.json");
         fs::create_dir_all(hooks.parent().unwrap()).unwrap();
         fs::write(&hooks, "{}").unwrap();
-        let refused = open(runtime, launch.clone()).await.map(drop).unwrap_err();
+        let refused = open(brain, launch.clone()).await.map(drop).unwrap_err();
         assert!(refused.to_string().contains("hooks.json"), "{refused}");
         fs::remove_dir_all(base_launch.cwd.join(".agents")).unwrap();
 
         if id == "dsh" {
-            let mut session = open(runtime, launch).await.unwrap();
+            let mut session = open(brain, launch).await.unwrap();
             session
                 .control
                 .prompt("[[rpc-error]]".into())

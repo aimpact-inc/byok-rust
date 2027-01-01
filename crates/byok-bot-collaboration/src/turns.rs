@@ -37,9 +37,9 @@ use byok_store::StoreError;
 use byok_store::actions::ActionStore;
 use byok_store::blobs::BlobStore;
 use byok_store::runs::{RowCheck, RunError, RunStore, WakingRow, write_rows};
-use byok_wire::v9::UniqueList;
-use byok_wire::v9::common::{SkillId, ToolsetId};
-use byok_wire::v9::offer::{EgressPolicy, ExecutionTarget};
+use byok_wire::v10::UniqueList;
+use byok_wire::v10::common::{SkillId, ToolsetId};
+use byok_wire::v10::offer::{EgressPolicy, ExecutionTarget};
 use ear::{Context, Ear, Told};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -84,7 +84,7 @@ pub trait Product: Send + Sync {
         _tenant: &TenantId,
         _thread: &Thread,
         _turn: &Turn,
-    ) -> Result<Option<byok_wire::v9::offer::MessageEgress>, StoreError> {
+    ) -> Result<Option<byok_wire::v10::offer::MessageEgress>, StoreError> {
         Ok(None)
     }
 
@@ -146,7 +146,7 @@ pub struct Place {
     pub device: InstallationId,
     pub device_limit: DeviceLimit,
     pub provider: String,
-    pub runtime: String,
+    pub brain: String,
     pub account: SignIn,
     /// See [`Setup::can_resume`].
     pub can_resume: bool,
@@ -841,7 +841,7 @@ impl Turns {
                 self.stops.stop(tenant, card);
                 Ok(())
             }
-            // Wire v9 has no message for it, and a device removes old sessions by itself.
+            // Wire v10 has no message for it, and a device removes old sessions by itself.
             Effect::Release { .. }
             // It is a part of the commit and never comes here.
             | Effect::StartRun { .. } => Ok(()),
@@ -1220,7 +1220,7 @@ impl Turns {
             owner: context.profile.owner.clone(),
             setup: Setup {
                 provider: place.provider,
-                runtime: place.runtime,
+                brain: place.brain,
                 account: place.account,
                 opening: digest,
                 can_resume: place.can_resume && !ear::may_have_broken(&thread),

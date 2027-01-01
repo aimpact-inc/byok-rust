@@ -5,7 +5,7 @@
 //! the key from the verified chain. This is version 2 of the content. The key packages, the padding,
 //! the content MAC and the canonical JSON are those of `packages/core/src/sealed-payload/` of the
 //! TypeScript SDK. The members that hold the keys are in [`crate::member`], and the outer fields of a
-//! sealed member in [`crate::v9::sealed`]. The crate reads no clock, randomness or store.
+//! sealed member in [`crate::v10::sealed`]. The crate reads no clock, randomness or store.
 //!
 //! There is no plain form: what does not open is an error without content (I10).
 
