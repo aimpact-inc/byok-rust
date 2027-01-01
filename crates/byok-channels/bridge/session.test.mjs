@@ -68,7 +68,7 @@ test(
       wecom: "qr",
       feishu: "qr",
       dingtalk: "qr",
-      qq: "qr",
+      qq: "credentials",
       slack: "credentials",
       discord: "credentials",
       telegram: "credentials",
@@ -94,6 +94,10 @@ test(
           assert.ok(first.data.manual.length);
         if (platform === "imessage")
           assert.ok(first.data.actions.includes("open_messages"));
+        if (platform === "qq") {
+          assert.deepEqual(first.data.method.fields.map(field => [field.key, field.secret]),
+            [["appId", false], ["appSecret", true]]);
+        }
         if (platform === "telegram") {
           child.stdin.write(
             JSON.stringify({

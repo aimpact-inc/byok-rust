@@ -30,6 +30,23 @@ pub enum App {
 }
 
 impl App {
+    pub const ALL: [Self; 10] = [
+        Self::WeChat,
+        Self::WeCom,
+        Self::Feishu,
+        Self::DingTalk,
+        Self::Qq,
+        Self::Slack,
+        Self::Discord,
+        Self::Telegram,
+        Self::IMessage,
+        Self::Local,
+    ];
+
+    pub fn supported(self) -> bool {
+        self != Self::IMessage || cfg!(target_os = "macos")
+    }
+
     pub fn platform(self) -> &'static str {
         match self {
             Self::WeChat => "wechat",
@@ -73,19 +90,21 @@ pub struct Chat {
     app: App,
     input: mpsc::Sender<Value>,
     events: mpsc::Receiver<Event>,
-    task: JoinHandle<()>,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<io::Result<()>>,
 }
 impl fmt::Debug for Chat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Chat(..)")
     }
 }
-impl Drop for Chat {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
 impl Chat {
+    /// Stop and reap the transport before reconnecting the same account.
+    pub async fn close(self) -> io::Result<()> {
+        let _ = self.stop.send(());
+        self.task.await.map_err(io::Error::other)?
+    }
+
     async fn command(&self, kind: &str, data: Value) -> io::Result<()> {
         self.input
             .send(json!({"kind":kind,"data":data}))
@@ -143,6 +162,20 @@ struct Room {
     kind: String,
     platform_id: String,
 }
+fn destination(address: &str) -> Option<(&str, Room)> {
+    let (bot, room) = address.strip_prefix("chat/")?.split_once('/')?;
+    let chat = serde_json::from_slice(&decode_vec(room).ok()?).ok()?;
+    Some((bot, chat))
+}
+
+impl Account {
+    /// The provider room identifier for display. Authorize the full address, never this label alone.
+    pub fn room_id(&self) -> Option<String> {
+        let (_, room) = destination(&self.address)?;
+        Some(room.platform_id)
+    }
+}
+
 #[derive(Deserialize)]
 struct Message {
     id: String,
@@ -169,16 +202,7 @@ pub(crate) struct Links(RwLock<BTreeMap<Key, Link>>);
 impl Links {
     pub(crate) async fn send(&self, words: &dyn Words, out: Outgoing<'_>, address: &str) -> Sent {
         let missing = || refused(words, "not_connected", Refusal::NotConnected, None);
-        let Some((bot, room)) = address
-            .strip_prefix("chat/")
-            .and_then(|s| s.split_once('/'))
-        else {
-            return missing();
-        };
-        let Some(chat) = decode_vec(room)
-            .ok()
-            .and_then(|s| serde_json::from_slice::<Room>(&s).ok())
-        else {
+        let Some((bot, chat)) = destination(address) else {
             return missing();
         };
         let key = (out.tenant.clone(), out.platform.to_owned(), bot.to_owned());
@@ -340,7 +364,26 @@ impl Channels {
         inbox: Inbox,
     ) -> io::Result<Chat> {
         let platform = app.platform();
-        let mut child = Command::new(node)
+        // Platform transports must not inherit unrelated provider credentials or Node preload flags.
+        let mut command = Command::new(node);
+        command.env_clear();
+        for name in [
+            "HOME",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "LC_ALL",
+            "SystemRoot",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let mut child = command
             .arg(bridge)
             .arg(platform)
             .stdin(Stdio::piped())
@@ -356,84 +399,98 @@ impl Channels {
         let (send, mut deliveries) = mpsc::channel::<Delivery>(8);
         let channels = self.clone();
         let scope = tenant.clone();
+        let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let _child = child;
             let mut registration: Option<Registration> = None;
-            let mut pending: Option<oneshot::Sender<Value>> = None;
-            loop {
-                let next = tokio::select! {
-                    Some(command) = commands.recv() => Input::Command(command),
-                    Some(delivery) = deliveries.recv(), if pending.is_none() => Input::Delivery(delivery),
-                    line = lines.next_line() => Input::Frame(line),
-                };
-                let command = match next {
-                    Input::Command(command) => command,
-                    Input::Delivery(delivery) => {
-                        if delivery.result.is_closed() {
-                            continue;
+            let pump = async {
+                let mut pending: Option<oneshot::Sender<Value>> = None;
+                loop {
+                    let next = tokio::select! {
+                        Some(command) = commands.recv() => Input::Command(command),
+                        Some(delivery) = deliveries.recv(), if pending.is_none() => Input::Delivery(delivery),
+                        line = lines.next_line() => Input::Frame(line),
+                    };
+                    let command = match next {
+                        Input::Command(command) => command,
+                        Input::Delivery(delivery) => {
+                            if delivery.result.is_closed() {
+                                continue;
+                            }
+                            pending = Some(delivery.result);
+                            json!({"kind":"send","data":delivery.data})
                         }
-                        pending = Some(delivery.result);
-                        json!({"kind":"send","data":delivery.data})
-                    }
-                    Input::Frame(line) => {
-                        let Ok(Some(line)) = line else { break };
-                        let Ok(mut frame) = serde_json::from_str::<Value>(&line) else {
-                            break;
-                        };
-                        match frame["kind"].as_str() {
-                            Some("sent") => {
-                                let Some(result) = pending.take() else { break };
-                                let _ = result.send(frame["data"].take());
-                            }
-                            Some("message") => {
-                                let Some(link) = &registration else { break };
-                                let Ok(message) =
-                                    serde_json::from_value::<Message>(frame["data"].take())
-                                else {
-                                    break;
-                                };
-                                if link.receive(&inbox, platform, message).await.is_none() {
-                                    break;
+                        Input::Frame(line) => {
+                            let Ok(Some(line)) = line else { break };
+                            let Ok(mut frame) = serde_json::from_str::<Value>(&line) else {
+                                break;
+                            };
+                            match frame["kind"].as_str() {
+                                Some("sent") => {
+                                    let Some(result) = pending.take() else { break };
+                                    let _ = result.send(frame["data"].take());
                                 }
-                            }
-                            _ => {
-                                let Ok(event) = serde_json::from_value::<Event>(frame) else {
-                                    break;
-                                };
-                                if let Event::Ready(data) = &event {
-                                    match Registration::connect(
-                                        &channels,
-                                        &tenant,
-                                        platform,
-                                        data,
-                                        send.clone(),
-                                    ) {
-                                        Ok(link) => registration = Some(link),
-                                        Err(code) => {
-                                            let _ = tx.send(Event::Failed(code.into())).await;
-                                            break;
-                                        }
+                                Some("message") => {
+                                    let Some(link) = &registration else { break };
+                                    let Ok(message) =
+                                        serde_json::from_value::<Message>(frame["data"].take())
+                                    else {
+                                        break;
+                                    };
+                                    if link.receive(&inbox, platform, message).await.is_none() {
+                                        break;
                                     }
                                 }
-                                let failed = matches!(event, Event::Failed(_));
-                                if tx.send(event).await.is_err() || failed {
-                                    break;
+                                _ => {
+                                    let Ok(event) = serde_json::from_value::<Event>(frame) else {
+                                        break;
+                                    };
+                                    if let Event::Ready(data) = &event {
+                                        match Registration::connect(
+                                            &channels,
+                                            &tenant,
+                                            platform,
+                                            data,
+                                            send.clone(),
+                                        ) {
+                                            Ok(link) => registration = Some(link),
+                                            Err(code) => {
+                                                let _ = tx.send(Event::Failed(code.into())).await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let failed = matches!(event, Event::Failed(_));
+                                    if tx.send(event).await.is_err() || failed {
+                                        break;
+                                    }
                                 }
                             }
+                            continue;
                         }
-                        continue;
+                    };
+                    if stdin
+                        .write_all(format!("{command}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
-                };
-                if stdin
-                    .write_all(format!("{command}\n").as_bytes())
-                    .await
-                    .is_err()
-                {
-                    break;
                 }
+            };
+            // Stop must also interrupt an in-flight inbox backoff or a full event queue.
+            tokio::select! {
+                biased;
+                _ = stopped => (),
+                () = pump => (),
             }
+            if child.try_wait()?.is_none() {
+                child.kill().await?;
+            }
+            drop(registration);
+            Ok(())
         });
         Ok(Chat {
+            stop,
             tenant: scope,
             app,
             input,

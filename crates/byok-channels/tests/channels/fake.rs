@@ -184,6 +184,9 @@ impl Desk for Product {
             self.strangers.lock().unwrap().push(from.clone());
             return Ok(None);
         }
+        if from.platform == "local" {
+            assert_eq!(from.room_id().as_deref(), Some("owner"));
+        }
         let (person, thread) = (owner(), main_thread());
         Ok(Some(Seat { person, thread }))
     }

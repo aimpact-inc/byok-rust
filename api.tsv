@@ -3280,6 +3280,7 @@ byok-channels	byok_channels::Account::address	field	address	pub byok_channels::A
 byok-channels	byok_channels::Account::bot	field	bot	pub byok_channels::Account::bot: alloc::string::String	all	-
 byok-channels	byok_channels::Account::name	field	name	pub byok_channels::Account::name: alloc::string::String	all	-
 byok-channels	byok_channels::Account::platform	field	platform	pub byok_channels::Account::platform: &'static str	all	-
+byok-channels	byok_channels::Account::room_id	method	room_id	pub fn byok_channels::Account::room_id(&self) -> core::option::Option<alloc::string::String>	all	-
 byok-channels	byok_channels::Account::user	field	user	pub byok_channels::Account::user: alloc::string::String	all	-
 byok-channels	byok_channels::Bot	enum	Bot	pub enum byok_channels::Bot	all	-
 byok-channels	byok_channels::Bot::Discord	variant	Discord	pub byok_channels::Bot::Discord(byok_channels::Discord)	all	-
@@ -3334,6 +3335,7 @@ byok-channels	byok_channels::Words::content	method	content	pub fn byok_channels:
 byok-channels	byok_channels::Words::refused	method	refused	pub fn byok_channels::Words::refused(&self, &byok_channels::Refusal) -> alloc::string::String	all	-
 byok-channels	byok_channels::chat	module	chat	pub mod byok_channels::chat	all	-
 byok-channels	byok_channels::chat::App	enum	App	pub enum byok_channels::chat::App	all	-
+byok-channels	byok_channels::chat::App::ALL	assoc_const	ALL	pub const byok_channels::chat::App::ALL: [Self; 10]	all	-
 byok-channels	byok_channels::chat::App::DingTalk	variant	DingTalk	pub byok_channels::chat::App::DingTalk	all	-
 byok-channels	byok_channels::chat::App::Discord	variant	Discord	pub byok_channels::chat::App::Discord	all	-
 byok-channels	byok_channels::chat::App::Feishu	variant	Feishu	pub byok_channels::chat::App::Feishu	all	-
@@ -3345,7 +3347,9 @@ byok-channels	byok_channels::chat::App::Telegram	variant	Telegram	pub byok_chann
 byok-channels	byok_channels::chat::App::WeChat	variant	WeChat	pub byok_channels::chat::App::WeChat	all	-
 byok-channels	byok_channels::chat::App::WeCom	variant	WeCom	pub byok_channels::chat::App::WeCom	all	-
 byok-channels	byok_channels::chat::App::platform	method	platform	pub fn byok_channels::chat::App::platform(self) -> &'static str	all	-
+byok-channels	byok_channels::chat::App::supported	method	supported	pub fn byok_channels::chat::App::supported(self) -> bool	all	-
 byok-channels	byok_channels::chat::Chat	struct	Chat	pub struct byok_channels::chat::Chat	all	-
+byok-channels	byok_channels::chat::Chat::close	method	close	pub async fn byok_channels::chat::Chat::close(self) -> core::io::error::Result<()>	all	-
 byok-channels	byok_channels::chat::Chat::code	method	code	pub async fn byok_channels::chat::Chat::code(&self, &str) -> core::io::error::Result<()>	all	-
 byok-channels	byok_channels::chat::Chat::next	method	next	pub async fn byok_channels::chat::Chat::next(&mut self) -> core::option::Option<byok_channels::chat::Event>	all	-
 byok-channels	byok_channels::chat::Chat::post	method	post	pub async fn byok_channels::chat::Chat::post(&self, &str) -> core::io::error::Result<()>	all	-
