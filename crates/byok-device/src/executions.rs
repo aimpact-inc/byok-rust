@@ -18,7 +18,7 @@ use crate::mailbox::pause;
 use crate::memory::{AgentMemory, Unusable};
 use crate::restart::{RestartNeeded, Stuck};
 pub use crate::runtimes::Refusal;
-use crate::toolsets::{TaskRight, TaskTools};
+use crate::toolsets::{StdioTaskTools, TaskRight, TaskTools};
 use async_trait::async_trait;
 use byok_kernel::device::{
     self, Decision, Effect, Ending, Execution, Input, Message, NotSteered, Offer, OpenFault, Phase,
@@ -909,6 +909,8 @@ struct Task {
 }
 
 struct Worker {
+    // Serving handles drain on turn completion, before the kernel asks for stop proof.
+    stdio: Vec<Arc<StdioTaskTools>>,
     tools: Arc<Tools>,
     /// To the tools of the product.
     right: Option<TaskRight>,
@@ -1114,7 +1116,11 @@ impl Task {
                         unreachable!("a claim from before a restart is never started")
                     };
                     let servers = Servers::new(at, &work);
-                    let right = work.tools.take().map(|tools| tools.right);
+                    let (right, stdio) = work
+                        .tools
+                        .take()
+                        .map(|tools| (Some(tools.right), tools.stdio))
+                        .unwrap_or_default();
                     let tools = Arc::new(Tools {
                         at: at.clone(),
                         own: servers.own_tools(),
@@ -1145,6 +1151,7 @@ impl Task {
                     };
                     at.spawn(run_worker(at.clone(), work, tools_of, servers, reins));
                     self.worker = Some(Worker {
+                        stdio,
                         tools,
                         right,
                         ended,
@@ -1168,8 +1175,12 @@ impl Task {
                     }
                 }
                 Effect::StopWorker => {
-                    let started = self.worker.as_ref().map(|worker| worker.started.clone());
-                    at.spawn(stop_worker(at.clone(), started));
+                    let (started, stdio) = self
+                        .worker
+                        .as_ref()
+                        .map(|worker| (Some(worker.started.clone()), worker.stdio.clone()))
+                        .unwrap_or_default();
+                    at.spawn(stop_worker(at.clone(), started, stdio));
                 }
                 Effect::ReleaseWorkspace => {
                     if let Some((mut work, _)) = self.work.take() {
@@ -1838,7 +1849,11 @@ fn weight(event: &Event) -> usize {
 }
 
 /// Without a worker of this process there is none: [`Homes`] proves the end of the earlier ones.
-async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) {
+async fn stop_worker(
+    at: At,
+    started: Option<watch::Receiver<Option<Started>>>,
+    stdio: Vec<Arc<StdioTaskTools>>,
+) {
     if let Some(mut started) = started {
         // Whoever drops a start gets no proof, so this waits for it.
         let started = started.wait_for(Option::is_some).await;
@@ -1855,6 +1870,11 @@ async fn stop_worker(at: At, started: Option<watch::Receiver<Option<Started>>>) 
             Some(Started::Unproven(error)) => return at.stuck(Stuck::StartNotProven(error)),
             // The start panicked, which was reported then.
             None => return,
+        }
+    }
+    for server in stdio {
+        if let Err(error) = server.close_checked().await {
+            return at.stuck(Stuck::StartNotProven(error));
         }
     }
     at.give(Input::WorkerStopped.into());

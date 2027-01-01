@@ -31,7 +31,7 @@ use byok_runtime::{
     Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
     SessionRef, StillRunning, ToolCall, ToolGate, TurnEnd, UserInput, Verdict,
 };
-use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
+use byok_store::{Journal, SqliteJournal, SqliteMailbox, SqliteProfileStore};
 use byok_wire::v9::common::{BlobRef, ClientVersion, ToolsetId};
 use byok_wire::v9::http::HomeProjectionCompletion;
 use reqwest::{Client, Method, StatusCode};
@@ -83,7 +83,25 @@ fn main() -> ExitCode {
         ),
         (
             "execution_with_stdio_toolset_enforces_gate_isolates_env_checks_i12_and_ends_tree",
-            test_execution_with_stdio_toolset,
+            || {
+                let (_temp, root, stage) = storage();
+                test_execution_with_stdio_toolset(root, stage, Scenario::Normal);
+            },
+        ),
+        #[cfg(unix)]
+        (
+            "unproven_stdio_tree_holds_its_attempt_until_recovery",
+            || {
+                let (_temp, root, stage) = storage();
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .env(ROLE_ENV, "unproven_device")
+                    .env(ROOT_ENV, &root)
+                    .env(STAGE_ENV, &stage)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                test_execution_with_stdio_toolset(root, stage, Scenario::Recover);
+            },
         ),
     ];
     if args.iter().any(|arg| arg == "--list") {
@@ -120,6 +138,11 @@ fn run_actor(role: &str) -> ExitCode {
             }
         }
         "server" => run_stdio_mcp_server(&stage),
+        "unproven_device" => {
+            let root = PathBuf::from(std::env::var_os(ROOT_ENV).unwrap());
+            test_execution_with_stdio_toolset(root, stage, Scenario::Fault);
+            ExitCode::SUCCESS
+        }
         "killed_device" => {
             let root = PathBuf::from(std::env::var_os(ROOT_ENV).unwrap());
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1186,10 +1209,16 @@ fn offer_json(task_id: &str, mode: &str, instruction: &str) -> (Offer, String) {
     (offer, envelope.to_string())
 }
 
-fn test_execution_with_stdio_toolset() {
+enum Scenario {
+    Normal,
+    Fault,
+    Recover,
+}
+
+fn test_execution_with_stdio_toolset(root: PathBuf, stage: PathBuf, scenario: Scenario) {
+    let fault = matches!(scenario, Scenario::Fault);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let (_temp, root, stage) = storage();
         let opened = DeviceRoot::open(&root).unwrap();
         let providers = Arc::new(Providers::open(&opened, Box::new(NoSecrets)).unwrap());
         let homes = opened.recover().await;
@@ -1303,6 +1332,7 @@ fn test_execution_with_stdio_toolset() {
                 events: ev_tx,
                 approvals: ap_tx,
             });
+            let restart = homes.restart_needed();
             let executions = Executions::open(homes, journal.clone(), workspaces, outbox)
                 .await
                 .unwrap();
@@ -1314,12 +1344,36 @@ fn test_execution_with_stdio_toolset() {
             ])
             .to_string();
             let (offer1, content1) = offer_json("task-1", "fresh", &prompt);
+            if matches!(scenario, Scenario::Recover) {
+                // Recovery queues WorkerStopped asynchronously, without a resident worker.
+                let entry = timeout(SOON, async {
+                    loop {
+                        let entry = journal.load(&offer1.attempt).await.unwrap().unwrap();
+                        if entry.execution.has_ended() {
+                            break entry;
+                        }
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                timeout(SOON, executions.stop()).await.unwrap();
+                let report = fs::read_to_string(stage.join("report")).unwrap();
+                assert_eq!(entry.report, Some(report));
+                assert!(is_dead(&stage, "server") && is_dead(&stage, "grandchild"));
+                return;
+            }
             executions.offer(offer1.clone(), content1).await.unwrap();
 
             // Wait for Claim, accept it, then wait for Settle.
             let (id, msg, _) = timeout(SOON, ev_rx.recv()).await.unwrap().unwrap();
             assert_eq!(id, offer1.attempt);
             assert!(matches!(msg, Message::Claim { .. }), "{msg:?}");
+            let records = root.join("processes");
+            let saved = root.join("saved-processes");
+            if fault {
+                // Keep the registry unreadable through both OwnedTree::end and its Drop retry.
+                fs::rename(&records, &saved).unwrap();
+                fs::write(&records, []).unwrap();
+            }
             executions.claim_accepted(&offer1.attempt);
 
             let report_text = loop {
@@ -1344,6 +1398,26 @@ fn test_execution_with_stdio_toolset() {
             // Complete the execution and stop; stdio MCP server & stubborn grandchild must both be dead!
             executions.report_answered(&offer1.attempt);
             timeout(SOON, executions.stop()).await.unwrap();
+            if fault {
+                assert!(restart.borrow().iter().any(|cause| matches!(cause,
+                    byok_device::restart::RestartNeeded::ExecutionStuck {attempt, ..} if attempt == &offer1.attempt)));
+                timeout(SOON, async {
+                    loop {
+                        let entry = journal.load(&offer1.attempt).await.unwrap().unwrap();
+                        let byok_kernel::device::Phase::Ending(end) = entry.execution.phase() else {
+                            panic!("workspace released without proof");
+                        };
+                        if end.open() == byok_kernel::device::Open::Worker {
+                            break;
+                        }
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                fs::write(stage.join("report"), report_text).unwrap();
+                fs::remove_file(&records).unwrap();
+                fs::rename(&saved, &records).unwrap();
+                return;
+            }
         }
         assert!(is_dead(&stage, "server"), "task-1 stdio server survived");
         assert!(

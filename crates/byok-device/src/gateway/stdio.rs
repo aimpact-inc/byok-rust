@@ -154,7 +154,7 @@ pub struct StdioServer {
     observing: Arc<AtomicBool>,
     tasks: Mutex<Option<JoinSet<()>>>,
     tree: Mutex<Option<OwnedTree>>,
-    closing: tokio::sync::Mutex<()>,
+    closing: tokio::sync::Mutex<Result<(), StillRunning>>,
     restart: Restart,
 }
 
@@ -222,7 +222,7 @@ impl StdioServer {
         let (stdin, stdout, stderr) = match into_async_pipes(pipes) {
             Ok(streams) => streams,
             Err(error) => {
-                end_tree_blocking(tree, &restart).await;
+                let _ = end_tree_blocking(tree, &restart).await;
                 return Err(StdioStartError::transport(format!(
                     "stdio MCP server `{name}` pipes could not be opened: {error}"
                 )));
@@ -259,7 +259,9 @@ impl StdioServer {
             observing,
             tasks: Mutex::new(Some(tasks)),
             tree: Mutex::new(Some(tree)),
-            closing: tokio::sync::Mutex::new(()),
+            closing: tokio::sync::Mutex::new(Err(StillRunning(
+                "stdio MCP shutdown not confirmed".into(),
+            ))),
             restart,
         });
 
@@ -477,7 +479,13 @@ impl StdioServer {
     /// Terminates the stdio MCP server process tree and waits until every process in it is proven
     /// ended. Idempotent and safe to call concurrently from multiple shutdown paths.
     pub async fn close(&self) {
-        let _guard = self.closing.lock().await;
+        let _ = self.close_checked().await;
+    }
+
+    pub(crate) async fn close_checked(&self) -> Result<(), StillRunning> {
+        // Taking the handle is irreversible. Only a completed end, never Drop or a
+        // cancelled wait, can replace the initial unknown outcome with success.
+        let mut outcome = self.closing.lock().await;
         self.fail_all(&format!("stdio MCP server `{}` has closed", self.name));
         let tasks = lock(&self.tasks).take();
         if let Some(mut tasks) = tasks {
@@ -486,8 +494,9 @@ impl StdioServer {
         }
         let tree = lock(&self.tree).take();
         if let Some(tree) = tree {
-            end_tree_blocking(tree, &self.restart).await;
+            *outcome = end_tree_blocking(tree, &self.restart).await;
         }
+        outcome.clone()
     }
 }
 
@@ -618,17 +627,14 @@ fn into_async_pipes(pipes: Pipes) -> io::Result<(ChildStdin, ChildStdout, ChildS
     ))
 }
 
-async fn end_tree_blocking(mut tree: OwnedTree, restart: &Restart) {
-    let ended = spawn_blocking(move || tree.end(END_WITHIN)).await;
-    match ended {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            restart.need(RestartNeeded::WorkerLost(StillRunning(error.to_string())));
-        }
-        Err(error) => {
-            restart.need(RestartNeeded::WorkerLost(StillRunning(error.to_string())));
-        }
-    }
+async fn end_tree_blocking(mut tree: OwnedTree, restart: &Restart) -> Result<(), StillRunning> {
+    let error = match spawn_blocking(move || tree.end(END_WITHIN)).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => StillRunning(error.to_string()),
+        Err(error) => StillRunning(error.to_string()),
+    };
+    restart.need(RestartNeeded::WorkerLost(error.clone()));
+    Err(error)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -897,6 +897,10 @@ impl fmt::Debug for StdioTaskTools {
 }
 
 impl StdioTaskTools {
+    pub(crate) async fn close_checked(&self) -> Result<(), byok_runtime::StillRunning> {
+        self.server.close_checked().await
+    }
+
     /// Terminates this stdio MCP server process tree and waits until it is proven ended.
     pub async fn close(&self) {
         self.server.close().await;
