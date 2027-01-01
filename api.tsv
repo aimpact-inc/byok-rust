@@ -3163,6 +3163,19 @@ byok-brain	byok_brain::open	function	open	pub async fn byok_brain::open(&dyn byo
 byok-brain	byok_brain::open_unless	function	open_unless	pub async fn byok_brain::open_unless(&dyn byok_brain::Brain, byok_brain::Launch, tokio::sync::watch::Receiver<bool>) -> core::result::Result<byok_brain::Session, byok_brain::OpenError>	all	-
 byok-brain	byok_brain::pipe	module	pipe	pub mod byok_brain::pipe	all	-
 byok-brain	byok_brain::pipe::BUILD	constant	BUILD	pub const byok_brain::pipe::BUILD: &str	all	-
+byok-brain	byok_brain::pipe::BrainAction	enum	BrainAction	pub enum byok_brain::pipe::BrainAction	all	-
+byok-brain	byok_brain::pipe::BrainAction::Check	variant	Check	pub byok_brain::pipe::BrainAction::Check	all	-
+byok-brain	byok_brain::pipe::BrainAction::Install	variant	Install	pub byok_brain::pipe::BrainAction::Install	all	-
+byok-brain	byok_brain::pipe::BrainAction::Update	variant	Update	pub byok_brain::pipe::BrainAction::Update	all	-
+byok-brain	byok_brain::pipe::BrainStatus	enum	BrainStatus	pub enum byok_brain::pipe::BrainStatus	all	-
+byok-brain	byok_brain::pipe::BrainStatus::Installable	variant	Installable	pub byok_brain::pipe::BrainStatus::Installable	all	-
+byok-brain	byok_brain::pipe::BrainStatus::Installed	variant	Installed	pub byok_brain::pipe::BrainStatus::Installed	all	-
+byok-brain	byok_brain::pipe::BrainStatus::Installed::can_update	field	can_update	pub byok_brain::pipe::BrainStatus::Installed::can_update: bool	all	-
+byok-brain	byok_brain::pipe::BrainStatus::Installed::latest	field	latest	pub byok_brain::pipe::BrainStatus::Installed::latest: core::option::Option<alloc::string::String>	all	-
+byok-brain	byok_brain::pipe::BrainStatus::Installed::update_available	field	update_available	pub byok_brain::pipe::BrainStatus::Installed::update_available: core::option::Option<bool>	all	-
+byok-brain	byok_brain::pipe::BrainStatus::Installed::version	field	version	pub byok_brain::pipe::BrainStatus::Installed::version: alloc::string::String	all	-
+byok-brain	byok_brain::pipe::BrainStatus::Unsupported	variant	Unsupported	pub byok_brain::pipe::BrainStatus::Unsupported	all	-
+byok-brain	byok_brain::pipe::BrainStatus::Unsupported::reason	field	reason	pub byok_brain::pipe::BrainStatus::Unsupported::reason: alloc::string::String	all	-
 byok-brain	byok_brain::pipe::CLOSE_WITHIN	constant	CLOSE_WITHIN	pub const byok_brain::pipe::CLOSE_WITHIN: core::time::Duration	all	-
 byok-brain	byok_brain::pipe::Call	enum	Call	pub enum byok_brain::pipe::Call	all	-
 byok-brain	byok_brain::pipe::Call::Interrupt	variant	Interrupt	pub byok_brain::pipe::Call::Interrupt	all	-
@@ -3210,6 +3223,7 @@ byok-brain	byok_brain::pipe::ToDevice::AccountUsage	variant	AccountUsage	pub byo
 byok-brain	byok_brain::pipe::ToDevice::Ask	variant	Ask	pub byok_brain::pipe::ToDevice::Ask	all	-
 byok-brain	byok_brain::pipe::ToDevice::Ask::call	field	call	pub byok_brain::pipe::ToDevice::Ask::call: byok_brain::ToolCall	all	-
 byok-brain	byok_brain::pipe::ToDevice::Ask::id	field	id	pub byok_brain::pipe::ToDevice::Ask::id: u64	all	-
+byok-brain	byok_brain::pipe::ToDevice::BrainStatus	variant	BrainStatus	pub byok_brain::pipe::ToDevice::BrainStatus(byok_brain::pipe::BrainStatus)	all	-
 byok-brain	byok_brain::pipe::ToDevice::Brains	variant	Brains	pub byok_brain::pipe::ToDevice::Brains(alloc::vec::Vec<byok_brain::Descriptor>)	all	-
 byok-brain	byok_brain::pipe::ToDevice::DetectedAgents	variant	DetectedAgents	pub byok_brain::pipe::ToDevice::DetectedAgents(alloc::vec::Vec<byok_brain::DetectedAgent>)	all	-
 byok-brain	byok_brain::pipe::ToDevice::Event	variant	Event	pub byok_brain::pipe::ToDevice::Event(byok_brain::Event)	all	-
@@ -3255,6 +3269,9 @@ byok-brain	byok_brain::pipe::ToWorker::ListModels::scratch	field	scratch	pub byo
 byok-brain	byok_brain::pipe::ToWorker::ListProviders	variant	ListProviders	pub byok_brain::pipe::ToWorker::ListProviders	all	-
 byok-brain	byok_brain::pipe::ToWorker::ListProviders::executable	field	executable	pub byok_brain::pipe::ToWorker::ListProviders::executable: std::ffi::os_str::OsString	all	-
 byok-brain	byok_brain::pipe::ToWorker::ListProviders::records	field	records	pub byok_brain::pipe::ToWorker::ListProviders::records: std::ffi::os_str::OsString	all	-
+byok-brain	byok_brain::pipe::ToWorker::MaintainBrain	variant	MaintainBrain	pub byok_brain::pipe::ToWorker::MaintainBrain	all	-
+byok-brain	byok_brain::pipe::ToWorker::MaintainBrain::action	field	action	pub byok_brain::pipe::ToWorker::MaintainBrain::action: byok_brain::pipe::BrainAction	all	-
+byok-brain	byok_brain::pipe::ToWorker::MaintainBrain::brain	field	brain	pub byok_brain::pipe::ToWorker::MaintainBrain::brain: byok_kernel::ids::Executor	all	-
 byok-brain	byok_brain::pipe::ToWorker::Prepare	variant	Prepare	pub byok_brain::pipe::ToWorker::Prepare(alloc::boxed::Box<byok_brain::PrepareInput>)	all	-
 byok-brain	byok_brain::pipe::ToWorker::Probe	variant	Probe	pub byok_brain::pipe::ToWorker::Probe(alloc::boxed::Box<byok_brain::pipe::Launch>)	all	-
 byok-brain	byok_brain::pipe::ToWorker::Room	variant	Room	pub byok_brain::pipe::ToWorker::Room	all	-
@@ -4711,12 +4728,15 @@ byok-device	byok_device::toolsets::Toolsets::with_plugins	method	with_plugins	pu
 byok-device	byok_device::toolsets::Toolsets::with_remote	method	with_remote	pub fn byok_device::toolsets::Toolsets::with_remote(self, byok_device::gateway::RemoteMcpStore, alloc::vec::Vec<byok_device::toolsets::RemoteToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::toolsets::Toolsets::with_stdio	method	with_stdio	pub fn byok_device::toolsets::Toolsets::with_stdio(self, &byok_device::home::Homes, alloc::vec::Vec<byok_device::toolsets::StdioToolset>) -> core::result::Result<Self, byok_device::toolsets::BadToolset>	all	-
 byok-device	byok_device::worker	module	worker	pub mod byok_device::worker	all	-
+byok-device	byok_device::worker::BrainAction	use	BrainAction	pub use byok_brain::pipe::BrainAction	all	-
+byok-device	byok_device::worker::BrainStatus	use	BrainStatus	pub use byok_brain::pipe::BrainStatus	all	-
 byok-device	byok_device::worker::WorkerBrain	struct	WorkerBrain	pub struct byok_device::worker::WorkerBrain	all	-
 byok-device	byok_device::worker::Workers	struct	Workers	pub struct byok_device::worker::Workers	all	-
 byok-device	byok_device::worker::Workers::brains	method	brains	pub async fn byok_device::worker::Workers::brains(&self, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_device::worker::WorkerBrain>, byok_brain::OpenError>	all	-
 byok-device	byok_device::worker::Workers::detect_agents	method	detect_agents	pub async fn byok_device::worker::Workers::detect_agents(&self, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_brain::DetectedAgent>, byok_brain::OpenError>	all	-
 byok-device	byok_device::worker::Workers::list_models	method	list_models	pub async fn byok_device::worker::Workers::list_models(&self, std::path::PathBuf, std::path::PathBuf, byok_brain::Provider, core::option::Option<byok_brain::ProviderKey>, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_brain::DiscoveredModel>, byok_brain::OpenError>	all	-
 byok-device	byok_device::worker::Workers::list_providers	method	list_providers	pub async fn byok_device::worker::Workers::list_providers(&self, std::path::PathBuf, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<alloc::vec::Vec<byok_brain::ProviderPreset>, byok_brain::OpenError>	all	-
+byok-device	byok_device::worker::Workers::maintain_brain	method	maintain_brain	pub async fn byok_device::worker::Workers::maintain_brain(&self, &str, byok_brain::pipe::BrainAction, alloc::collections::btree::map::BTreeMap<std::ffi::os_str::OsString, std::ffi::os_str::OsString>) -> core::result::Result<byok_brain::pipe::BrainStatus, byok_brain::OpenError>	all	-
 byok-device	byok_device::worker::Workers::open	method	open	pub fn byok_device::worker::Workers::open(std::path::PathBuf, &std::path::Path) -> core::io::error::Result<Self>	all	-
 byok-device	byok_device::workspaces	module	workspaces	pub mod byok_device::workspaces	all	-
 byok-device	byok_device::workspaces::Admission	trait	Admission	pub trait byok_device::workspaces::Admission: core::marker::Send + core::marker::Sync	all	-

@@ -7,6 +7,7 @@
 use crate::restart::{Restart, RestartNeeded};
 use async_trait::async_trait;
 use byok_brain::pipe::{self, CLOSE_WITHIN, Call, Hello, PipeError, QUESTIONS, ToDevice, ToWorker};
+pub use byok_brain::pipe::{BrainAction, BrainStatus};
 use byok_brain::{
     AccountStatus, AccountUsage, Brain, Control, ControlError, Descriptor, DetectedAgent,
     DiscoveredModel, Event, Evidence, FailureClass, Found, Launch, OpenError, PrepareInput,
@@ -108,6 +109,33 @@ impl Workers {
             return Err(unexpected());
         };
         Ok(agents)
+    }
+
+    /// Local user action only. Use the user's agent environment and default executable.
+    /// Check may run the CLI and contact its vendor. Only Install and Update allow writes.
+    pub async fn maintain_brain(
+        &self,
+        id: &str,
+        action: BrainAction,
+        env: BTreeMap<OsString, OsString>,
+    ) -> Result<BrainStatus, OpenError> {
+        let brain = byok_kernel::Executor::new(id).map_err(failed)?;
+        let cwd = self.program.parent().unwrap_or(&self.program).to_owned();
+        let mut worker = self.start(env, cwd).await?;
+        let request = ToWorker::MaintainBrain { brain, action };
+        // Allow the vendor's ten-minute installer budget plus probes and cleanup.
+        let answer = async {
+            worker.greet().await.map_err(failed)?;
+            worker
+                .exchange(std::iter::once(request), Duration::from_secs(720))
+                .await
+        }
+        .await;
+        worker.tree.end().await?;
+        let ToDevice::BrainStatus(status) = answer? else {
+            return Err(unexpected());
+        };
+        Ok(status)
     }
 
     /// Asks the worker to query the pinned pi-runtime executable's built-in provider catalog.
@@ -343,7 +371,7 @@ impl Worker {
         if !self.greet().await.map_err(failed)?.contains(descriptor) {
             return Err(failed("the worker does not run what it described before"));
         }
-        self.exchange(frames).await
+        self.exchange(frames, OPEN_WITHIN).await
     }
 
     async fn ask_once(
@@ -351,12 +379,13 @@ impl Worker {
         frames: impl Iterator<Item = ToWorker>,
     ) -> Result<ToDevice, OpenError> {
         self.greet().await.map_err(failed)?;
-        self.exchange(frames).await
+        self.exchange(frames, OPEN_WITHIN).await
     }
 
     async fn exchange(
         &mut self,
         frames: impl Iterator<Item = ToWorker>,
+        within: Duration,
     ) -> Result<ToDevice, OpenError> {
         let answer = async {
             for frame in frames {
@@ -364,7 +393,7 @@ impl Worker {
             }
             self.next().await
         };
-        match timeout(OPEN_WITHIN, answer).await {
+        match timeout(within, answer).await {
             Ok(Ok(ToDevice::Refused(error))) => Err(error),
             Ok(Ok(ToDevice::Failed(reason))) => Err(OpenError::Failed(reason)),
             Ok(answer) => answer.map_err(failed),
@@ -787,6 +816,7 @@ impl Link {
                 | ToDevice::AccountUsage(_)
                 | ToDevice::Prepared(_)
                 | ToDevice::DetectedAgents(_)
+                | ToDevice::BrainStatus(_)
                 | ToDevice::Opened(_)
                 | ToDevice::Refused(_) => Err(PipeError::Unexpected("the session is already open")),
             };

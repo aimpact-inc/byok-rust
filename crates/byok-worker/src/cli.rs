@@ -61,6 +61,17 @@ const LISTED_WITHIN: Duration = Duration::from_secs(60);
 /// Between two tries to reach a turn.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 
+pub(super) fn maintenance(id: &str) -> Option<crate::maintenance::Target> {
+    [&CODEX, &CLAUDE, &GROK, &OPENCODE, &AGY]
+        .into_iter()
+        .find(|a| a.id == id)
+        .map(|a| crate::maintenance::Target {
+            runtime: a.oar,
+            line: a.line,
+            oldest: Some(a.oldest),
+        })
+}
+
 /// The drivers of this program.
 pub fn drivers() -> Vec<Driver> {
     vec![
@@ -102,6 +113,7 @@ struct Agent {
     can: Can,
     /// The oldest version that the tests have run.
     oldest: &'static str,
+    line: Option<&'static str>,
     /// The arguments that make the agent take the key over its stdin and keep it in memory.
     provider_key: Option<&'static [&'static str]>,
     /// Arguments passed in every mode (for example enabling Codex's `update_plan` tool).
@@ -228,6 +240,7 @@ const CODEX: Agent = Agent {
     oar: "codex",
     can: EVERYTHING,
     oldest: "0.179.0",
+    line: None,
     provider_key: Some(&["-c", "cli_auth_credentials_store=\"ephemeral\""]),
     // Codex >= 0.174 disables update_plan by default; enable it so turn/plan/updated reports todo progress.
     extra_args: &["-c", "tools.update_plan.enabled=true"],
@@ -303,6 +316,7 @@ const CLAUDE: Agent = Agent {
     oar: "claude",
     can: EVERYTHING,
     oldest: "2.1.353",
+    line: None,
     provider_key: None,
     extra_args: &[],
     // `oar` cannot leave the mode to the user here, so `defaultMode` of the user does not apply. The
@@ -397,6 +411,7 @@ const OPENCODE: Agent = Agent {
     id: "opencode",
     oar: "opencode",
     oldest: "2.6.7",
+    line: Some("v2"),
     // It would run the plugins and MCP servers of its working directory. This leaves only those of the
     // user.
     without_asking: Permissions {
@@ -437,6 +452,7 @@ const OF_ACP: Agent = Agent {
         search: None,
     },
     oldest: "",
+    line: None,
     provider_key: None,
     extra_args: &[],
     own_rules: UNASKED,
