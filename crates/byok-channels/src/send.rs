@@ -29,6 +29,16 @@ pub enum Refusal {
 
 /// The language of the product.
 pub trait Words: Send + Sync {
+    /// Resolve the durable delivery against the product's trusted permission record.
+    /// Return Denied for missing or revoked grants on rich messages, including retries.
+    fn presentation(
+        &self,
+        _tenant: &byok_kernel::TenantId,
+        _delivery: &str,
+    ) -> crate::chat::Presentation {
+        crate::chat::Presentation::Text
+    }
+
     /// What the owner reads. A question, a card or another thread needs a hint where to answer.
     /// It is sent as it is: Discord shows Markdown, Telegram shows plain text.
     fn content(&self, content: &Content) -> String;

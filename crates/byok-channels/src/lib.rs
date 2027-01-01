@@ -155,8 +155,33 @@ impl Platform for Channels {
             To::Reply { message, token } => (token.0.as_str(), address::last(message)),
             To::Push { target } => (target, None),
         };
+        let media = match self.words.presentation(message.tenant, message.delivery) {
+            chat::Presentation::Text => None,
+            chat::Presentation::Approved {
+                tenant,
+                delivery,
+                platform,
+                target,
+                media,
+            } if &tenant == message.tenant
+                && delivery == message.delivery
+                && platform == message.platform
+                && target == address
+                && target.starts_with("chat/") =>
+            {
+                Some(media)
+            }
+            chat::Presentation::Denied | chat::Presentation::Approved { .. } => {
+                return send::refused(
+                    &*self.words,
+                    "permission_denied",
+                    Refusal::Other("permission_denied".into()),
+                    None,
+                );
+            }
+        };
         if address.starts_with("chat/") {
-            return self.chats.send(&*self.words, message, address).await;
+            return self.chats.send(&*self.words, message, address, media).await;
         }
         let bot = Address::parse(address)
             .and_then(|to| Some((self.bot(message.tenant, message.platform, to.bot)?, to)));

@@ -3332,6 +3332,7 @@ byok-channels	byok_channels::Telegram::connect	method	connect	pub async fn byok_
 byok-channels	byok_channels::Telegram::connect_at	method	connect_at	pub async fn byok_channels::Telegram::connect_at(&byok_channels::Http, &str, &str) -> core::result::Result<Self, byok_channels::ConnectError>	all	-
 byok-channels	byok_channels::Words	trait	Words	pub trait byok_channels::Words: core::marker::Send + core::marker::Sync	all	-
 byok-channels	byok_channels::Words::content	method	content	pub fn byok_channels::Words::content(&self, &byok_bot_collaboration::rules::messaging::Content) -> alloc::string::String	all	-
+byok-channels	byok_channels::Words::presentation	method	presentation	pub fn byok_channels::Words::presentation(&self, &byok_kernel::ids::TenantId, &str) -> byok_channels::chat::Presentation	all	-
 byok-channels	byok_channels::Words::refused	method	refused	pub fn byok_channels::Words::refused(&self, &byok_channels::Refusal) -> alloc::string::String	all	-
 byok-channels	byok_channels::chat	module	chat	pub mod byok_channels::chat	all	-
 byok-channels	byok_channels::chat::App	enum	App	pub enum byok_channels::chat::App	all	-
@@ -3369,6 +3370,20 @@ byok-channels	byok_channels::chat::Event::Save	variant	Save	pub byok_channels::c
 byok-channels	byok_channels::chat::Event::Setup	variant	Setup	pub byok_channels::chat::Event::Setup(serde_json::value::Value)	all	-
 byok-channels	byok_channels::chat::Event::State	variant	State	pub byok_channels::chat::Event::State(serde_json::value::Value)	all	-
 byok-channels	byok_channels::chat::Event::Switch	variant	Switch	pub byok_channels::chat::Event::Switch(byok_channels::chat::SwitchRequest)	all	-
+byok-channels	byok_channels::chat::Media	enum	Media	pub enum byok_channels::chat::Media	all	-
+byok-channels	byok_channels::chat::Media::File	variant	File	pub byok_channels::chat::Media::File	all	-
+byok-channels	byok_channels::chat::Media::File::bytes	field	bytes	pub byok_channels::chat::Media::File::bytes: alloc::vec::Vec<u8>	all	-
+byok-channels	byok_channels::chat::Media::File::name	field	name	pub byok_channels::chat::Media::File::name: alloc::string::String	all	-
+byok-channels	byok_channels::chat::Media::Live	variant	Live	pub byok_channels::chat::Media::Live(tokio::sync::watch::Receiver<alloc::string::String>)	all	-
+byok-channels	byok_channels::chat::Presentation	enum	Presentation	pub enum byok_channels::chat::Presentation	all	-
+byok-channels	byok_channels::chat::Presentation::Approved	variant	Approved	pub byok_channels::chat::Presentation::Approved	all	-
+byok-channels	byok_channels::chat::Presentation::Approved::delivery	field	delivery	pub byok_channels::chat::Presentation::Approved::delivery: alloc::string::String	all	-
+byok-channels	byok_channels::chat::Presentation::Approved::media	field	media	pub byok_channels::chat::Presentation::Approved::media: byok_channels::chat::Media	all	-
+byok-channels	byok_channels::chat::Presentation::Approved::platform	field	platform	pub byok_channels::chat::Presentation::Approved::platform: alloc::string::String	all	-
+byok-channels	byok_channels::chat::Presentation::Approved::target	field	target	pub byok_channels::chat::Presentation::Approved::target: alloc::string::String	all	-
+byok-channels	byok_channels::chat::Presentation::Approved::tenant	field	tenant	pub byok_channels::chat::Presentation::Approved::tenant: byok_kernel::ids::TenantId	all	-
+byok-channels	byok_channels::chat::Presentation::Denied	variant	Denied	pub byok_channels::chat::Presentation::Denied	all	-
+byok-channels	byok_channels::chat::Presentation::Text	variant	Text	pub byok_channels::chat::Presentation::Text	all	-
 byok-channels	byok_channels::chat::SwitchRequest	struct	SwitchRequest	pub struct byok_channels::chat::SwitchRequest	all	-
 byok-channels	byok_channels::chat::SwitchRequest::respond	method	respond	pub fn byok_channels::chat::SwitchRequest::respond(self, &str, alloc::vec::Vec<(alloc::string::String, alloc::string::String)>)	all	-
 byok-channels	byok_channels::chat::SwitchRequest::target	method	target	pub fn byok_channels::chat::SwitchRequest::target(&self) -> core::option::Option<&str>	all	-
