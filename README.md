@@ -1,5 +1,7 @@
 # byok-rust
 
+本分支的项目代码采用 [AGPL-3.0-only](LICENSE)。另见[商业授权](COMMERCIAL.md)和[贡献协议](CONTRIBUTING.md)。 BYOK Wire 协议规范正文采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，范围见[授权说明](COMMERCIAL.md)。
+
 [Brain 和 wire v10 的切换要求](docs/adr/0029-brain-and-chat.md) · [聊天连接和 onboarding](crates/byok-channels/bridge/README.md)
 
 byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，agent 用用户自己的账号和模型 key 干活。
