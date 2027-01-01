@@ -17,7 +17,8 @@ TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin",
            "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
 # The device starts the worker that lies beside it, so they come in one archive.
 PROGRAMS = ("byok", "byok-worker")
-PROJECT = ("LICENSE", "NOTICE", "LICENSES/pi-MIT.txt")
+NSH_SETUP = "scripts/nsh-setup.py"
+PROJECT = ("LICENSE", "NOTICE", "LICENSES/pi-MIT.txt", NSH_SETUP)
 NOTICES = "THIRD-PARTY-NOTICES.txt"
 
 
@@ -138,6 +139,8 @@ def assemble(out):
         with zipfile.ZipFile(out / name) as archive:
             names = {*PROJECT, NOTICES, *(file_name(program, target) for program in PROGRAMS)}
             require(archive.testzip() is None and set(archive.namelist()) == names, f"{name} is broken")
+            require(archive.read(NSH_SETUP) == (ROOT / NSH_SETUP).read_bytes(),
+                    f"{name} contains a different {NSH_SETUP}")
             for program in PROGRAMS:
                 require(is_for(archive.read(file_name(program, target)), target), f"{name} is mislabeled")
         sums += f"{hashlib.sha256((out / name).read_bytes()).hexdigest()}  {name}\n"

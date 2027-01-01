@@ -33,10 +33,29 @@ cargo xtask arch
 
 `cargo xtask arch` 按 [architecture.toml](architecture.toml) 检查 crate 依赖方向，确认纯 crate 能编译到 WASM，并核对公开接口的清单 [api.tsv](api.tsv)。改了公开接口就跑 `cargo xtask api` 重新生成它，别手改。每一列的意思见[架构](docs/architecture.md#公开接口的清单)。
 
+## 下游应用的 Windows 安装包
+
+SDK 源码和四个平台的 ZIP 都带有 `scripts/nsh-setup.py`。它用 Python 标准库下载并校验 [NSH Setup v0.1.2](https://github.com/huacnlee/nsh-setup/releases/tag/v0.1.2)，解压到临时目录，仅为本次构建把编译器放在 PATH 首位。构建结束后清理工具并返回子进程的退出码。SDK 自身不生成安装包。
+
+在下游项目目录中运行。下面的 `$sdk` 指向 SDK 源码根目录或 ZIP 解压目录。仅在 Cargo.toml 中声明 Git 依赖不会把脚本安装到 PATH。
+
+```powershell
+# 用下游自己的安装脚本
+python "$sdk/scripts/nsh-setup.py" iscc /Odist app.iss
+
+# 在 BOKi 仓库中运行完整的 Windows 打包流程，仍需满足 BOKi 的其他构建要求
+python "$sdk/scripts/nsh-setup.py" python scripts/package-desktop.py --out dist
+
+# 离线时单独提供对应构建机的官方原始压缩包，校验规则相同
+python "$sdk/scripts/nsh-setup.py" --archive .\nsh-setup-windows-x86_64.zip iscc /Odist app.iss
+```
+
+构建机支持 Windows x64、Linux x86_64 和 Apple Silicon macOS，建议使用 Python 3.12 以上。Intel Mac 的 SDK ZIP 也包含脚本，但上游未提供该主机的编译器。应用名称、版本、安装内容和签名由下游控制。
+
 ## 发布
 
 1. 改 `Cargo.toml` 的 `version`，合进 `main`。
-2. 在 `main` 上手动触发 `Release draft` 工作流。它给四个平台各打一个 zip，装着 `byok`、`byok-worker` 和许可证，再建一个带 `SHA256SUMS` 的草稿。设备只从自己所在的目录启动 `byok-worker`，两个程序要放在一起。
+2. 在 `main` 上手动触发 `Release draft` 工作流。它给四个平台各打一个 zip，装着 `byok`、`byok-worker`、许可证和下游打包脚本，再建一个带 `SHA256SUMS` 的草稿。设备只从自己所在的目录启动 `byok-worker`，两个程序要放在一起。
 3. 核对草稿，写好说明再公开。公开时才建标签。
 
 程序没有签名。内置 Pi 用的 `pi-runtime` 不在 zip 里，要从[它的发布页](https://github.com/aimpact-inc/pi-runtime/releases)下载 [manifest.json](crates/byok-worker/src/pi/manifest.json) 固定的那个版本。
