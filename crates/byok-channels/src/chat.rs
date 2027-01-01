@@ -7,7 +7,13 @@ use byok_kernel::TenantId;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fmt, io, path::Path, process::Stdio, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt, io,
+    path::Path,
+    process::Stdio,
+    sync::{Arc, OnceLock},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -215,7 +221,10 @@ struct Message {
     text: String,
 }
 
+type MenuReceipt = Arc<OnceLock<tokio::time::Instant>>;
+
 struct Delivery {
+    menu: Option<MenuReceipt>,
     data: Value,
     result: oneshot::Sender<Value>,
 }
@@ -252,8 +261,15 @@ impl Links {
                 Some(id)
             }
         };
-        link.deliver(words, address, chat, reply, words.content(out.content))
-            .await
+        link.deliver(
+            words,
+            address,
+            chat,
+            reply,
+            words.content(out.content),
+            None,
+        )
+        .await
     }
 }
 
@@ -265,9 +281,11 @@ impl Link {
         chat: Room,
         reply: Option<String>,
         text: String,
+        mut menu: Option<MenuReceipt>,
     ) -> Sent {
         let mut first = None;
-        for part in split(&text, self.max) {
+        let mut parts = split(&text, self.max).into_iter().peekable();
+        while let Some(part) = parts.next() {
             let mut data = json!({"chat":chat,"text":part});
             if first.is_none()
                 && let Some(id) = &reply
@@ -278,7 +296,21 @@ impl Link {
             let unknown = || Sent::Unknown {
                 why: "chat delivery not confirmed".into(),
             };
-            if self.send.send(Delivery { data, result }).await.is_err() {
+            let receipt = if parts.peek().is_none() {
+                menu.take()
+            } else {
+                None
+            };
+            if self
+                .send
+                .send(Delivery {
+                    data,
+                    result,
+                    menu: receipt,
+                })
+                .await
+                .is_err()
+            {
                 return unknown();
             }
             let Ok(answer) = rx.await else {
@@ -319,7 +351,7 @@ struct Menu {
     user: String,
     address: String,
     ids: Vec<String>,
-    expires: tokio::time::Instant,
+    delivered: MenuReceipt,
 }
 
 struct Registration {
@@ -386,12 +418,15 @@ impl Registration {
             self.recent.pop_front();
         }
         self.recent.push_back(message.clone());
-        let menu = self.menu.take();
-        let target = menu
+        let target = self
+            .menu
+            .as_ref()
             .filter(|m| {
                 m.user == from.user
                     && m.address == from.address
-                    && m.expires > tokio::time::Instant::now()
+                    && m.delivered
+                        .get()
+                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(600))
             })
             .and_then(|m| {
                 let n = argument.parse::<usize>().ok()?.checked_sub(1)?;
@@ -404,6 +439,7 @@ impl Registration {
         }))
         .await
         .ok()?;
+        let mut receipt = None;
         let text = match response.await {
             Err(_) => "切换失败，请检查连接后再试。".to_owned(),
             Ok((current, bots)) => {
@@ -414,6 +450,7 @@ impl Registration {
                 {
                     format!("已切换到 {}。", name(label))
                 } else if bots.is_empty() {
+                    self.menu = None;
                     "暂无可用 Bot，请先在桌面创建。".to_owned()
                 } else {
                     let mut lines = Vec::new();
@@ -426,11 +463,15 @@ impl Registration {
                         lines.push(format!("{}. {}{main}{selected}", i + 1, name(label)));
                     }
                     lines.push("发送 /switch 编号 切换，例如 /switch 1".to_owned());
+                    // Until the last part arrives, neither the old nor the replacement
+                    // numbers are safe. A switch confirmation does not replace a menu.
+                    let delivered = MenuReceipt::default();
+                    receipt = Some(delivered.clone());
                     self.menu = Some(Menu {
                         user: from.user,
                         address: from.address.clone(),
                         ids: bots.into_iter().map(|(id, _)| id).collect(),
-                        expires: tokio::time::Instant::now() + std::time::Duration::from_secs(600),
+                        delivered,
                     });
                     lines.join("\n")
                 }
@@ -442,7 +483,14 @@ impl Registration {
         let channels = self.channels.clone();
         tokio::spawn(async move {
             let _ = link
-                .deliver(&*channels.words, &from.address, room, Some(message), text)
+                .deliver(
+                    &*channels.words,
+                    &from.address,
+                    room,
+                    Some(message),
+                    text,
+                    receipt,
+                )
                 .await;
         });
         Some(())
@@ -556,7 +604,7 @@ impl Channels {
         let task = tokio::spawn(async move {
             let mut registration: Option<Registration> = None;
             let pump = async {
-                let mut pending: Option<oneshot::Sender<Value>> = None;
+                let mut pending: Option<Delivery> = None;
                 loop {
                     let next = tokio::select! {
                         Some(command) = commands.recv() => Input::Command(command),
@@ -565,12 +613,13 @@ impl Channels {
                     };
                     let command = match next {
                         Input::Command(command) => command,
-                        Input::Delivery(delivery) => {
+                        Input::Delivery(mut delivery) => {
                             if delivery.result.is_closed() {
                                 continue;
                             }
-                            pending = Some(delivery.result);
-                            json!({"kind":"send","data":delivery.data})
+                            let data = delivery.data.take();
+                            pending = Some(delivery);
+                            json!({"kind":"send","data":data})
                         }
                         Input::Frame(line) => {
                             let Ok(Some(line)) = line else { break };
@@ -579,8 +628,17 @@ impl Channels {
                             };
                             match frame["kind"].as_str() {
                                 Some("sent") => {
-                                    let Some(result) = pending.take() else { break };
-                                    let _ = result.send(frame["data"].take());
+                                    let Some(delivery) = pending.take() else {
+                                        break;
+                                    };
+                                    let data = frame["data"].take();
+                                    if let Some(menu) = delivery.menu
+                                        && data["kind"] == "sent"
+                                        && data["platformId"].is_string()
+                                    {
+                                        let _ = menu.set(tokio::time::Instant::now());
+                                    }
+                                    let _ = delivery.result.send(data);
                                 }
                                 Some("message") => {
                                     let Some(link) = &mut registration else { break };
