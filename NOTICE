@@ -1,6 +1,7 @@
 byok-rust
 
-Licensed under Apache-2.0, see LICENSE.
+First-party software is licensed under AGPL-3.0-only. See LICENSE.
+Wire specification text is available under CC BY 4.0 as described in README.md.
 
 The tools of the built-in agent (crates/byok-worker/src/tools.rs and
 crates/byok-worker/src/tools) are ported from Pi: the package

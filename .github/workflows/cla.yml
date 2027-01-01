@@ -1,0 +1,56 @@
+name: Contributor agreement
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  pull-requests: read
+  issues: read
+
+jobs:
+  cla:
+    name: CLA
+    runs-on: ubuntu-latest
+    steps:
+      # Use only event metadata and read-only API calls. Never check out PR code.
+      - name: Verify signed comments for this revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+          pr = event["pull_request"]
+          repo = event["repository"]["full_name"]
+          number = pr["number"]
+          sha = pr["head"]["sha"]
+          statement = f"I have read and agree to the aimpact-inc CLA v1.0 for this pull request at {sha}."
+          print(f"Agreement: https://github.com/{repo}/blob/{pr['base']['sha']}/CLA.md")
+          print(statement)
+
+          def pages(path):
+              data = subprocess.check_output(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/{path}?per_page=100"])
+              return [row for page in json.loads(data) for row in page]
+
+          commits = pages(f"pulls/{number}/commits")
+          if len(commits) != pr["commits"] or not commits or commits[-1]["sha"] != sha:
+              sys.exit("Cannot verify the full PR revision. Check the head and split oversized PRs.")
+          people = [pr["user"], *(c["author"] for c in commits)]
+          if None in people:
+              sys.exit("Unlinked commit author. Link the author email to a GitHub account.")
+          required = {p["id"]: p["login"] for p in people if p["id"] != 215803476}  # Ancienttwo
+          if required:
+              for c in pages(f"issues/{number}/comments"):
+                  user = c["user"]["id"]
+                  lines = c["body"].strip().splitlines()
+                  if user not in required or c["created_at"] != c["updated_at"] or not lines or lines[0] != statement:
+                      continue
+                  if len(lines) == 2 and lines[1].startswith("On behalf of: ") and lines[1][14:].strip():
+                      print("Corporate authority requires maintainer verification.")
+                  elif len(lines) != 1:
+                      continue
+                  print(required.pop(user), user, c["created_at"], c["html_url"])
+          if required:
+              sys.exit("Missing signed CLA comments from " + ", ".join(required.values()) + ". See CONTRIBUTING.md.")
+          PY

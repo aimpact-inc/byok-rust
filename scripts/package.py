@@ -18,7 +18,7 @@ TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin",
 # The device starts the worker that lies beside it, so they come in one archive.
 PROGRAMS = ("byok", "byok-worker")
 NSH_SETUP = "scripts/nsh-setup.py"
-PROJECT = ("LICENSE", "NOTICE", "LICENSES/pi-MIT.txt", NSH_SETUP)
+PROJECT = ("LICENSE", "NOTICE", "LICENSES/pi-MIT.txt", "LICENSES/alma-MIT.txt", NSH_SETUP)
 NOTICES = "THIRD-PARTY-NOTICES.txt"
 
 
