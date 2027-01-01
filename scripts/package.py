@@ -7,17 +7,14 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-WINDOWS = "x86_64-pc-windows-msvc"
 TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin",
-           WINDOWS, "x86_64-unknown-linux-gnu")
+           "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
 # The device starts the worker that lies beside it, so they come in one archive.
 PROGRAMS = ("byok", "byok-worker")
 PROJECT = ("LICENSE", "NOTICE", "LICENSES/pi-MIT.txt")
@@ -96,42 +93,7 @@ def third_party(packages):
     return "\n".join(text).encode()
 
 
-def installer_name():
-    return Path(archive_name(WINDOWS)).stem + "-setup.exe"
-
-
-def build_installer(payload, out, check_installer):
-    compiler = Path(os.environ["NSH_SETUP_DIR"]).resolve()
-    notices = payload / "LICENSES" / "nsh-setup"
-    notices.mkdir()
-    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "LICENSES-CRATES.txt"):
-        shutil.copyfile(compiler / name, notices / name)
-    shutil.copyfile(ROOT / "scripts/byok.iss", payload.parent / "byok.iss")
-    setup = payload.parent / installer_name()
-    subprocess.run([compiler / "ISCC.exe", f"/DAppVersion={version()}", "/O.",
-                    f"/F{setup.stem}", "byok.iss"], cwd=payload.parent, check=True)
-    if check_installer:
-        test_installer(setup, payload)
-    shutil.copyfile(setup, out / setup.name)
-
-
-def test_installer(setup, payload):
-    installed = payload.parent / "installed"
-    flags = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
-    subprocess.run([setup, *flags, f"/DIR={installed}"], check=True, timeout=180)
-    try:
-        for path in payload.rglob("*"):
-            if path.is_file():
-                dest = installed / path.relative_to(payload)
-                require(dest.read_bytes() == path.read_bytes(), f"installer changed {dest.name}")
-        check_programs(installed, WINDOWS)
-    finally:
-        subprocess.run([installed / "unins000.exe", *flags], check=True, timeout=120)
-    require(all(not (installed / file_name(p, WINDOWS)).exists() for p in PROGRAMS),
-            "uninstaller left programs behind")
-
-
-def build(out, target, check_installer):
+def build(out, target):
     commit = clean_commit()
     packages = {p["id"]: p for p in metadata("--filter-platform", target)}
     lines = run("cargo", "build", "--release", "--locked", "--target", target, "--package", "byok-cli",
@@ -159,31 +121,26 @@ def build(out, target, check_installer):
     # What the archive holds, and not what cargo left in its own directory.
     with tempfile.TemporaryDirectory() as unpacked:
         with zipfile.ZipFile(path) as archive:
-            payload = Path(unpacked) / "payload"
-            archive.extractall(payload)
+            archive.extractall(unpacked)
         for name in executable:
-            (payload / name).chmod(0o755)
-        check_programs(payload, target)
-        if target == WINDOWS:
-            build_installer(payload, out, check_installer)
+            (Path(unpacked) / name).chmod(0o755)
+        check_programs(Path(unpacked), target)
     require(clean_commit() == commit, "the source changed")
     print(f"{path.name}: {commit}, {len(used)} packages, {path.stat().st_size} bytes")
 
 
 def assemble(out):
     expected = {archive_name(target): target for target in TARGETS}
-    installer = installer_name()
-    found = {path.name for path in out.iterdir() if path.name != "SHA256SUMS"}
-    require(found == set(expected) | {installer}, f"found {sorted(found)}")
-    require(is_for((out / installer).read_bytes(), WINDOWS), "invalid Windows installer")
+    found = {path.name for path in out.glob("*.zip")}
+    require(found == set(expected), f"found {sorted(found)}")
+    sums = ""
     for name, target in sorted(expected.items()):
         with zipfile.ZipFile(out / name) as archive:
             names = {*PROJECT, NOTICES, *(file_name(program, target) for program in PROGRAMS)}
             require(archive.testzip() is None and set(archive.namelist()) == names, f"{name} is broken")
             for program in PROGRAMS:
                 require(is_for(archive.read(file_name(program, target)), target), f"{name} is mislabeled")
-    sums = "".join(f"{hashlib.sha256((out / name).read_bytes()).hexdigest()}  {name}\n"
-                   for name in sorted(found))
+        sums += f"{hashlib.sha256((out / name).read_bytes()).hexdigest()}  {name}\n"
     (out / "SHA256SUMS").write_bytes(sums.encode())
     print(sums, end="")
 
@@ -193,15 +150,11 @@ def main():
     parser.add_argument("command", choices=("build", "assemble"))
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--check-installer", action="store_true",
-                        help="install and uninstall byok on a clean Windows runner")
     options = parser.parse_args()
-    if options.check_installer and options.target != WINDOWS:
-        parser.error("--check-installer requires the Windows target")
     if bool(options.target) != (options.command == "build"):
         parser.error("build needs --target, and assemble takes none")
     if options.command == "build":
-        build(options.out.resolve(), options.target, options.check_installer)
+        build(options.out.resolve(), options.target)
     else:
         assemble(options.out.resolve())
 
