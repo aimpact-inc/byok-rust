@@ -166,9 +166,22 @@ pub(crate) fn detect_installed() -> Vec<DetectedAgent> {
     found
 }
 
+const PROFILES: [&Profile; 3] = [&DEEPSEEK, &HERMES, &OMP];
+
+pub(super) fn maintenance(id: &str) -> Option<crate::maintenance::Target> {
+    PROFILES
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| crate::maintenance::Target {
+            runtime: p.agent.id(),
+            line: None,
+            oldest: None,
+        })
+}
+
 /// Generic ACP drivers ordered after `cli` and built-in `pi` drivers.
 pub(crate) fn drivers() -> Vec<Driver> {
-    [&DEEPSEEK, &HERMES, &OMP]
+    PROFILES
         .into_iter()
         .map(|profile| Driver {
             descriptor: profile.descriptor(),

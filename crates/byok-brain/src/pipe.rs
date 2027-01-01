@@ -30,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 /// The release and private event protocol must match, even between unreleased builds.
-pub const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/brain-1");
+pub const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/brain-2");
 
 /// The longest frame without its length.
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -65,6 +65,38 @@ impl Hello {
             Err(PipeError::Build(self.build.clone()))
         }
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BrainAction {
+    /// Probe and consult the vendor, without running an installer.
+    Check,
+    /// Install a missing CLI. Never upgrade an existing one.
+    Install,
+    /// Run the native updater of an existing CLI.
+    Update,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum BrainStatus {
+    Installable,
+    Installed {
+        version: String,
+        /// Only populated when the vendor provides a successful update check.
+        latest: Option<String>,
+        /// None when the vendor cannot check for updates.
+        update_available: Option<bool>,
+        can_update: bool,
+    },
+    Unsupported {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -112,6 +144,10 @@ pub enum ToWorker {
     /// Ask the worker to scan installed coding-agent CLIs in its environment without starting them,
     /// and exit.
     DetectAgents,
+    MaintainBrain {
+        brain: Executor,
+        action: BrainAction,
+    },
     Key(#[serde(with = "key")] ProviderKey),
     SearchKeys(#[serde(with = "search_keys")] SearchKeys),
     Call {
@@ -148,6 +184,7 @@ pub enum ToDevice {
     Prepared(PreparedOutput),
     /// The answer to [`ToWorker::DetectAgents`], and the last frame then.
     DetectedAgents(Vec<DetectedAgent>),
+    BrainStatus(BrainStatus),
     Opened(SessionRef),
     Refused(OpenError),
     Event(Event),

@@ -10,6 +10,7 @@
 mod acp;
 mod cli;
 mod gate;
+mod maintenance;
 mod pi;
 mod redact;
 mod search;
@@ -195,6 +196,11 @@ async fn session(
         None => return Ok(()),
         Some(ToWorker::Launch(launch)) => (*launch, false),
         Some(ToWorker::Probe(launch)) => (*launch, true),
+        Some(ToWorker::MaintainBrain { brain, action }) => {
+            let redactor = Redactor::new(None, &[]);
+            let query = maintenance::run(&drivers, &brain, action);
+            return answer(out, frames, query, ToDevice::BrainStatus, &redactor).await;
+        }
         Some(ToWorker::DetectAgents) => {
             send(out, ToDevice::DetectedAgents(acp::detect_installed())).await;
             return Ok(());
@@ -422,6 +428,7 @@ async fn session(
                 ToWorker::Launch(_)
                 | ToWorker::Probe(_)
                 | ToWorker::DetectAgents
+                | ToWorker::MaintainBrain { .. }
                 | ToWorker::ListProviders { .. }
                 | ToWorker::ListModels { .. }
                 | ToWorker::AccountStatus { .. }

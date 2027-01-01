@@ -20,6 +20,20 @@ byok SDK 的 Rust 版：产品把任务派给用户设备上的 coding agent，a
 
 每个 crate 归谁管什么、能依赖谁，写在 [architecture.toml](architecture.toml)，`status` 说明它是否已经存在。做到哪一步看 [issue](https://github.com/aimpact-inc/byok-rust/issues)，细节看各 crate 的模块文档。
 
+## 本机 Brain 安装和更新
+
+把同一构建的 `byok` 和 `byok-worker` 放在一起，无需配对即可执行：
+
+```sh
+byok brain check opencode
+byok brain install opencode
+byok brain update opencode
+```
+
+桌面端可用 `byok_device::worker::Workers::maintain_brain` 查询单个 Brain。用户点安装时传 `BrainAction::Install`，点更新时传 `BrainAction::Update`。只在 `Installable` 时提供安装。已有 CLI 不重复安装。查新可能访问厂商网络，`update_available` 为空代表未知。只有 `can_update` 为真时才提供原生更新操作。
+
+安装使用当前 OAR 提供的官方安装渠道，版本由厂商在该渠道发布，安装后重新探测。支持的 Brain 有 `codex`、`claude`、`agy`、`grok`、`opencode`（v2）和 `dsh`（仅安装），实际可用性取决于平台和安装方式。内置 Pi、指定了 `program` 的 CLI 和没有 OAR 安装器的 Brain 需单独管理。
+
 ## 在 Linux 上
 
 设备的密钥默认放进系统密钥库，需要装 `libsecret-tools`。没有桌面的服务器要指定一个只有本人能读的文件，见[规格](docs/spec.md#设备的密钥放在哪里)。

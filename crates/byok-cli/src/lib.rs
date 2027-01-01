@@ -3,6 +3,7 @@
 //! No output holds a key, a pairing code or a token. A code never comes from the arguments, because
 //! every user of the machine can read those.
 
+mod brain;
 mod config;
 mod doctor;
 mod failure;
@@ -58,6 +59,9 @@ struct Place {
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Check, install or update a local Brain CLI through OAR
+    #[command(subcommand)]
+    Brain(brain::Action),
     /// Pairs this device with a Host. Asks for the pairing code, or reads it from the standard input
     Pair(pairing::Pair),
     /// Shows the pairing that this device has. Does not ask the Host
@@ -213,6 +217,7 @@ fn act(
             Err(failure.hint("Pair this device without it"))
         }
         Action::Pair(options) => pairing::pair(options, &config, &root, open_keys),
+        Action::Brain(action) => brain::act(action, &config),
         Action::Status => pairing::status(&root, &*open_keys()?),
         Action::Run(options) if options.as_service && given.root.is_none() => {
             Err(Failure::new(Exit::Usage, "--as-service needs --root"))

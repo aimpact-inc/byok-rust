@@ -1078,3 +1078,109 @@ for line in sys.stdin:
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_brain_maintenance_uses_the_supported_line_and_rechecks_the_cli() {
+    use byok_device::worker::{BrainAction, BrainStatus};
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_directory, stage) = stage();
+    // Workers strips OAR overrides. Pin inside the fixture so system application
+    // bundles outside HOME and PATH cannot satisfy the missing-CLI probe.
+    let wrapper = stage.path("worker");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+export OAR_DSH_BIN="$HOME/bin/dsh" OAR_OPENCODE_BIN="$HOME/bin/opencode"
+exec "$TEST_WORKER"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let workers = Workers::open(wrapper, &stage.path("records")).unwrap();
+    let mut env = stage.launch().env;
+    env.insert(
+        "TEST_WORKER".into(),
+        env!("CARGO_BIN_EXE_byok-worker").into(),
+    );
+    let bin = stage.path("bin");
+    fs::create_dir(&bin).unwrap();
+    env.insert("HOME".into(), stage.path("").into());
+    env.insert(
+        "PATH".into(),
+        format!("{}:/bin:/usr/bin", bin.display()).into(),
+    );
+    // Keep the real OAR installer and probes. Replace only the download in this private PATH.
+    let curl = bin.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+[ "$5" = https://opencode.ai/v2/install ] || exit 2
+cat > "$3" <<'INSTALL'
+#!/bin/sh
+echo 2.6.7 > "$HOME/version"
+cat > "$HOME/bin/opencode" <<'CLI'
+#!/bin/sh
+case "$1" in
+  --version) cat "$HOME/version" ;;
+  upgrade) echo 2.6.8 > "$HOME/version" ;;
+  *) echo 'opencode acp' ;;
+esac
+CLI
+chmod +x "$HOME/bin/opencode"
+INSTALL
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    let perform = |action| workers.maintain_brain("opencode", action, env.clone());
+    let check = perform(BrainAction::Check).await.unwrap();
+    assert!(matches!(check, BrainStatus::Installable), "{check:?}");
+    assert!(!bin.join("opencode").exists());
+    for (action, expected) in [
+        (BrainAction::Install, "2.6.7"),
+        (BrainAction::Update, "2.6.8"),
+        (BrainAction::Install, "2.6.8"),
+    ] {
+        let status = perform(action).await.unwrap();
+        assert!(
+            matches!(&status, BrainStatus::Installed {version, can_update:true, ..} if version == expected),
+            "{status:?}"
+        );
+    }
+    let npm = bin.join("npm");
+    fs::write(
+        &npm,
+        r#"#!/bin/sh
+case "$1" in
+  prefix) echo "$HOME" ;;
+  install)
+    cat > "$HOME/bin/dsh" <<'CLI'
+#!/bin/sh
+case "$1" in
+  --version) echo 0.4.0-rc.2 ;;
+  --help) echo 'DeepSeek Harness' ;;
+esac
+CLI
+    chmod +x "$HOME/bin/dsh" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o700)).unwrap();
+    let dsh = workers
+        .maintain_brain("dsh", BrainAction::Install, env.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&dsh, BrainStatus::Installed { version, can_update: false, .. } if version == "0.4.0-rc.2"),
+        "{dsh:?}"
+    );
+    assert!(
+        workers
+            .maintain_brain("cursor", BrainAction::Install, env)
+            .await
+            .is_err()
+    );
+}

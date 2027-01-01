@@ -6,7 +6,7 @@
 
 产品选择执行引擎时使用 Brain。设备通过 `byok_device::brains::Brains` 选择，worker 的 OAR、Pi 和 ACP 实现同一个 `byok_brain::Brain` 合约。设备仍按 Descriptor 做决定。Executor 表示认领者，Agent 表示工作身份，原生会话归设备。上游 OAR 函数、pi-runtime 的 RPC 和 Tokio 保持上游命名。
 
-设备和 worker 必须同时升级，私有握手使用 `/brain-1`。Host 和设备只说 wire v10。SDK 的 runtime 字段、类型和原因码改为 brain，例如 `usage.brain`、`brainUnavailable`、`brainLaunchMs`、`ruledBrain`、`brain_exited`。加密内容保持 v2。旧客户端、仍有 v9 消息的队列、存有旧字段的 Bot 数据不支持原地混用。发布前需协调 TS 和下游，排空旧任务并在隔离的新 store 验证，保留旧 store 供回退。禁止用双读来处理迁移。
+设备和 worker 必须同时升级，私有握手使用 `/brain-2`。Host 和设备只说 wire v10。SDK 的 runtime 字段、类型和原因码改为 brain，例如 `usage.brain`、`brainUnavailable`、`brainLaunchMs`、`ruledBrain`、`brain_exited`。加密内容保持 v2。旧客户端、仍有 v9 消息的队列、存有旧字段的 Bot 数据不支持原地混用。发布前需协调 TS 和下游，排空旧任务并在隔离的新 store 验证，保留旧 store 供回退。禁止用双读来处理迁移。
 
 v10 语料以 TypeScript 的 wire 包为准。Rust 端整份复制，使用同一提交的解码器生成预期输出，见[来源](../../crates/byok-wire/tests/golden/README.md)。两端的实际收发由[互通测试](../../interop/README.md)验证。
 
