@@ -166,6 +166,8 @@ test(
       await import("./adapters/src/channels/telegram/telegram.ts");
     const batch = Promise.withResolvers();
     const inbound = Promise.withResolvers();
+    const edits = [];
+    let document;
     let sent,
       polled = false,
       claim;
@@ -181,6 +183,14 @@ test(
           });
         if (url.endsWith("/sendMessage")) {
           sent = JSON.parse(options.body);
+          return ok({ message_id: 11 });
+        }
+        if (url.endsWith("/sendDocument")) {
+          document = options.body;
+          return ok({ message_id: 12 });
+        }
+        if (url.endsWith("/editMessageText")) {
+          edits.push(JSON.parse(options.body));
           return ok({ message_id: 11 });
         }
         if (!url.endsWith("/getUpdates")) throw Error();
@@ -245,8 +255,61 @@ test(
       assert.equal(String(sent.chat_id), "-42");
       assert.equal(Number(sent.message_thread_id), 3);
       assert.equal(sent.reply_parameters.message_id, 3);
+      const reply = { chat: message.chat, replyTo: message.id };
+      await connection.command({
+        kind: "send",
+        data: {
+          ...reply,
+          text: "report",
+          files: [{ name: "sample.txt", path: import.meta.filename }],
+        },
+      });
+      assert.equal(document.get("chat_id"), "-42");
+      assert.equal(document.get("message_thread_id"), "3");
+      assert.equal(document.get("document").name, "sample.txt");
+      await connection.command({
+        kind: "send",
+        data: { ...reply, initial: "working", text: "done" },
+      });
+      assert.equal(sent.text, "working");
+      assert.equal(Number(sent.message_thread_id), 3);
+      await connection.command({ kind: "edit", data: "almost" });
+      await connection.command({ kind: "edit", data: null });
+      assert.deepEqual(
+        edits.map((e) => [String(e.chat_id), e.message_id, e.text]),
+        [["-42", 11, "almost"], ["-42", 11, "done"]],
+      );
     } finally {
       await connection.close();
     }
   },
 );
+
+test("local answers deliver attachment bytes without a temporary path", async () => {
+  const { localChannel } = await import("./adapters/src/channels/local/local.ts");
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const root = await mkdtemp(join(tmpdir(), "local-answer-"));
+  const path = join(root, "sample.bin");
+  let answer;
+  const connection = session(localChannel(), (kind, data) => {
+    if (kind === "answer") answer = data;
+  });
+  try {
+    await writeFile(path, Buffer.from([0, 1, 2]));
+    await connection.command({ kind: "start", data: { agent: "test" } });
+    await connection.command({
+      kind: "send",
+      data: {
+        chat: { kind: "dm", platformId: "owner" },
+        text: "",
+        files: [{ name: "sample.bin", path }],
+      },
+    });
+    assert.deepEqual(answer.files, [{ name: "sample.bin", base64: "AAEC" }]);
+  } finally {
+    await connection.close();
+    await rm(root, { recursive: true });
+  }
+});

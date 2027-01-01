@@ -187,3 +187,177 @@ for await (const line of createInterface({input:process.stdin})) {
     assert_eq!(choice.target(), None);
     soon(denied.close()).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires Node 24"]
+async fn rich_delivery_stays_on_the_approved_room_and_never_replays_partial_output() {
+    use base16ct::lower::encode_string;
+    use byok_bot_collaboration::{
+        messaging::{Content, Outgoing, Platform, Sent, To, Token},
+        rules::Coalesce,
+    };
+    use byok_channels::{
+        Channels, Inbox, Refusal, Words,
+        chat::{App, Event, Media, Presentation},
+    };
+    use fake::{Plain, Product, soon};
+    use std::{path::PathBuf, sync::Arc};
+
+    struct Reports {
+        target: String,
+        updates: tokio::sync::watch::Receiver<String>,
+    }
+    impl Words for Reports {
+        fn content(&self, content: &Content) -> String {
+            Plain.content(content)
+        }
+        fn refused(&self, why: &Refusal) -> String {
+            Plain.refused(why)
+        }
+        fn presentation(&self, _: &byok_kernel::TenantId, delivery: &str) -> Presentation {
+            let media = match delivery {
+                "live" => Media::Live(self.updates.clone()),
+                "long" => return Presentation::Text,
+                "denied" => return Presentation::Denied,
+                _ => Media::File {
+                    name: if delivery == "path" {
+                        "../x"
+                    } else {
+                        "plot.png"
+                    }
+                    .into(),
+                    bytes: vec![7; if delivery == "big" { 5 } else { 4 }],
+                },
+            };
+            Presentation::Approved {
+                tenant: stage::tenant(),
+                delivery: delivery.into(),
+                platform: "telegram".into(),
+                target: self.target.clone(),
+                media,
+            }
+        }
+    }
+    let target = format!(
+        "chat/626f74/{}",
+        encode_string(br#"{"kind":"group","platformId":"room"}"#)
+    );
+    let (tx, updates) = tokio::sync::watch::channel("1".to_owned());
+    let channels = Arc::new(Channels::new(Arc::new(Reports {
+        target: target.clone(),
+        updates,
+    })));
+    let stage = stage::Stage::with(channels.clone(), world::NOW).await;
+    let (desk, _) = Product::new();
+    let inbox = Inbox {
+        messaging: stage.messaging(),
+        turns: stage.host(),
+        coalesce: Coalesce::new(10000, 8, 1024, 32768).unwrap(),
+        desk,
+        environment: Arc::new(stage.clock.clone()),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("adapter.mjs");
+    std::fs::write(
+        &script,
+        r#"
+import {createInterface} from "node:readline";
+import {readFileSync} from "node:fs";
+import assert from "node:assert/strict";
+import {pathToFileURL} from "node:url";
+const {session} = await import(pathToFileURL(process.cwd()+"/bridge/session.mjs"));
+const emit=(kind,data)=>console.log(JSON.stringify({kind,data}));
+const adapter={platform:"telegram",connect:async()=>({
+  bot:{id:"bot"},capabilities:()=>({maxTextLength:4,fileUpload:true,maxFileBytes:4}),
+  async send({chat,text,files}) {
+    assert.equal(chat.platformId,"room");
+    if (files) {
+      assert.equal(files[0].name,"plot.png");
+      assert.deepEqual([...readFileSync(files[0].path)],[7,7,7,7]);
+      emit("answer",files[0].path);
+      if (text==="part") return {kind:"failed",code:"rate_limited",textSent:{platformId:"x"}};
+      if (text==="drop") return {kind:"sent",platformId:"x",degraded:["files_dropped"]};
+    } else emit("answer",text);
+    return text==="end"?{kind:"failed",code:"rate_limited"}:{kind:"sent",platformId:"x"};
+  },
+  async startLive(chat,{initial,replyTo}) {
+    assert.equal(chat.platformId,"room"); assert.equal(replyTo,"m");
+    emit("answer",initial);
+    return { update:async text=>emit("answer",text),finish:async text=>{
+      emit("answer",text);return {kind:"sent",platformId:"final"};
+    }};
+  }
+})};
+const {command}=session(adapter,emit);
+await command({kind:"start",data:{saved:{platform:"telegram",ownerId:"owner"}}});
+for await(const line of createInterface({input:process.stdin})) await command(JSON.parse(line));
+"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let node = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    let mut chat = channels
+        .open(&node, &script, App::Telegram, stage::tenant(), inbox)
+        .unwrap();
+    assert!(matches!(soon(chat.next()).await, Some(Event::Guide(_))));
+    assert!(matches!(soon(chat.next()).await, Some(Event::Ready(_))));
+    assert!(matches!(soon(chat.next()).await, Some(Event::Owner(_))));
+    let send = |id: &'static str, text: &'static str, address: String| {
+        let channels = channels.clone();
+        async move {
+            channels
+                .send(Outgoing {
+                    tenant: &stage::tenant(),
+                    delivery: id,
+                    platform: "telegram",
+                    to: To::Reply {
+                        message: &format!("{address}/6d"),
+                        token: &Token(address),
+                    },
+                    content: &Content::Answer { text: text.into() },
+                })
+                .await
+        }
+    };
+    for id in ["denied", "big", "path", "other"] {
+        let room = if id == "other" {
+            target.replace("726f6f6d", "726f6f32")
+        } else {
+            target.clone()
+        };
+        assert!(matches!(
+            soon(send(id, "x", room)).await,
+            Sent::Refused { .. }
+        ));
+    }
+    for text in ["ok", "part", "drop"] {
+        let result = soon(send(text, text, target.clone())).await;
+        if text == "ok" {
+            assert!(matches!(result, Sent::Taken { .. }));
+        } else {
+            assert!(matches!(result, Sent::Unknown { .. }));
+        }
+        let Some(Event::Answer(path)) = soon(chat.next()).await else {
+            panic!()
+        };
+        assert!(!std::path::Path::new(path.as_str().unwrap()).exists());
+    }
+    assert!(matches!(
+        soon(send("long", "🙂🙂end", target.clone())).await,
+        Sent::Unknown { .. }
+    ));
+    for part in ["🙂🙂", "end"] {
+        assert!(matches!(soon(chat.next()).await,Some(Event::Answer(value)) if value==part));
+    }
+    let result = tokio::spawn(send("live", "done", target));
+    assert!(matches!(soon(chat.next()).await,Some(Event::Answer(value)) if value=="1"));
+    tx.send("2".into()).unwrap();
+    assert!(matches!(soon(chat.next()).await,Some(Event::Answer(value)) if value=="2"));
+    drop(tx);
+    assert!(matches!(soon(chat.next()).await,Some(Event::Answer(value)) if value=="done"));
+    assert!(matches!(soon(result).await.unwrap(), Sent::Taken { .. }));
+    soon(chat.close()).await.unwrap();
+}

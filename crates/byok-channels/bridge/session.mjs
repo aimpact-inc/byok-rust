@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { randomInt } from "node:crypto";
 export function session(adapter, emit) {
   const { platform } = adapter;
@@ -8,6 +9,7 @@ export function session(adapter, emit) {
     owner,
     grant,
     started = false;
+  let live;
   let pending = false;
   let ready = false;
   function announce() {
@@ -144,10 +146,34 @@ export function session(adapter, emit) {
         adapter.post(active.bot.id, { text: data, files: [] });
         return;
       case "send": {
+        if (data.initial !== undefined) {
+          const { initial, chat, replyTo, text } = data;
+          if (!replyTo || !initial || initial.length > active.capabilities().maxTextLength)
+            return emit("sent", { kind: "failed", code: "invalid_progress" });
+          const card = await active.startLive?.(chat, { initial, replyTo });
+          if (!card) return emit("sent", { kind: "failed", code: "unsupported" });
+          live = { card, text };
+          return emit("editing", null);
+        }
         const result = await active.send(data);
-        if (platform === "local") emit("answer", data);
-        emit("sent", result);
-        return;
+        if (platform === "local") {
+          if (data.files) {
+            const [{ name, path }] = data.files;
+            data.files = [{ name, base64: await readFile(path, "base64") }];
+          }
+          emit("answer", data);
+        }
+        return emit("sent", result);
+      }
+      case "edit": {
+        const { card, text } = live;
+        if (data !== null && data && data.length <= active.capabilities().maxTextLength) {
+          await card.update(data);
+          return emit("editing", null);
+        }
+        live = undefined;
+        const result = await card.finish(text);
+        return emit("sent", result.kind === "sent" ? result : { kind: "uncertain" });
       }
       default:
         throw Error();

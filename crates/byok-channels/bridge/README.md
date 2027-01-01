@@ -41,7 +41,14 @@ cargo test -p byok-channels --locked --test channels local_chat_round_trip -- --
 | IMessage | 仅 macOS 自聊。用 setup(None) 查询权限，用户主动选择后用 setup(Some(action)) 触发设置 |
 | Local | 已认证的应用内主人，无外部凭据 |
 
-这里只传文字。媒体、反应、流式卡片、历史补发和跨平台账号自动合并不在接口内。适配器报告的是平台能力，不代表 Rust 接口暴露了全部能力。原生 Telegram 和 Discord 私聊与子进程不可同时监听同一个机器人。
+原生 Telegram 和 Discord 私聊与子进程不可同时监听同一个机器人。接收端只交给 Host 文字，不下载外部附件。
+
+## 发送图片、文件和流式回复
+
+默认发送文字。产品在 `Words::presentation` 按租户与投递 ID 查询持久授权。只有 `Approved` 的租户、投递 ID、平台和完整目标地址与本次发送一致，才交给该连接。授权缺失或撤销时返回 `Denied`，重试时也要复核。群授权不能用私聊授权代替。审批只走 Host 的原卡片与主人身份校验，聊天文字不能批准操作。
+
+- `Media::File` 接收一个文件名和字节，大小上限取 8 MiB 和适配器声明值中较小者。仅在支持上传时暂存，首段带附件，回执后清理。Local 的 `Event::Answer` 包含 `files` 数组中的 `name` 和 `base64`。长文按平台 UTF-16 上限拆分。已送达部分文字或附件被丢弃时返回 `Unknown`，不整条重发。
+- `Media::Live` 只用于支持编辑的原消息回复。产品用 watch 发送进度，在 Host 的 15 秒发送期限内释放发送端，以本次投递的正文结束同一张卡。正文和首次进度各限一段，后续空白或超长更新会提前结束。平台不支持时拒发，不改发私聊。
 
 ## 私聊选择 Bot
 

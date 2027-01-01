@@ -22,6 +22,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
@@ -30,7 +31,6 @@ url.workspace = true
 [dev-dependencies]
 byok-store = { workspace = true, features = ["files", "testing"] }
 byok-wire = { path = "../byok-wire" }
-tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [lints]

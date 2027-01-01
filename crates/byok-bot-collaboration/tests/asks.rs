@@ -1209,6 +1209,11 @@ fn a_repeated_start_does_not_act_again() {
         let decision = world.decide(&step).unwrap();
         world = world.after(&step, decision);
     }
+    let click = Move::Decide(card.clone(), Verdict::Approve);
+    assert!(matches!(
+        world.decide(&click),
+        Ok(Decision::Unchanged(Reply::Done))
+    ));
     let offer = Offer::new(kind("1"), RUN_MS).unwrap();
     let ask = |receipt| {
         let step = OnCard::Start {

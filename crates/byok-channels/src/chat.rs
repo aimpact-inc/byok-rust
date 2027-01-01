@@ -223,7 +223,49 @@ struct Message {
 
 type MenuReceipt = Arc<OnceLock<tokio::time::Instant>>;
 
+/// A product decision for one outbox entry. Copy the full target from the approval,
+/// including the bot and room. Never construct a grant from chat or model text.
+pub enum Presentation {
+    Text,
+    Denied,
+    Approved {
+        tenant: TenantId,
+        delivery: String,
+        platform: String,
+        target: String,
+        media: Media,
+    },
+}
+
+pub enum Media {
+    /// One named attachment, never a path. The smaller of 8 MiB and the adapter limit applies.
+    File { name: String, bytes: Vec<u8> },
+    /// Current progress for a reply. Drop the sender to finish with the outbox answer.
+    /// Updates may coalesce and must finish within the Host send deadline.
+    Live(tokio::sync::watch::Receiver<String>),
+}
+
+impl fmt::Debug for Presentation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Presentation(..)")
+    }
+}
+impl fmt::Debug for Media {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Media(..)")
+    }
+}
+
+enum Extra {
+    Menu(Option<MenuReceipt>),
+    Media(Media),
+}
+
 struct Delivery {
+    file: Option<tempfile::TempDir>,
+    progress: Option<tokio::sync::watch::Receiver<String>>,
+    max: usize,
+
     menu: Option<MenuReceipt>,
     data: Value,
     result: oneshot::Sender<Value>,
@@ -233,12 +275,19 @@ type Key = (TenantId, String, String);
 struct Link {
     send: mpsc::Sender<Delivery>,
     max: usize,
+    file_limit: usize,
 }
 #[derive(Default)]
 pub(crate) struct Links(RwLock<BTreeMap<Key, Link>>);
 
 impl Links {
-    pub(crate) async fn send(&self, words: &dyn Words, out: Outgoing<'_>, address: &str) -> Sent {
+    pub(crate) async fn send(
+        &self,
+        words: &dyn Words,
+        out: Outgoing<'_>,
+        address: &str,
+        media: Option<Media>,
+    ) -> Sent {
         let missing = || refused(words, "not_connected", Refusal::NotConnected, None);
         let Some((bot, chat)) = destination(address) else {
             return missing();
@@ -267,10 +316,52 @@ impl Links {
             chat,
             reply,
             words.content(out.content),
-            None,
+            media.map_or(Extra::Menu(None), Extra::Media),
         )
         .await
     }
+}
+
+async fn stage_file(
+    name: String,
+    bytes: Vec<u8>,
+    limit: usize,
+) -> Result<(tempfile::TempDir, Value), &'static str> {
+    if limit == 0 {
+        return Err("unsupported");
+    }
+    if bytes.len() > limit {
+        return Err("too_large");
+    }
+    if bytes.is_empty()
+        || name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return Err("invalid_attachment");
+    }
+    let staged = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = builder.prefix("byok-upload-").tempdir()?;
+        let path = dir.path().join(format!("upload-{name}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        std::io::Write::write_all(&mut options.open(&path)?, &bytes)?;
+        Ok((dir, json!([{"name":name,"path":path}])))
+    })
+    .await;
+    let Ok(Ok((dir, files))) = staged else {
+        return Err("attachment_unavailable");
+    };
+
+    Ok((dir, files))
 }
 
 impl Link {
@@ -281,12 +372,48 @@ impl Link {
         chat: Room,
         reply: Option<String>,
         text: String,
-        mut menu: Option<MenuReceipt>,
+        extra: Extra,
     ) -> Sent {
+        let reject = |code: &str| refused(words, code, Refusal::Other(code.into()), None);
+        let mut file = None;
+        let mut upload = None;
+        let mut progress = None;
+        let mut menu = None;
+        match extra {
+            Extra::Menu(receipt) => menu = receipt,
+            Extra::Media(Media::File { name, bytes }) => {
+                let (dir, files) = match stage_file(name, bytes, self.file_limit).await {
+                    Ok(staged) => staged,
+                    Err(code) => return reject(code),
+                };
+                file = Some(dir);
+                upload = Some(files);
+            }
+            Extra::Media(Media::Live(rx)) => {
+                if reply.is_none() || text.encode_utf16().count() > self.max {
+                    return reject("invalid_live_reply");
+                }
+                progress = Some(rx);
+            }
+        }
         let mut first = None;
-        let mut parts = split(&text, self.max).into_iter().peekable();
+        let mut parts = split(&text, self.max);
+        if parts.is_empty() && file.is_some() {
+            parts.push("");
+        }
+        let mut parts = parts.into_iter().peekable();
         while let Some(part) = parts.next() {
             let mut data = json!({"chat":chat,"text":part});
+            if let Some(files) = upload.take() {
+                data["files"] = files;
+            }
+            if let Some(rx) = &mut progress {
+                let initial = rx.borrow_and_update();
+                if initial.is_empty() || initial.encode_utf16().count() > self.max {
+                    return reject("invalid_progress");
+                }
+                data["initial"] = json!(&*initial);
+            }
             if first.is_none()
                 && let Some(id) = &reply
             {
@@ -305,6 +432,9 @@ impl Link {
                 .send
                 .send(Delivery {
                     data,
+                    file: file.take(),
+                    progress: progress.take(),
+                    max: self.max,
                     result,
                     menu: receipt,
                 })
@@ -316,6 +446,13 @@ impl Link {
             let Ok(answer) = rx.await else {
                 return unknown();
             };
+            if !answer["textSent"].is_null()
+                || answer["degraded"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|item| item == "files_dropped"))
+            {
+                return unknown();
+            }
             match answer["kind"].as_str() {
                 Some("sent") => {
                     let Some(id) = answer["platformId"].as_str() else {
@@ -393,7 +530,20 @@ impl Registration {
         let std::collections::btree_map::Entry::Vacant(slot) = links.entry(key.clone()) else {
             return Err("already_connected");
         };
-        slot.insert(Link { send, max });
+        let caps = &data["capabilities"];
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let file_limit = if caps["fileUpload"] == true {
+            caps.get("maxFileBytes")
+                .map_or(LIMIT, |v| v.as_u64().unwrap_or(0))
+                .min(LIMIT)
+        } else {
+            0
+        };
+        slot.insert(Link {
+            send,
+            max,
+            file_limit: file_limit.try_into().unwrap_or(0),
+        });
         Ok(Self {
             menu: None,
             recent: Default::default(),
@@ -489,7 +639,7 @@ impl Registration {
                     room,
                     Some(message),
                     text,
-                    receipt,
+                    Extra::Menu(receipt),
                 )
                 .await;
         });
@@ -550,6 +700,7 @@ impl Registration {
 
 enum Input {
     Command(Value),
+    Edit(Option<String>),
     Delivery(Delivery),
     Frame(io::Result<Option<String>>),
 }
@@ -605,14 +756,31 @@ impl Channels {
             let mut registration: Option<Registration> = None;
             let pump = async {
                 let mut pending: Option<Delivery> = None;
+                let mut editing = false;
                 loop {
                     let next = tokio::select! {
+                        update = async {
+                            let item = pending.as_mut()?;
+                            let progress = item.progress.as_mut()?;
+                            tokio::select! {
+                                _ = item.result.closed() => None,
+                                changed = progress.changed() => {
+                                    changed.ok()?;
+                                    let update = progress.borrow_and_update();
+                                    (!update.is_empty() && update.encode_utf16().count() <= item.max).then(|| update.clone())
+                                }
+                            }
+                        }, if editing => Input::Edit(update),
                         Some(command) = commands.recv() => Input::Command(command),
                         Some(delivery) = deliveries.recv(), if pending.is_none() => Input::Delivery(delivery),
                         line = lines.next_line() => Input::Frame(line),
                     };
                     let command = match next {
                         Input::Command(command) => command,
+                        Input::Edit(update) => {
+                            editing = false;
+                            json!({"kind":"edit","data":update})
+                        }
                         Input::Delivery(mut delivery) => {
                             if delivery.result.is_closed() {
                                 continue;
@@ -627,7 +795,18 @@ impl Channels {
                                 break;
                             };
                             match frame["kind"].as_str() {
+                                Some("editing") => {
+                                    if editing
+                                        || pending
+                                            .as_ref()
+                                            .is_none_or(|item| item.progress.is_none())
+                                    {
+                                        break;
+                                    }
+                                    editing = true;
+                                }
                                 Some("sent") => {
+                                    editing = false;
                                     let Some(delivery) = pending.take() else {
                                         break;
                                     };
@@ -638,6 +817,7 @@ impl Channels {
                                     {
                                         let _ = menu.set(tokio::time::Instant::now());
                                     }
+                                    drop(delivery.file);
                                     let _ = delivery.result.send(data);
                                 }
                                 Some("message") => {
