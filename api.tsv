@@ -3599,6 +3599,7 @@ byok-device	byok_device::executions::Executions::request_mcp_approval	method	req
 byok-device	byok_device::executions::Executions::steer	method	steer	pub async fn byok_device::executions::Executions::steer(&self, &byok_kernel::ids::AttemptId, byok_device::executions::Steer) -> core::result::Result<(), byok_device::executions::Unacknowledged>	all	-
 byok-device	byok_device::executions::Executions::stop	method	stop	pub async fn byok_device::executions::Executions::stop(&self)	all	-
 byok-device	byok_device::executions::Executions::trouble	method	trouble	pub fn byok_device::executions::Executions::trouble(&self) -> tokio::sync::watch::Receiver<alloc::string::String>	all	-
+byok-device	byok_device::executions::Executions::worker_cleanup	method	worker_cleanup	pub fn byok_device::executions::Executions::worker_cleanup(&self, &byok_kernel::ids::AttemptId) -> tokio::sync::watch::Receiver<byok_device::executions::WorkerCleanup>	all	-
 byok-device	byok_device::executions::MESSAGE_REFUSED	constant	MESSAGE_REFUSED	pub const byok_device::executions::MESSAGE_REFUSED: &str	all	-
 byok-device	byok_device::executions::MOST_OUTPUT_BYTES	constant	MOST_OUTPUT_BYTES	pub const byok_device::executions::MOST_OUTPUT_BYTES: usize	all	-
 byok-device	byok_device::executions::MOST_USAGES	constant	MOST_USAGES	pub const byok_device::executions::MOST_USAGES: usize	all	-
@@ -3679,6 +3680,10 @@ byok-device	byok_device::executions::Work::prompt	field	prompt	pub byok_device::
 byok-device	byok_device::executions::Work::result	field	result	pub byok_device::executions::Work::result: core::option::Option<byok_wire::v10::result_schema::contract::ResultContract>	all	-
 byok-device	byok_device::executions::Work::time_limit	field	time_limit	pub byok_device::executions::Work::time_limit: core::option::Option<core::time::Duration>	all	-
 byok-device	byok_device::executions::Work::tools	field	tools	pub byok_device::executions::Work::tools: core::option::Option<byok_device::toolsets::TaskTools>	all	-
+byok-device	byok_device::executions::WorkerCleanup	enum	WorkerCleanup	pub enum byok_device::executions::WorkerCleanup	all	-
+byok-device	byok_device::executions::WorkerCleanup::Pending	variant	Pending	pub byok_device::executions::WorkerCleanup::Pending	all	-
+byok-device	byok_device::executions::WorkerCleanup::Reclaimed	variant	Reclaimed	pub byok_device::executions::WorkerCleanup::Reclaimed	all	-
+byok-device	byok_device::executions::WorkerCleanup::Unknown	variant	Unknown	pub byok_device::executions::WorkerCleanup::Unknown	all	-
 byok-device	byok_device::executions::Workspaces	trait	Workspaces	pub trait byok_device::executions::Workspaces: core::marker::Send + core::marker::Sync	all	-
 byok-device	byok_device::executions::Workspaces::admit	method	admit	pub fn byok_device::executions::Workspaces::admit<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 byok_kernel::device::Offer, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<byok_device::executions::Work, byok_device::executions::Declined>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait	all	-
 byok-device	byok_device::executions::Workspaces::expect_release	method	expect_release	pub fn byok_device::executions::Workspaces::expect_release(&self, &byok_kernel::ids::AttemptId, bool)	all	-

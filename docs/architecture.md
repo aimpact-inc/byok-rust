@@ -161,6 +161,8 @@ sequenceDiagram
 
 换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v10。
 
+同进程 Host 在收到结果时用 `Executions::worker_cleanup(&attempt)` 订阅这次尝试的回收进度。先读当前值，再等变化。撤销工具后是 `Pending`，停止证明被内核接受、工作区归还后才是 `Reclaimed`。需要重启、没有本机证据或旧记录已淘汰时显示 `Unknown`。只保留最近 8192 个已回收的尝试 ID，不保留进程、模型或会话内容。线程换了 attempt 就换订阅。会话引用仍在原结果里，下一次激活另开进程。远程 Host 不能从 wire v10 的完成消息推断回收。
+
 - 设备做不到的要求在 claim 之前用固定的 code 拒绝，都不可重试。`Assignment::plain` 写出 offer 的每个字段，wire 加字段时编译不过，要先有人决定怎么办。
 - wire v10 没有给输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
 - Host 用 `not_permitted` 拒绝终态时，claim 可能还没到。claim 和终态隔 2 秒再发，间隔逐次加倍，最多 8 次，之后等下次启动。
