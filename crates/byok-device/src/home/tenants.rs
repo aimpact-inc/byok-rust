@@ -1,6 +1,6 @@
 //! Whose homes lie in the device root. Those of every other tenant are set apart, and never removed.
 //!
-//! The homes of one tenant lie in the root itself, because runtimes find a session by the directory
+//! The homes of one tenant lie in the root itself, because brains find a session by the directory
 //! that it had. [`MARK`] names that tenant. The others lie in [`APART`], each in a directory with the
 //! name of its tenant.
 //!

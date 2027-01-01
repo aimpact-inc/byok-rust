@@ -1,11 +1,11 @@
-//! The work of an installation: what a run holds as an offer of wire v9, and back.
+//! The work of an installation: what a run holds as an offer of wire v10, and back.
 
 use super::Runs;
 use byok_kernel::run::{Home, Retry, Submission};
 use byok_kernel::{AgentId, AttemptId, InstallationId, RunId, TenantId};
 use byok_store::StoreError;
-use byok_wire::v9::offer::{HomeAccess, Offer};
-use byok_wire::v9::{Checked, MessageType, Payload, PayloadError};
+use byok_wire::v10::offer::{HomeAccess, Offer};
+use byok_wire::v10::{Checked, MessageType, Payload, PayloadError};
 
 /// Not every offer can be one of a reader.
 fn with_access(offer: Offer, access: Option<HomeAccess>) -> Result<Offer, PayloadError> {

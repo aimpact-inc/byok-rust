@@ -17,7 +17,7 @@ async-trait = "0.1"
 base16ct = { version = "1", features = ["alloc"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 byok-platform = { path = "crates/byok-platform" }
-byok-runtime = { path = "crates/byok-runtime" }
+byok-brain = { path = "crates/byok-brain" }
 byok-store = { path = "crates/byok-store" }
 deadpool-postgres = "0.15"
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }

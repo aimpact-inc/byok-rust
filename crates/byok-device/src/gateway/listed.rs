@@ -1,6 +1,6 @@
 use super::{Definition, Listed};
+use byok_brain::OpenError;
 use byok_kernel::Digest;
-use byok_runtime::OpenError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;

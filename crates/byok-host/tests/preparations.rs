@@ -6,7 +6,13 @@
 mod support;
 
 use async_trait::async_trait;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Found, Launch, OpenError, PrepareInput,
+    PreparedHistoryMessage, PreparedOutput, PreparedRole, Session, SessionRef, StillRunning,
+    TurnEnd, UserInput,
+};
 use byok_device::admission::TaskAdmission;
+use byok_device::brains::{Brains, Candidate};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::{Executions, Unacknowledged};
 use byok_device::home::DeviceRoot;
@@ -15,26 +21,20 @@ use byok_device::identity::{Identity, Secrets};
 use byok_device::mailbox::{Answer as MailAnswer, Connection, Halt, Incoming, Receiver};
 use byok_device::preparations::Preparations;
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_host::http::{AddressKey, App, Live, Settings, Usage};
 use byok_host::runs::{Follower, PreparationHostError, Runs};
 use byok_kernel::{AttemptId, Executor, InstallationId, TenantId};
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, PrepareInput,
-    PreparedHistoryMessage, PreparedOutput, PreparedRole, Runtime, Session, SessionRef,
-    StillRunning, TurnEnd, UserInput,
-};
 use byok_store::runs::{RowChange, RunStore};
 use byok_store::{
     FileBlobs, SqliteJournal, SqliteMailbox, SqliteProfileStore, SqliteStore, StoreError,
 };
-use byok_wire::v9::common::{ClientVersion, Uuid};
-use byok_wire::v9::http::{InputPreparationReadback, InputPreparationReadbackState};
-use byok_wire::v9::input_preparation::{InputPreparation, RuntimeIdentity};
-use byok_wire::v9::{Envelope, List, MessageType, Payload, date_time};
+use byok_wire::v10::common::{ClientVersion, Uuid};
+use byok_wire::v10::http::{InputPreparationReadback, InputPreparationReadbackState};
+use byok_wire::v10::input_preparation::{BrainIdentity, InputPreparation};
+use byok_wire::v10::{Envelope, List, MessageType, Payload, date_time};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -48,7 +48,7 @@ use support::{BLOBS, Contents, Host, PRODUCT, START, TestClock, submit_offer, te
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-const PREP_CAP: &str = "agent-input-preparation-v9";
+const PREP_CAP: &str = "agent-input-preparation-v10";
 const COMMIT_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BODY_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -127,7 +127,7 @@ fn sample_preparation(
         "requiredToolsets": [],
         "accountingPolicyRef": {
             "revision": "acct-1",
-            "ruledRuntime": format!("pi-runtime@0.1.2+{COMMIT_HEX}"),
+            "ruledBrain": format!("pi-runtime@0.1.2+{COMMIT_HEX}"),
             "ruledTarget": { "endpoint": base_url, "modelId": model_id },
             "ruledResidualKeys": []
         }
@@ -191,7 +191,7 @@ fn prepared_body(
                 "source": { "revision": "s1", "digest": "d1" },
                 "target": { "endpoint": base_url, "modelId": model_id },
                 "policyRevision": policy_revision,
-                "runtime": {
+                "brain": {
                     "name": "pi-runtime",
                     "version": "0.1.2",
                     "commit": COMMIT_HEX
@@ -199,7 +199,7 @@ fn prepared_body(
                 "requestDigest": digest,
                 "accountingPolicyRef": {
                     "revision": "acct-1",
-                    "ruledRuntime": format!("pi-runtime@0.1.2+{COMMIT_HEX}"),
+                    "ruledBrain": format!("pi-runtime@0.1.2+{COMMIT_HEX}"),
                     "ruledTarget": { "endpoint": base_url, "modelId": model_id },
                     "ruledResidualKeys": []
                 }
@@ -255,12 +255,12 @@ impl Follower for CountingFollower {
 
 fn hello_message(id: &str, device_id: &str, capabilities: &[&str]) -> Value {
     json!({
-        "v": 9,
+        "v": 10,
         "id": id,
         "ts": date_time(START),
         "type": "conn.hello",
         "payload": {
-            "protocolVersions": [9],
+            "protocolVersions": [10],
             "capabilities": capabilities,
             "deviceId": device_id,
             "productId": PRODUCT,
@@ -605,18 +605,18 @@ impl Secrets for MemorySecrets {
 }
 
 #[derive(Debug)]
-struct PreparingFakeRuntime {
+struct PreparingFakeBrain {
     descriptor: Descriptor,
-    seen_prepared: Arc<Mutex<Vec<byok_runtime::PreparedLaunch>>>,
+    seen_prepared: Arc<Mutex<Vec<byok_brain::PreparedLaunch>>>,
     seen_prompts: Arc<Mutex<Vec<String>>>,
 }
 
-impl PreparingFakeRuntime {
+impl PreparingFakeBrain {
     fn new(
-        seen_prepared: Arc<Mutex<Vec<byok_runtime::PreparedLaunch>>>,
+        seen_prepared: Arc<Mutex<Vec<byok_brain::PreparedLaunch>>>,
         seen_prompts: Arc<Mutex<Vec<String>>>,
     ) -> Self {
-        let mut descriptor = byok_runtime::testing::ScriptedRuntime::plain()
+        let mut descriptor = byok_brain::testing::ScriptedBrain::plain()
             .descriptor()
             .clone();
         descriptor.id = Executor::new("pi").unwrap();
@@ -697,7 +697,7 @@ impl Control for FakePreparedControl {
 }
 
 #[async_trait]
-impl Runtime for PreparingFakeRuntime {
+impl Brain for PreparingFakeBrain {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -717,9 +717,9 @@ impl Runtime for PreparingFakeRuntime {
             &input.prompt,
         );
         Ok(PreparedOutput {
-            runtime_name: "pi-runtime".into(),
-            runtime_version: "0.1.2".into(),
-            runtime_commit: COMMIT_HEX.into(),
+            brain_name: "pi-runtime".into(),
+            brain_version: "0.1.2".into(),
+            brain_commit: COMMIT_HEX.into(),
             body_sha256: sha256_hex(&bytes),
             body_bytes: bytes.len() as u64,
             tool_definitions_json: "[]".into(),
@@ -796,8 +796,8 @@ async fn start_prepared_device(
     let introduction = Introduction {
         capabilities: List::new(caps).unwrap(),
         client_version: Some(ClientVersion::new("1.2.3").unwrap()),
-        harnesses: byok_wire::v9::conn::Inventory::new(vec![]).unwrap(),
-        runtime_unavailable: None,
+        harnesses: byok_wire::v10::conn::Inventory::new(vec![]).unwrap(),
+        brain_unavailable: None,
         configured_toolsets: None,
     }
     .with_input_preparation()
@@ -806,7 +806,7 @@ async fn start_prepared_device(
     let mailbox = SqliteMailbox::open(&place.join(transport.mailbox_file())).unwrap();
     let (post, connection) = Connection::open(Arc::new(mailbox)).await.unwrap();
     let providers = Arc::new(Providers::open(&root, Box::<MemorySecrets>::default()).unwrap());
-    let runtimes = Runtimes::new(vec![candidate], providers);
+    let brains = Brains::new(vec![candidate], providers);
     let homes = root.recover().await;
     let journal = Arc::new(SqliteJournal::open(&place.join(transport.journal_file())).unwrap());
     let scratch = place.join("prep-scratch");
@@ -818,7 +818,7 @@ async fn start_prepared_device(
             device_id,
             journal.clone(),
             transport.preparation_receipts(),
-            runtimes.clone(),
+            brains.clone(),
             &homes,
             BTreeMap::new(),
             scratch,
@@ -838,7 +838,7 @@ async fn start_prepared_device(
         .with_preparations(preps.clone()),
     );
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         false,
         Arc::new(transport.blobs()),
@@ -911,7 +911,7 @@ async fn host_to_device_salesko_round_trip() {
     let seen_prepared = Arc::new(Mutex::new(Vec::new()));
     let seen_prompts = Arc::new(Mutex::new(Vec::new()));
     let candidate = Candidate {
-        runtime: Arc::new(PreparingFakeRuntime::new(
+        brain: Arc::new(PreparingFakeBrain::new(
             seen_prepared.clone(),
             seen_prompts.clone(),
         )),
@@ -920,7 +920,7 @@ async fn host_to_device_salesko_round_trip() {
     let (transport, running) =
         start_prepared_device(&identity, root, &place, device_id.clone(), candidate).await;
 
-    // Wait for `conn.hello` to record `agent-input-preparation-v9`.
+    // Wait for `conn.hello` to record `agent-input-preparation-v10`.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let req_id = uuid(200);
     let base_url = "http://127.0.0.1:9100/v1";
@@ -955,11 +955,11 @@ async fn host_to_device_salesko_round_trip() {
     };
     assert!(receipt.ready);
     assert_eq!(
-        receipt.binding.runtime,
-        RuntimeIdentity::Program(byok_wire::v9::input_preparation::ProgramRuntimeIdentity {
-            name: byok_wire::v9::common::OpaqueId::new("pi-runtime").unwrap(),
-            version: byok_wire::v9::common::OpaqueId::new("0.1.2").unwrap(),
-            commit: byok_wire::v9::input_preparation::GitCommit::new(COMMIT_HEX).unwrap(),
+        receipt.binding.brain,
+        BrainIdentity::Program(byok_wire::v10::input_preparation::ProgramBrainIdentity {
+            name: byok_wire::v10::common::OpaqueId::new("pi-runtime").unwrap(),
+            version: byok_wire::v10::common::OpaqueId::new("0.1.2").unwrap(),
+            commit: byok_wire::v10::input_preparation::GitCommit::new(COMMIT_HEX).unwrap(),
         })
     );
     let artifact = receipt.artifact.as_ref().unwrap();

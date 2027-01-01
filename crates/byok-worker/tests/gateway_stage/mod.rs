@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_brain::ToolCall;
 use byok_device::gateway::{Definition, Grant, GrantHolder, Listed, Permission, Tools};
-use byok_runtime::ToolCall;
 use serde_json::json;
 use serde_json::value::to_raw_value;
 use std::sync::Mutex;

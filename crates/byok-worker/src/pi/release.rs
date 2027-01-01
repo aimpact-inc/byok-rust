@@ -5,7 +5,7 @@
 
 use super::unavailable;
 use base16ct::lower::encode_string as hex;
-use byok_runtime::{OpenError, SessionRef, UnavailableCause};
+use byok_brain::{OpenError, SessionRef, UnavailableCause};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};

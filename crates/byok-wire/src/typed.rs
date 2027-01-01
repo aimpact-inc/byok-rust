@@ -1,11 +1,11 @@
-//! `serde` for the scalar types of `v9`, which read `Json` only, and for a public JWK.
+//! `serde` for the scalar types of `v10`, which read `Json` only, and for a public JWK.
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::v9::Positive;
-use crate::v9::common::{ContentHash, NonEmpty, UtcMilliseconds};
-use crate::v9::sealed::SealedKeyId;
+use crate::v10::Positive;
+use crate::v10::common::{ContentHash, NonEmpty, UtcMilliseconds};
+use crate::v10::sealed::SealedKeyId;
 
 pub(crate) trait Text: Sized {
     fn read(text: String) -> Option<Self>;

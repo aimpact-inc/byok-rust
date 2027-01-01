@@ -8,7 +8,7 @@ mod support;
 use byok_device::connection::files;
 use byok_device::identity::{Installation, StoredPairing};
 use byok_store::{Letter, Mailbox as _, SqliteMailbox};
-use byok_wire::v9::http::{DeviceId, TenantId};
+use byok_wire::v10::http::{DeviceId, TenantId};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;

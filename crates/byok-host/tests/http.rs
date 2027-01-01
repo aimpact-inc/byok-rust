@@ -40,12 +40,12 @@ fn complete(number: u8, task: &str) -> Value {
 
 fn hello(number: u8, device: &Device) -> Value {
     json!({
-        "v": 9,
+        "v": 10,
         "id": format!("00000000-0000-4000-8000-{number:012}"),
         "ts": "2027-01-15T08:00:00.000Z",
         "type": "conn.hello",
         "payload": {
-            "protocolVersions": [9],
+            "protocolVersions": [10],
             "capabilities": [],
             "deviceId": device.id,
             "productId": PRODUCT,
@@ -676,7 +676,7 @@ async fn a_decline_is_repeated_when_the_device_says_so() {
         ("absent", Value::Null, false),
     ] {
         host.offer("a", run, &device.id).await;
-        let mut payload = json!({ "reason": "no runtime", "code": "runtime_unavailable" });
+        let mut payload = json!({ "reason": "no brain", "code": "brain_unavailable" });
         payload["executor"] = Value::Null;
         if !retryable.is_null() {
             payload["retryable"] = retryable;
@@ -992,7 +992,7 @@ async fn one_source_has_few_attempts_in_a_minute() {
 #[test]
 fn ids_have_the_lengths_of_the_wire() {
     use byok_kernel::{AgentId, Digest, Executor, TenantId};
-    use byok_wire::v9::{common, http};
+    use byok_wire::v10::{common, http};
     macro_rules! same {
         ($kernel:ty, $wire:ty, $longest:expr) => {
             for (text, fits) in [($longest, true), (format!("{}a", $longest), false)] {
@@ -1018,7 +1018,7 @@ mod agent_messages {
         ServerConsumers,
     };
     use byok_store::{FileBlobs, SqliteStore, StoreError, runs::Due};
-    use byok_wire::v9::agent::{Disposition, ReasonCode};
+    use byok_wire::v10::agent::{Disposition, ReasonCode};
     use std::io::Write;
     use std::process::{Command, Stdio};
     use support::{attempt, offer_payload, submit_offer};

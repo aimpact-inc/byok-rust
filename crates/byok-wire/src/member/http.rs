@@ -12,9 +12,9 @@ use crate::base64url::Base64;
 use crate::canonical::canonical_json;
 use crate::object;
 use crate::typed::{positive, text};
-use crate::v9::Positive;
-use crate::v9::common::ContentHash;
-use crate::v9::sealed::SealedChainHead;
+use crate::v10::Positive;
+use crate::v10::common::ContentHash;
+use crate::v10::sealed::SealedChainHead;
 
 pub const MEMBER_KEY_PATH: &str = "/byok/e2ee/member-key";
 pub const CHAIN_PATH: &str = "/byok/e2ee/chain";

@@ -8,10 +8,10 @@ use byok_wire::sealed::{
     Binding, OpenError, Opened, Opener, PackageError, ScopeEpoch, ScopeKey, ScopeKeyPackage,
     SealedContent, Sealer,
 };
-use byok_wire::v9::Positive;
-use byok_wire::v9::common::NonEmpty;
-use byok_wire::v9::json::Object;
-use byok_wire::v9::sealed::{SealedCategory, SealedFields, TaskSealing};
+use byok_wire::v10::Positive;
+use byok_wire::v10::common::NonEmpty;
+use byok_wire::v10::json::Object;
+use byok_wire::v10::sealed::{SealedCategory, SealedFields, TaskSealing};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};

@@ -4,8 +4,14 @@
 mod support;
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Found, Launch, OpenError, Session, SessionRef,
+    StillRunning, UserInput,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{Download as _, Upload as _};
+use byok_device::brains::{Brains, Candidate};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::{Executions, Unacknowledged};
 use byok_device::home::{DeviceRoot, HomeError};
@@ -15,7 +21,6 @@ use byok_device::mailbox::{Answer as MailAnswer, Connection, Halt, Incoming, Rec
 use byok_device::providers::{
     Capabilities, KeyChange, Protocol, Provider, ProviderKey, ProviderProfileRef, Providers,
 };
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_host::http::{AddressKey, App, Failure, Live, Settings, Usage};
@@ -24,15 +29,10 @@ use byok_kernel::Executor;
 use byok_kernel::attempt::{Attempt, Outcome, Phase, Report, Settlement};
 use byok_platform::key_store::KeyStoreError;
 use byok_platform::process_tree::{OwnedTree, ProcessTrees, Root as TreeRoot};
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef,
-    StillRunning, UserInput,
-};
 use byok_store::{FileBlobs, SqliteJournal, SqliteMailbox, SqliteProfileStore, SqliteStore};
-use byok_wire::v9::common::{BlobRef, ClientVersion, ContentHash};
-use byok_wire::v9::http::SecretText;
-use byok_wire::v9::{Count, Envelope, List, MessageType};
+use byok_wire::v10::common::{BlobRef, ClientVersion, ContentHash};
+use byok_wire::v10::http::SecretText;
+use byok_wire::v10::{Count, Envelope, List, MessageType};
 use bytes::Bytes;
 use http::header;
 use http_body::{Body, Frame};
@@ -218,16 +218,16 @@ impl byok_host::http::Login for NoLogin {
     }
 }
 
-struct RecordingRuntime {
-    inner: ScriptedRuntime,
+struct RecordingBrain {
+    inner: ScriptedBrain,
     prompts: Arc<Mutex<Vec<String>>>,
     started: mpsc::UnboundedSender<String>,
     closed: Arc<AtomicBool>,
 }
 
-impl std::fmt::Debug for RecordingRuntime {
+impl std::fmt::Debug for RecordingBrain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RecordingRuntime").finish_non_exhaustive()
+        f.debug_struct("RecordingBrain").finish_non_exhaustive()
     }
 }
 
@@ -245,7 +245,7 @@ impl std::fmt::Debug for RecordingControl {
 }
 
 #[async_trait]
-impl Runtime for RecordingRuntime {
+impl Brain for RecordingBrain {
     fn descriptor(&self) -> &Descriptor {
         self.inner.descriptor()
     }
@@ -325,8 +325,8 @@ async fn start_device(
     let introduction = Introduction {
         capabilities: List::new(capabilities).unwrap(),
         client_version: Some(ClientVersion::new("1.2.3").unwrap()),
-        harnesses: byok_wire::v9::conn::Inventory::new(vec![]).unwrap(),
-        runtime_unavailable: None,
+        harnesses: byok_wire::v10::conn::Inventory::new(vec![]).unwrap(),
+        brain_unavailable: None,
         configured_toolsets: None,
     };
     let transport = HttpTransport::new(identity.clone(), introduction).unwrap();
@@ -340,9 +340,9 @@ async fn start_device(
         Some(Arc::new(transport.blobs())),
         profiles,
     ));
-    let runtimes = Runtimes::new(vec![candidate], providers);
+    let brains = Brains::new(vec![candidate], providers);
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         false,
         Arc::new(transport.blobs()),
@@ -592,7 +592,7 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
         ) -> Result<byok_host::runs::AgentMessageDecision, byok_store::StoreError> {
             assert_eq!(input.payload.body.as_str(), "first reply");
             Ok(byok_host::runs::AgentMessageDecision {
-                outcome: byok_wire::v9::agent::Disposition::Accepted,
+                outcome: byok_wire::v10::agent::Disposition::Accepted,
                 reason_code: None,
             })
         }
@@ -690,16 +690,16 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
     .await
     .expect("in-process long-poll future was not dropped promptly");
 
-    // Start the full device runtime over the in-process client.
+    // Start the full device brain over the in-process client.
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
     let closed = Arc::new(AtomicBool::new(false));
     let candidate = Candidate {
-        runtime: Arc::new(RecordingRuntime {
-            inner: ScriptedRuntime::new(Descriptor {
+        brain: Arc::new(RecordingBrain {
+            inner: ScriptedBrain::new(Descriptor {
                 id: Executor::new("pi").unwrap(),
                 mcp_servers: true,
-                ..ScriptedRuntime::plain().descriptor().clone()
+                ..ScriptedBrain::plain().descriptor().clone()
             }),
             prompts: prompts.clone(),
             started: started_tx,
@@ -879,16 +879,16 @@ async fn in_process_device_lifecycle_pair_renew_events_drop_blobs_execute_cancel
 
 // --- Real subprocess SIGKILL crash recovery (I7/I8/I9) and zero TCP socket assertion ---
 
-struct ChildRuntime {
+struct ChildBrain {
     descriptor: Descriptor,
     trees: Arc<ProcessTrees>,
     stage: PathBuf,
     starts: Arc<AtomicUsize>,
 }
 
-impl std::fmt::Debug for ChildRuntime {
+impl std::fmt::Debug for ChildBrain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChildRuntime").finish_non_exhaustive()
+        f.debug_struct("ChildBrain").finish_non_exhaustive()
     }
 }
 
@@ -896,7 +896,7 @@ struct ChildControl {
     _tree: Option<OwnedTree>,
     _stdout: std::process::ChildStdout,
     _stderr: std::process::ChildStderr,
-    events: mpsc::Sender<byok_runtime::Event>,
+    events: mpsc::Sender<byok_brain::Event>,
 }
 
 impl std::fmt::Debug for ChildControl {
@@ -906,7 +906,7 @@ impl std::fmt::Debug for ChildControl {
 }
 
 #[async_trait]
-impl Runtime for ChildRuntime {
+impl Brain for ChildBrain {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -922,7 +922,7 @@ impl Runtime for ChildRuntime {
         self.starts.fetch_add(1, SeqCst);
         let key = launch
             .provider_key
-            .expect("provider_key delivered to runtime (I9)");
+            .expect("provider_key delivered to brain (I9)");
         let trees = self.trees.clone();
         let stage = self.stage.clone();
         let exe = std::env::current_exe().unwrap();
@@ -1135,10 +1135,10 @@ fn actor_entry() {
                     id: Executor::new("pi").unwrap(),
                     provider: true,
                     provider_key: true,
-                    ..ScriptedRuntime::plain().descriptor().clone()
+                    ..ScriptedBrain::plain().descriptor().clone()
                 };
                 let candidate = Candidate {
-                    runtime: Arc::new(ChildRuntime {
+                    brain: Arc::new(ChildBrain {
                         descriptor,
                         trees,
                         stage: dir.clone(),
@@ -1288,10 +1288,10 @@ async fn in_process_sigkill_crash_recovery_and_zero_tcp_sockets() {
         id: Executor::new("pi").unwrap(),
         provider: true,
         provider_key: true,
-        ..ScriptedRuntime::plain().descriptor().clone()
+        ..ScriptedBrain::plain().descriptor().clone()
     };
     let candidate = Candidate {
-        runtime: Arc::new(ChildRuntime {
+        brain: Arc::new(ChildBrain {
             descriptor,
             trees: Arc::new(ProcessTrees::open(&dir.join("root").join("processes")).unwrap()),
             stage: dir.clone(),

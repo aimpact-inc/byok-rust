@@ -4,40 +4,42 @@
 //! to the device [`Journal`] before `PUT /byok/input-preparations/:requestId/completion` is sent,
 //! and pinning happens in the same SQLite transaction that records the offer's claim.
 
+use crate::brains::Brains;
 use crate::connection::Session;
 use crate::executions::{Declined, Refusal};
 use crate::gateway::{Gateway, Limits, Listed, Serving, listed};
 use crate::home::Homes;
 use crate::http::{Ask, Request};
 use crate::mailbox::Lost;
-use crate::runtimes::Runtimes;
 use crate::timestamp::parse_rfc3339_ms;
 use crate::toolsets::Toolsets;
 use async_trait::async_trait;
 use base16ct::lower::encode_string as hex;
+use byok_brain::{
+    CacheRetention as RuntimeCacheRetention, OpenError, PrepareInput, PreparedHistoryMessage,
+    PreparedLaunch, PreparedOutput, PreparedReasoning, PreparedRole, Protocol, Provider,
+};
 use byok_kernel::preparation::{
     ExpireDecision, HostReply, HostReplyDecision, PinDecision, PinExpectation, PreparationRefusal,
     PreparedArtifact, RecordDecision, StoredPreparationOutcome, can_prune, decide_expire,
     decide_host_reply, decide_pin, decide_record,
 };
 use byok_kernel::{AgentId, AttemptId, Digest};
-use byok_runtime::{
-    CacheRetention as RuntimeCacheRetention, OpenError, PrepareInput, PreparedHistoryMessage,
-    PreparedLaunch, PreparedOutput, PreparedReasoning, PreparedRole, Protocol, Provider,
-};
 use byok_store::{Journal, PreparationEntry, StoreError};
-use byok_wire::v9::common::{AgentRef, OpaqueId, Timestamp, Uuid};
-use byok_wire::v9::http::{Body as _, InputPreparationCompletionRequest, InputPreparationReadback};
-use byok_wire::v9::input_preparation::{
-    ArtifactSummary, CacheRetention, ContextDocument, GitCommit, HexDigest, InputPreparation,
-    ModelApi, ModelInput, PreparationProjection, PreparationReceipt, PreparationRejectionReason,
-    PreparationState, PreparedMemory, ProgramRuntimeIdentity, ProjectionKind, ReadinessReason,
-    RuntimeIdentity,
+use byok_wire::v10::common::{AgentRef, OpaqueId, Timestamp, Uuid};
+use byok_wire::v10::http::{
+    Body as _, InputPreparationCompletionRequest, InputPreparationReadback,
 };
-use byok_wire::v9::json::Number;
-use byok_wire::v9::lifecycle::DeclineCode;
-use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, PreparationBinding};
-use byok_wire::v9::{Checked, Count, Int, List, date_time};
+use byok_wire::v10::input_preparation::{
+    ArtifactSummary, BrainIdentity, CacheRetention, ContextDocument, GitCommit, HexDigest,
+    InputPreparation, ModelApi, ModelInput, PreparationProjection, PreparationReceipt,
+    PreparationRejectionReason, PreparationState, PreparedMemory, ProgramBrainIdentity,
+    ProjectionKind, ReadinessReason,
+};
+use byok_wire::v10::json::Number;
+use byok_wire::v10::lifecycle::DeclineCode;
+use byok_wire::v10::offer::{ExecutionTarget, HarnessSelection, PreparationBinding};
+use byok_wire::v10::{Checked, Count, Int, List, date_time};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
@@ -51,7 +53,7 @@ use tokio::sync::Mutex;
 use url::{Host, Url};
 
 /// Capability advertised in `conn.hello` when the device handles `agent.input.preparation`.
-pub const INPUT_PREPARATION_CAPABILITY: &str = "agent-input-preparation-v9";
+pub const INPUT_PREPARATION_CAPABILITY: &str = "agent-input-preparation-v10";
 /// Default device cap for how long an unpinned preparation artifact stays valid.
 pub const DEFAULT_ARTIFACT_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -135,7 +137,7 @@ pub struct Preparations {
     device_id: String,
     journal: Arc<dyn Journal>,
     receipts: Arc<dyn PreparationReceipts>,
-    runtimes: Runtimes,
+    brains: Brains,
     homes: Arc<Homes>,
     env: BTreeMap<OsString, OsString>,
     toolsets: Option<Toolsets>,
@@ -159,7 +161,7 @@ impl Preparations {
         device_id: String,
         journal: Arc<dyn Journal>,
         receipts: Arc<dyn PreparationReceipts>,
-        runtimes: Runtimes,
+        brains: Brains,
         homes: &Homes,
         env: BTreeMap<OsString, OsString>,
         scratch_root: PathBuf,
@@ -169,7 +171,7 @@ impl Preparations {
             device_id,
             journal,
             receipts,
-            runtimes,
+            brains,
             homes: Arc::new(homes.share()),
             env,
             toolsets: None,
@@ -268,7 +270,7 @@ impl Preparations {
             }
         };
 
-        let Some(candidate) = self.runtimes.preparer_for("pi").cloned() else {
+        let Some(candidate) = self.brains.preparer_for("pi").cloned() else {
             return self
                 .record_and_upload_rejection(
                     &push,
@@ -280,8 +282,7 @@ impl Preparations {
                 .await;
         };
 
-        if push.selection.options.reasoning_effort.is_some()
-            && !candidate.runtime.descriptor().effort
+        if push.selection.options.reasoning_effort.is_some() && !candidate.brain.descriptor().effort
         {
             return self
                 .record_and_upload_rejection(
@@ -382,7 +383,7 @@ impl Preparations {
             prompt: context.prompt.clone(),
             hide_built_in_tools: true,
         };
-        let prepared = candidate.runtime.prepare(input).await;
+        let prepared = candidate.brain.prepare(input).await;
         close_prepare_tools(servings, task_tools).await;
         let executable_sha256 = candidate
             .executable
@@ -393,13 +394,13 @@ impl Preparations {
         let output = match prepared {
             Ok(output) => output,
             Err(error) => {
-                // Only the runtime knows which temperatures its model takes.
+                // Only the brain knows which temperatures its model takes.
                 let reason = if provider.temperature.is_some()
                     && matches!(error, OpenError::Unsupported(_))
                 {
                     PreparationRejectionReason::UnsupportedInput
                 } else {
-                    PreparationRejectionReason::RuntimeIdentityUnavailable
+                    PreparationRejectionReason::BrainIdentityUnavailable
                 };
                 return self
                     .record_and_upload_rejection(&push, incoming_digest, deadline_at, now, reason)
@@ -407,7 +408,7 @@ impl Preparations {
             }
         };
 
-        // Ensure the runtime saw the exact tool set exposed by the device gateway.
+        // Ensure the brain saw the exact tool set exposed by the device gateway.
         let mut reported_names = output.tool_names.clone();
         reported_names.sort();
         if reported_names != tool_names {
@@ -594,7 +595,7 @@ impl Preparations {
         let agent_memory = "none".to_owned();
 
         // Check executable hash before pinning so a swapped binary fails closed with zero HTTP traffic.
-        let (runtime_name, runtime_version, runtime_commit) = match &entry.record.phase {
+        let (brain_name, brain_version, brain_commit) = match &entry.record.phase {
             byok_kernel::preparation::PreparationPhase::Answered {
                 outcome: StoredPreparationOutcome::Ready(art),
                 ..
@@ -604,16 +605,16 @@ impl Preparations {
                     let current_hash = executable.and_then(|path| sha256_file(path).ok());
                     if current_hash.as_deref() != Some(expected_hash) {
                         return Err(decline_code(
-                            DeclineCode::PreparationRuntimeIdentityMismatch,
-                            PreparationRefusal::RuntimeIdentityMismatch.to_string(),
+                            DeclineCode::PreparationBrainIdentityMismatch,
+                            PreparationRefusal::BrainIdentityMismatch.to_string(),
                             false,
                         ));
                     }
                 }
                 (
-                    art.runtime_name.clone(),
-                    art.runtime_version.clone(),
-                    art.runtime_commit.clone(),
+                    art.brain_name.clone(),
+                    art.brain_version.clone(),
+                    art.brain_commit.clone(),
                 )
             }
             byok_kernel::preparation::PreparationPhase::Answered { .. }
@@ -666,9 +667,9 @@ impl Preparations {
             binding_request_digest,
             artifact_digest,
             agent_memory,
-            runtime_name,
-            runtime_version,
-            runtime_commit,
+            brain_name,
+            brain_version,
+            brain_commit,
             model_endpoint: provider.base_url.clone(),
             model_id: provider.model.clone(),
             tool_names: current_tool_names.to_vec(),
@@ -711,7 +712,7 @@ impl Preparations {
 
     async fn open_prepare_tools(
         &self,
-        ids: &[byok_wire::v9::common::ToolsetId],
+        ids: &[byok_wire::v10::common::ToolsetId],
         attempt: &AttemptId,
         agent: &AgentRef,
         cwd: &Path,
@@ -914,7 +915,7 @@ struct ParsedContext {
 fn prepared_reasoning(
     push: &InputPreparation,
 ) -> Result<Option<PreparedReasoning>, PreparationRejectionReason> {
-    use byok_wire::v9::input_preparation::ThinkingLevel;
+    use byok_wire::v10::input_preparation::ThinkingLevel;
     let model = &push.selection.model;
     let Some(level) = push.selection.options.reasoning_effort else {
         return Ok(None);
@@ -1020,13 +1021,13 @@ fn provider_from_selection(
     let cache_retention = match options.cache_retention {
         CacheRetention::None => Some(RuntimeCacheRetention::Off),
         // The prepared wire always includes the default. Pi emits "short" for None;
-        // an explicit Short in a runtime profile instead requires a vendor cache hint.
+        // an explicit Short in a brain profile instead requires a vendor cache hint.
         CacheRetention::Short => None,
         CacheRetention::Long => Some(RuntimeCacheRetention::Long),
     };
     Ok(Provider {
         protocol,
-        // The model's provider is a logical binding ID, not a runtime preset.
+        // The model's provider is a logical binding ID, not a brain preset.
         vendor: None,
         plan: None,
         base_url,
@@ -1067,16 +1068,16 @@ fn build_prepared_completion(
     expires_at: u64,
 ) -> Result<(StoredPreparationOutcome, InputPreparationCompletionRequest), PreparationRejectionReason>
 {
-    let ruled_runtime = format!(
+    let ruled_brain = format!(
         "{}@{}+{}",
-        output.runtime_name, output.runtime_version, output.runtime_commit
+        output.brain_name, output.brain_version, output.brain_commit
     );
     let mut readiness_reasons = Vec::new();
     match &push.accounting_policy_ref {
         None => readiness_reasons.push(ReadinessReason::AccountingPolicyMissing),
         Some(policy) => {
-            if policy.ruled_runtime.as_str() != ruled_runtime {
-                readiness_reasons.push(ReadinessReason::RuntimeContractSuperseded);
+            if policy.ruled_brain.as_str() != ruled_brain {
+                readiness_reasons.push(ReadinessReason::BrainContractSuperseded);
             } else if policy.ruled_target.endpoint.as_str() != provider.base_url
                 || policy.ruled_target.model_id.as_str() != provider.model
             {
@@ -1090,23 +1091,23 @@ fn build_prepared_completion(
     let binding_request_digest = sha256_canonical(&serde_json::json!([
         incoming_digest.as_str(),
         scope_id,
-        ruled_runtime,
+        ruled_brain,
         push.policy_revision.as_str(),
     ]))?;
     let envelope_digest = sha256_canonical(&serde_json::json!([
         incoming_digest.as_str(),
         tool_manifest_digest.as_str(),
         session_id,
-        ruled_runtime,
+        ruled_brain,
         output.body_sha256,
     ]))?;
 
     let device_id = opaque(device_id)?;
-    let runtime = RuntimeIdentity::Program(ProgramRuntimeIdentity {
-        name: opaque(&output.runtime_name)?,
-        version: opaque(&output.runtime_version)?,
-        commit: GitCommit::new(&output.runtime_commit)
-            .map_err(|_| PreparationRejectionReason::RuntimeIdentityUnavailable)?,
+    let brain = BrainIdentity::Program(ProgramBrainIdentity {
+        name: opaque(&output.brain_name)?,
+        version: opaque(&output.brain_version)?,
+        commit: GitCommit::new(&output.brain_commit)
+            .map_err(|_| PreparationRejectionReason::BrainIdentityUnavailable)?,
     });
     let wire_tool_names: Vec<OpaqueId> = tool_names
         .iter()
@@ -1137,7 +1138,7 @@ fn build_prepared_completion(
     let receipt = PreparationReceipt {
         reference: opaque(reference)?,
         state: PreparationState::Prepared,
-        binding: byok_wire::v9::input_preparation::ReceiptBinding {
+        binding: byok_wire::v10::input_preparation::ReceiptBinding {
             terminal_projection: None,
             agent_memory: push.agent_memory,
             scope_id: opaque(scope_id)?,
@@ -1146,12 +1147,12 @@ fn build_prepared_completion(
             profile_id: push.profile_id.clone(),
             profile_revision: opaque(push.agent_ref.profile_revision.as_str())?,
             source: push.source.clone(),
-            target: byok_wire::v9::input_preparation::CounterTarget {
+            target: byok_wire::v10::input_preparation::CounterTarget {
                 endpoint: push.selection.model.base_url.clone(),
                 model_id: push.selection.model.id.clone(),
             },
             policy_revision: push.policy_revision.clone(),
-            runtime,
+            brain,
             request_digest: opaque(binding_request_digest.as_str())?,
             accounting_policy_ref: push.accounting_policy_ref.clone(),
         },
@@ -1184,9 +1185,9 @@ fn build_prepared_completion(
             binding_request_digest,
             artifact_digest: envelope_digest,
             agent_memory: "none".to_owned(),
-            runtime_name: output.runtime_name.clone(),
-            runtime_version: output.runtime_version.clone(),
-            runtime_commit: output.runtime_commit.clone(),
+            brain_name: output.brain_name.clone(),
+            brain_version: output.brain_version.clone(),
+            brain_commit: output.brain_commit.clone(),
             model_endpoint: provider.base_url.clone(),
             model_id: provider.model.clone(),
             tool_names: tool_names.to_vec(),
@@ -1243,7 +1244,7 @@ fn canonical_json(value: &serde_json::Value) -> Result<String, ()> {
 }
 
 fn digest_incoming(push: &InputPreparation) -> Result<Digest, PreparationError> {
-    let encoded = byok_wire::v9::Payload::from(push.clone()).encode();
+    let encoded = byok_wire::v10::Payload::from(push.clone()).encode();
     let parsed: serde_json::Value = serde_json::from_str(&encoded)
         .map_err(|error| PreparationError::Codec(error.to_string()))?;
     let canonical = canonical_json(&parsed)
@@ -1287,9 +1288,7 @@ fn map_refusal(refusal: PreparationRefusal) -> DeclineCode {
             DeclineCode::PreparationArtifactDigestMismatch
         }
         PreparationRefusal::AgentMemoryMismatch => DeclineCode::AgentMemoryMismatch,
-        PreparationRefusal::RuntimeIdentityMismatch => {
-            DeclineCode::PreparationRuntimeIdentityMismatch
-        }
+        PreparationRefusal::BrainIdentityMismatch => DeclineCode::PreparationBrainIdentityMismatch,
         PreparationRefusal::ToolSetMismatch => DeclineCode::PreparationToolSetMismatch,
         PreparationRefusal::ModelUnavailable => DeclineCode::ModelUnavailable,
     }

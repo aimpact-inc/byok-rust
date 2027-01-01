@@ -5,8 +5,14 @@
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Found, Launch, OpenError as NotOpened,
+    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{BlobError, Download, Upload};
+use byok_device::brains::{Brains, Candidate};
 use byok_device::connection::Speaker;
 use byok_device::executions::{Executions, REPORT_UNSEALABLE, Unsealable};
 use byok_device::home::DeviceRoot;
@@ -14,7 +20,6 @@ use byok_device::identity::{Installation, Secrets};
 use byok_device::mailbox::{Connection, Lost, Transport};
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::sealed::{
     Custody, Keyring, MemberError, MemberHost, Membership, NoData, Refusal, SealedTask, Why,
 };
@@ -22,11 +27,6 @@ use byok_device::tasks::{TaskOutbox, Tasks};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_kernel::device::OpenFault;
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError as NotOpened, Runtime,
-    Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText, TurnEnd, UserInput,
-};
 use byok_store::{
     MemberStore, SqliteJournal, SqliteMailbox, SqliteMemberStore, SqliteProfileStore, StoreError,
 };
@@ -37,22 +37,22 @@ use byok_wire::sealed::{
     Binding, IdentityValue, KemRecipient, OpenError, Opener, ScopeEpoch, ScopeKey, SealedContent,
     SealedDirection, Sealer, Target,
 };
-use byok_wire::v9::common::{BlobRef, ContentHash, NonEmpty, UtcMilliseconds, Uuid};
-use byok_wire::v9::http::{
+use byok_wire::v10::common::{BlobRef, ContentHash, NonEmpty, UtcMilliseconds, Uuid};
+use byok_wire::v10::http::{
     Body, DeviceId, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
     MessagesSendRequest, MessagesSendResponse, TenantId,
 };
-use byok_wire::v9::json::{Json, Object};
-use byok_wire::v9::lifecycle::{
+use byok_wire::v10::json::{Json, Object};
+use byok_wire::v10::lifecycle::{
     Approve, AwaitApproval, Progress, SealedSteer, Steer, SteerRefusalReason,
 };
-use byok_wire::v9::offer::{AgentMemory, Offer, SealedOffer};
-use byok_wire::v9::sealed::{
+use byok_wire::v10::offer::{AgentMemory, Offer, SealedOffer};
+use byok_wire::v10::sealed::{
     Ciphertext, RoutineRef, SealedCategories, SealedCategory, SealedChainHead, SealedFields,
     SealedInput, TaskSealing,
 };
-use byok_wire::v9::terminal::{Complete, Fail};
-use byok_wire::v9::{Checked, Count, Envelope, Header, MessageType, Payload, Positive};
+use byok_wire::v10::terminal::{Complete, Fail};
+use byok_wire::v10::{Checked, Count, Envelope, Header, MessageType, Payload, Positive};
 use getrandom::SysRng;
 use getrandom::rand_core::{TryCryptoRng, TryRng, UnwrapErr};
 use serde_json::{Value, json};
@@ -1004,7 +1004,7 @@ struct Playing {
 }
 
 #[async_trait]
-impl Runtime for Agent {
+impl Brain for Agent {
     fn descriptor(&self) -> &Descriptor {
         &self.0
     }
@@ -1258,19 +1258,19 @@ async fn device_that_stops(
         images: true,
         mcp_servers: true,
         skills: true,
-        ..ScriptedRuntime::plain().descriptor().clone()
+        ..ScriptedBrain::plain().descriptor().clone()
     });
     let agent = Candidate {
-        runtime: Arc::new(agent),
+        brain: Arc::new(agent),
         executable: None,
     };
     let root = DeviceRoot::open(&path.join("root")).unwrap();
     // No memory that a task could begin with. Only an offer that asks for it meets it.
     fs::create_dir_all(path.join("root/agents/agent-1/MEMORY.md")).unwrap();
     let providers = Providers::open(&root, Box::<Vault>::default()).unwrap();
-    let runtimes = Runtimes::new(vec![agent], Arc::new(providers));
+    let brains = Brains::new(vec![agent], Arc::new(providers));
     let blobs = Arc::new(Image);
-    let admission = TaskAdmission::new(runtimes, BTreeMap::new(), true, blobs, outbox.clone());
+    let admission = TaskAdmission::new(brains, BTreeMap::new(), true, blobs, outbox.clone());
     let homes = root.recover().await;
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let journal = Arc::new(SqliteJournal::open(&path.join("journal")).unwrap());
@@ -1394,7 +1394,7 @@ async fn a_sealed_output_has_no_plain_way_beside_it() {
 }
 
 #[tokio::test]
-async fn only_a_steer_that_the_runtime_refused_can_come_again() {
+async fn only_a_steer_that_the_brain_refused_can_come_again() {
     let stage = stage(&BOTH).await;
     let image = json!({ "mediaType": "image/png", "blob": {
         "blobId": "blob-1", "contentHash": format!("sha256:{}", "0".repeat(64)), "size": 9,

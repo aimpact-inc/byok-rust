@@ -1,5 +1,7 @@
 # Interop: Rust and TypeScript read each other
 
+Rust now requires wire v10. The pinned TypeScript revision below still uses v9. The sealed envelope check must remain blocked until a v10 TypeScript revision is available. The standalone cryptographic vectors do not establish frame interoperability.
+
 The `interop` job runs `crates/byok-wire/examples/interop.rs` against two isolated TypeScript
 installs. Both use public SDK entry points and fresh, throwaway identities.
 

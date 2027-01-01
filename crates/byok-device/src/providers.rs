@@ -22,9 +22,9 @@ use crate::identity::Secrets;
 use byok_platform::directory::{Directory, FileVersion, ReplaceError};
 use byok_platform::key_store::{KeyStoreError, MAX_SECRET_BYTES};
 use byok_wire::proof::canonical_json;
-use byok_wire::v9::UniqueList;
-use byok_wire::v9::common::{ContentHash, ProviderProfileRevision};
-use byok_wire::v9::offer::ModelId;
+use byok_wire::v10::UniqueList;
+use byok_wire::v10::common::{ContentHash, ProviderProfileRevision};
+use byok_wire::v10::offer::ModelId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt;
@@ -35,11 +35,11 @@ use std::sync::{Mutex, MutexGuard};
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
-pub use byok_runtime::{
+pub use byok_brain::{
     CacheRetention, DiscoveredModel, Protocol, Provider, ProviderAccess, ProviderKey,
     ProviderPreset, ProviderRoute,
 };
-pub use byok_wire::v9::common::{
+pub use byok_wire::v10::common::{
     ProviderModelCapability, ProviderProfileBinding, ProviderProfileRef,
 };
 
@@ -97,7 +97,7 @@ pub enum ProviderError {
     /// The user has to give the key again.
     #[error("the profile is new or has another address or protocol, so it has no key to keep")]
     NothingToKeep,
-    /// Wire v9 allows a longer key than the key store of Windows does.
+    /// Wire v10 allows a longer key than the key store of Windows does.
     #[error("the profile and its key take more than {MAX_SECRET_BYTES} bytes")]
     TooLong,
     /// Only a [`Providers::put`] that does not keep the key, or [`Providers::remove`], helps.

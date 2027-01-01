@@ -26,10 +26,10 @@ use byok_kernel::run::{self, Retry};
 use byok_kernel::{AgentId, AttemptId, Digest, Executor, InstallationId, RunId, TenantId};
 use byok_store::devices::{DeviceStore as _, Revocation};
 use byok_store::{AttemptStore, Mail, SqliteStore, StoreError, testing};
-use byok_wire::v9::common::SkillId;
-use byok_wire::v9::http::HomeProjectionOutcome;
-use byok_wire::v9::offer::{AgentMemory, HomeAccess, Instruction, Offer, SessionSelection};
-use byok_wire::v9::{MessageType, Payload, UniqueList};
+use byok_wire::v10::common::SkillId;
+use byok_wire::v10::http::HomeProjectionOutcome;
+use byok_wire::v10::offer::{AgentMemory, HomeAccess, Instruction, Offer, SessionSelection};
+use byok_wire::v10::{MessageType, Payload, UniqueList};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::pending;
@@ -106,17 +106,17 @@ impl Product for Fixed {
         _: &TenantId,
         _: &Thread,
         _: &Turn,
-    ) -> Result<Option<byok_wire::v9::offer::MessageEgress>, StoreError> {
+    ) -> Result<Option<byok_wire::v10::offer::MessageEgress>, StoreError> {
         Ok(self
             .0
             .lock()
             .unwrap()
             .needs_message
-            .then(|| byok_wire::v9::offer::MessageEgress {
-                mode: byok_wire::v9::offer::MessageEgressMode::Required,
-                contract: byok_wire::v9::common::MessageContract::new("reply/v1").unwrap(),
-                content_type: byok_wire::v9::common::MessageContentType::Markdown,
-                max_bytes: byok_wire::v9::Int::new(1024).unwrap(),
+            .then(|| byok_wire::v10::offer::MessageEgress {
+                mode: byok_wire::v10::offer::MessageEgressMode::Required,
+                contract: byok_wire::v10::common::MessageContract::new("reply/v1").unwrap(),
+                content_type: byok_wire::v10::common::MessageContentType::Markdown,
+                max_bytes: byok_wire::v10::Int::new(1024).unwrap(),
             }))
     }
 
@@ -153,7 +153,7 @@ impl Product for Fixed {
             device: moved.map_or_else(device, |(_, device)| device),
             device_limit: DeviceLimit::new(settings.device_limit).unwrap(),
             provider: "fast".into(),
-            runtime: "codex".into(),
+            brain: "codex".into(),
             account: Account::Default,
             can_resume: true,
             target: offer.terms().target.clone(),
@@ -305,7 +305,7 @@ impl Offered {
             panic!()
         };
         let (role, text) = text.split_once("\n\n").unwrap();
-        let is_coordinator = matches!(offer.coordinator, Some(byok_wire::v9::True));
+        let is_coordinator = matches!(offer.coordinator, Some(byok_wire::v10::True));
         let only_reads = role == "You are the main thread." || role.contains("words of others");
         assert_eq!(only_reads, is_coordinator, "{role}");
         text
@@ -557,7 +557,7 @@ impl Stage {
             "finalMessage": text,
             "sessionRef": session,
             "usage": {
-                "runtime": "codex", "promptTokens": 5, "completionTokens": 2, "durationMs": 9,
+                "brain": "codex", "promptTokens": 5, "completionTokens": 2, "durationMs": 9,
                 "clientVersion": "1", "reportedAt": "2026-01-01T00:00:00.000Z",
             },
         });
@@ -943,7 +943,7 @@ async fn a_lost_session_starts_again_with_what_it_knew() {
     for said in [
         json!({"reason": "gone", "code": "reader_session_unavailable", "retryable": false}),
         json!({
-            "reason": "gone", "code": "runtime_unavailable", "runtimeUnavailable": unavailable,
+            "reason": "gone", "code": "brain_unavailable", "brainUnavailable": unavailable,
             "retryable": false,
         }),
         json!({"reason": "gone", "retryable": false}),
@@ -1564,7 +1564,7 @@ async fn a_turn_that_was_cancelled_pays_for_every_request_it_made() {
     assert_eq!(stage.ending(&turn).await, None);
     let request = json!({"scope": "root", "inputTokens": 10, "outputTokens": 1});
     let said = json!({"executor": {"id": "codex"}, "usage": {
-        "runtime": "codex", "promptTokens": 10, "completionTokens": 1,
+        "brain": "codex", "promptTokens": 10, "completionTokens": 1,
         "steps": [request, request], "clientVersion": "1", "reportedAt": "2026-01-01T00:00:00.000Z",
     }});
     let kind = MessageType::TaskCancelled;

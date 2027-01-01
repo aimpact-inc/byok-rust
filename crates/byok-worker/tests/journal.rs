@@ -10,16 +10,16 @@ mod coordinator;
 mod stage;
 
 use async_trait::async_trait;
+use byok_brain::{Brain, Descriptor, Found, Launch, OpenError, Session, SessionRef, ToolCall};
 use byok_device::executions::{
     self, Declined, Executions, Outbox, Outgoing, Turn, Unsealable, Work, Workspaces,
 };
 use byok_device::home::{DeviceRoot, HomeError};
-use byok_device::worker::{WorkerRuntime, Workers};
+use byok_device::worker::{WorkerBrain, Workers};
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::attempt::{self, Closing, Refusal, Settlement};
 use byok_kernel::device::{Execution, Message, Offer, Open, Phase, Report, Verdict};
 use byok_kernel::{AgentId, ApprovalId, AttemptId, Digest, InstallationId, MessageId, TenantId};
-use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session, SessionRef, ToolCall};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, Mail, SqliteJournal, SqliteStore, StoreError,
     execute, offer,
@@ -85,11 +85,11 @@ impl Admission for World {
         assert_eq!(stored.execution.offer(), offer);
         assert_eq!(stored.execution.phase(), &Phase::Received);
         let launch = place.launch(self.stage.env());
-        let mut runtimes = self.workers.runtimes(launch.env.clone()).await.unwrap();
+        let mut brains = self.workers.brains(launch.env.clone()).await.unwrap();
         Ok(Work {
             images: None,
-            runtime: Arc::new(Counted {
-                runtime: runtimes.remove(0),
+            brain: Arc::new(Counted {
+                brain: brains.remove(0),
                 stage: Stage(self.stage.0.clone()),
                 journal: self.journal.clone(),
             }),
@@ -191,19 +191,19 @@ impl Outbox for World {
 
 /// Writes down every start of a session.
 struct Counted {
-    runtime: WorkerRuntime,
+    brain: WorkerBrain,
     stage: Stage,
     journal: SqliteJournal,
 }
 
 #[async_trait]
-impl Runtime for Counted {
+impl Brain for Counted {
     fn descriptor(&self) -> &Descriptor {
-        self.runtime.descriptor()
+        self.brain.descriptor()
     }
 
     async fn probe(&self, launch: Launch) -> Result<Found, OpenError> {
-        self.runtime.probe(launch).await
+        self.brain.probe(launch).await
     }
 
     async fn start(&self, launch: Launch) -> Result<Session, OpenError> {
@@ -211,7 +211,7 @@ impl Runtime for Counted {
         let phase = stored.execution.phase();
         assert!(matches!(phase, Phase::Starting { .. }), "{phase:?}");
         note(&self.stage, "starts", "");
-        self.runtime.start(launch).await
+        self.brain.start(launch).await
     }
 }
 

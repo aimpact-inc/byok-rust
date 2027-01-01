@@ -312,7 +312,7 @@ fn a_report_that_came_too_early_goes_out_again_and_nothing_else_happens() {
 }
 
 #[test]
-fn a_steer_that_does_not_reach_the_runtime_is_refused_with_its_cause() {
+fn a_steer_that_does_not_reach_the_brain_is_refused_with_its_cause() {
     for edge in edges() {
         let Input::Steer { sealed } = edge.input else {
             continue;

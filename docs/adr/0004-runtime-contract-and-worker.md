@@ -1,5 +1,7 @@
 # ADR-0004 自有运行时合约，直接用 OAR，内置 Pi 走 RPC
 
+> SDK 执行引擎名称、协议版本和聊天范围的后续决定见 [ADR-0029](0029-brain-and-chat.md)。
+
 ## 决定
 
 1. `byok-runtime` 定义 byok 自己的合约：`Descriptor`、`Launch`、`Event`、`Runtime`、`Control`。上游的类型不出现在合约里。

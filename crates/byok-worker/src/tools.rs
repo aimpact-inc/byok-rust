@@ -8,13 +8,13 @@
 //! - Otherwise nobody answers a question, so `bash` is refused, and `edit` and `write` stay in the
 //!   working directory, outside `.git` and `.agents` there. No command passes: to tell the harmless
 //!   ones would mean to judge the text of a shell command, and no sandbox would catch a wrong guess.
-//! - With a [`ToolGate`](byok_runtime::ToolGate) the Host decides about each call instead.
+//! - With a [`ToolGate`](byok_brain::ToolGate) the Host decides about each call instead.
 //!
 //! A task that names a [scope](Launch::file_scope) keeps all the file tools inside it.
 //!
 //! **`bash` is no sandbox, also with a scope.** A command reads and writes every file of the user
 //! and uses the network, and no check of a path can change that. So a scope is only taken together
-//! with a [`ToolGate`](byok_runtime::ToolGate), see [`byok_runtime::open`]. Whoever calls
+//! with a [`ToolGate`](byok_brain::ToolGate), see [`byok_brain::open`]. Whoever calls
 //! [`Tools::call`] asks it before every call. Then each command is a decision of the Host.
 //!
 //! When a command is cancelled or runs out of time, its whole process tree ends before the call
@@ -38,8 +38,8 @@ mod todo;
 mod web_fetch;
 mod write;
 
+use byok_brain::{FileRoot, Launch, StillRunning};
 use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::{FileRoot, Launch, StillRunning};
 use files::{By, Files};
 pub(crate) use image::attached;
 use serde::Deserialize;

@@ -24,7 +24,7 @@ owns = "Every table, the atomic commit of a kernel decision, and the blobs"
 internal = ["byok-kernel"]
 wasm = true
 
-[crates.byok-runtime]
+[crates.byok-brain]
 status = "active"
 owns = "The contract with a coding agent, its conformance checks, and the frames that carry it to a worker process"
 internal = ["byok-kernel"]
@@ -49,12 +49,12 @@ internal = ["byok-platform", "byok-relay-wire", "byok-wire"]
 [crates.byok-worker]
 status = "active"
 owns = "The process that runs an agent; the only crate that names oar types or speaks the pi-runtime RPC"
-internal = ["byok-kernel", "byok-platform", "byok-runtime"]
+internal = ["byok-kernel", "byok-platform", "byok-brain"]
 
 [crates.byok-device]
 status = "active"
 owns = "One installation: identity, journal, admission, agent homes, workers, delivery"
-internal = ["byok-kernel", "byok-platform", "byok-runtime", "byok-store", "byok-wire"]
+internal = ["byok-kernel", "byok-platform", "byok-brain", "byok-store", "byok-wire"]
 
 [crates.byok-cli]
 status = "active"
@@ -75,5 +75,5 @@ wasm = true
 
 [crates.byok-channels]
 status = "active"
-owns = "Telegram and Discord as chat platforms: their transports, their limits, and what they say about a sender"
+owns = "Chat onboarding, transports, platform limits and authenticated sender identities"
 internal = ["byok-bot-collaboration", "byok-host", "byok-kernel", "byok-store"]

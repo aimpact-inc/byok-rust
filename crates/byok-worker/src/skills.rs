@@ -1,5 +1,5 @@
 //! Verifies projected task-scoped skills inside [`Launch::scratch`] and materializes them in the
-//! form each runtime reads, without modifying the user's own agent configuration:
+//! form each brain reads, without modifying the user's own agent configuration:
 //!
 //! - **Built-in Pi**: inline `{ name, content }` entries in `pi.json` (from sanitized `SKILL.md`).
 //! - **Claude Code**: a scratch-local `--plugin-dir` bundle (`.claude-plugin/plugin.json` +
@@ -7,8 +7,8 @@
 //! - **Codex**: a temporary copy under `<cwd>/.agents/skills/byok-<uuid>-<id>/...` removed on
 //!   session close or drop, plus `-c features.omit_skill_descriptions=false`.
 
+use byok_brain::{Launch, OpenError, Skill};
 use byok_platform::directory::{Directory, Kind, links};
-use byok_runtime::{Launch, OpenError, Skill};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -433,7 +433,7 @@ mod tests {
             images: false,
             skills: Vec::new(),
             search: None,
-            search_keys: byok_runtime::SearchKeys::default(),
+            search_keys: byok_brain::SearchKeys::default(),
             prepared: None,
         }
     }

@@ -7,11 +7,11 @@ use crate::failure::{Exit, Failure};
 use crate::run::{HOST_APPROVES, candidates, consent, worker};
 use crate::service::{self, Place};
 use crate::{pairing, runtime};
+use byok_device::brains::{Brains, Scan};
 use byok_device::environment;
 use byok_device::home::{DeviceRoot, HomeError};
 use byok_device::identity::{Identity, IdentityError, Secrets, StoredPairing, stored};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Runtimes, Scan};
 use byok_device::search::{KeyStateView, Search};
 use byok_platform::key_store::KeyStoreError;
 use byok_platform::service::{Service, ServiceError, State};
@@ -309,7 +309,7 @@ async fn look_at_the_agents(
     // The system may name it through a link.
     let place = directory.path().canonicalize().map_err(failed)?;
     let homes = DeviceRoot::open(&place.join("root"))?.recover().await;
-    let known = homes.workers(program).runtimes(env.clone()).await;
+    let known = homes.workers(program).brains(env.clone()).await;
     let known = known.map_err(|error| Failure::new(Exit::Failed, error))?;
     let named = config.agents.as_deref().unwrap_or_default();
     let mut candidates = match candidates(known, named, config.run_without_asking) {
@@ -322,16 +322,16 @@ async fn look_at_the_agents(
     let providers = match providers {
         Some(providers) => providers,
         None => {
-            candidates.retain(|one| !one.runtime.descriptor().provider);
+            candidates.retain(|one| !one.brain.descriptor().provider);
             Providers::open(&DeviceRoot::open(&place.join("none"))?, Box::new(NoSecrets))?
         }
     };
-    let mut runtimes = Runtimes::new(candidates, Arc::new(providers))
+    let mut brains = Brains::new(candidates, Arc::new(providers))
         .with_consent(consent(config.run_without_asking));
     if let Some(search) = search {
-        runtimes = runtimes.with_search(Arc::new(search));
+        brains = brains.with_search(Arc::new(search));
     }
-    let scan = runtimes.scan(&homes, env, HOST_APPROVES).await;
+    let scan = brains.scan(&homes, env, HOST_APPROVES).await;
     let Scan {
         usable,
         unavailable,
@@ -347,7 +347,7 @@ async fn look_at_the_agents(
         let what = format!("{id} is not available: {cause}");
         if named.is_empty() && !usable.is_empty() {
             report.good(what);
-        } else if cause == "runtime_not_configured" {
+        } else if cause == "brain_not_configured" {
             report.run(what, "provider set <NAME>");
         } else {
             report.bad(

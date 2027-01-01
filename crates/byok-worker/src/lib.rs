@@ -1,4 +1,4 @@
-//! The process that runs one session of a coding agent. See [`byok_runtime::pipe`] for how the
+//! The process that runs one session of a coding agent. See [`byok_brain::pipe`] for how the
 //! device talks to it.
 //!
 //! The process gets the environment of the agent as its own, so everything in it already sees
@@ -16,12 +16,12 @@ mod search;
 mod skills;
 pub mod tools;
 
-use byok_platform::process_tree::ProcessTrees;
-use byok_runtime::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Runtime, Session,
+use byok_brain::pipe::{self, Call, Hello, PipeError, ToDevice, ToWorker};
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Found, Launch, OpenError, Session,
     Unavailable, UnavailableCause,
 };
+use byok_platform::process_tree::ProcessTrees;
 use gate::{DeviceGate, PipeGate};
 use redact::Redactor;
 use std::io::{self, Read};
@@ -43,10 +43,10 @@ const EXIT_WITHIN: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct Driver {
     pub descriptor: Descriptor,
-    /// What the runtime starts itself belongs into the trees. A tree that it still holds when the
-    /// process exits is dropped, and so ended. A runtime whose library starts the agent uses no
+    /// What the brain starts itself belongs into the trees. A tree that it still holds when the
+    /// process exits is dropped, and so ended. A brain whose library starts the agent uses no
     /// tree, and leaves the end of its processes to the device.
-    pub runtime: fn(Arc<ProcessTrees>) -> Box<dyn Runtime>,
+    pub brain: fn(Arc<ProcessTrees>) -> Box<dyn Brain>,
 }
 
 /// The drivers of this program.
@@ -188,8 +188,8 @@ async fn session(
     gate: &Arc<PipeGate>,
     opened: &mut Option<Arc<dyn Control>>,
 ) -> Result<(), PipeError> {
-    let runtimes = drivers.iter().map(|driver| driver.descriptor.clone());
-    send(out, ToDevice::Runtimes(runtimes.collect())).await;
+    let brains = drivers.iter().map(|driver| driver.descriptor.clone());
+    send(out, ToDevice::Brains(brains.collect())).await;
     let (launch, is_probe) = match frames.recv().await.transpose()? {
         // The device only wanted to know what this program can run.
         None => return Ok(()),
@@ -234,7 +234,7 @@ async fn session(
             return answer(out, frames, listing, ToDevice::Models, &redactor).await;
         }
         Some(ToWorker::AccountStatus {
-            runtime,
+            brain,
             records,
             cwd,
             executable,
@@ -242,13 +242,13 @@ async fn session(
             let redactor = Redactor::new(None, &[]);
             let launch = probe_launch(cwd, executable);
             let query = async {
-                let driver = find_driver(&drivers, &runtime, &records)?;
+                let driver = find_driver(&drivers, &brain, &records)?;
                 driver.account_status(launch).await
             };
             return answer(out, frames, query, ToDevice::AccountStatus, &redactor).await;
         }
         Some(ToWorker::AccountUsage {
-            runtime,
+            brain,
             records,
             cwd,
             executable,
@@ -256,13 +256,13 @@ async fn session(
             let redactor = Redactor::new(None, &[]);
             let launch = probe_launch(cwd, executable);
             let query = async {
-                let driver = find_driver(&drivers, &runtime, &records)?;
+                let driver = find_driver(&drivers, &brain, &records)?;
                 driver.account_usage(launch).await
             };
             return answer(out, frames, query, ToDevice::AccountUsage, &redactor).await;
         }
         Some(ToWorker::AgentModels {
-            runtime,
+            brain,
             records,
             cwd,
             executable,
@@ -270,7 +270,7 @@ async fn session(
             let redactor = Redactor::new(None, &[]);
             let launch = probe_launch(cwd, executable);
             let query = async {
-                let driver = find_driver(&drivers, &runtime, &records)?;
+                let driver = find_driver(&drivers, &brain, &records)?;
                 driver.models(launch).await
             };
             return answer(out, frames, query, ToDevice::Models, &redactor).await;
@@ -285,8 +285,8 @@ async fn session(
                     .ok_or_else(|| OpenError::Unsupported("prepare_input".into()))?;
                 let trees = ProcessTrees::open(&input.records)
                     .map_err(|error| OpenError::Failed(error.to_string()))?;
-                let runtime = (driver.runtime)(Arc::new(trees));
-                runtime.prepare(*input).await
+                let brain = (driver.brain)(Arc::new(trees));
+                brain.prepare(*input).await
             };
             return answer(out, frames, query, ToDevice::Prepared, &redactor).await;
         }
@@ -308,14 +308,14 @@ async fn session(
             Some(_) => return Err(PipeError::Unexpected("the search keys follow the launch")),
         }
     } else {
-        byok_runtime::SearchKeys::default()
+        byok_brain::SearchKeys::default()
     };
 
     let mut redactor =
         Redactor::with_search(provider_key.as_ref(), &search_keys, &launch.mcp_servers);
     let sees_images = launch.images;
     let opening = async {
-        let runtime = find(&drivers, &launch)?;
+        let brain = find(&drivers, &launch)?;
         let gate = launch.tool_gate.then(|| {
             let (questions, redactor) = (
                 gate.clone(),
@@ -351,10 +351,10 @@ async fn session(
             prepared: launch.prepared,
         };
         if is_probe {
-            let found = byok_runtime::probe(&*runtime, launch).await;
+            let found = byok_brain::probe(&*brain, launch).await;
             return found.map(Answer::Found);
         }
-        let session = byok_runtime::open(&*runtime, launch).await;
+        let session = byok_brain::open(&*brain, launch).await;
         session.map(Answer::Session)
     };
     let answer = tokio::select! {
@@ -458,18 +458,18 @@ async fn answer<T>(
     Ok(())
 }
 
-fn find(drivers: &[Driver], launch: &pipe::Launch) -> Result<Box<dyn Runtime>, OpenError> {
-    find_driver(drivers, &launch.runtime, &launch.records)
+fn find(drivers: &[Driver], launch: &pipe::Launch) -> Result<Box<dyn Brain>, OpenError> {
+    find_driver(drivers, &launch.brain, &launch.records)
 }
 
 fn find_driver(
     drivers: &[Driver],
-    runtime: &byok_kernel::Executor,
+    brain: &byok_kernel::Executor,
     records: &std::ffi::OsStr,
-) -> Result<Box<dyn Runtime>, OpenError> {
+) -> Result<Box<dyn Brain>, OpenError> {
     let driver = drivers
         .iter()
-        .find(|driver| driver.descriptor.id == *runtime)
+        .find(|driver| driver.descriptor.id == *brain)
         .ok_or_else(|| {
             OpenError::Unavailable(Unavailable {
                 cause: UnavailableCause::NotInstalled,
@@ -478,7 +478,7 @@ fn find_driver(
         })?;
     let trees = ProcessTrees::open(Path::new(records))
         .map_err(|error| OpenError::Failed(error.to_string()))?;
-    Ok((driver.runtime)(Arc::new(trees)))
+    Ok((driver.brain)(Arc::new(trees)))
 }
 
 fn probe_launch(cwd: std::ffi::OsString, executable: Option<std::ffi::OsString>) -> Launch {
@@ -504,7 +504,7 @@ fn probe_launch(cwd: std::ffi::OsString, executable: Option<std::ffi::OsString>)
         images: false,
         skills: Vec::new(),
         search: None,
-        search_keys: byok_runtime::SearchKeys::default(),
+        search_keys: byok_brain::SearchKeys::default(),
         prepared: None,
     }
 }

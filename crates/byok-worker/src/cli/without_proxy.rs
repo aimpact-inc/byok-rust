@@ -1,6 +1,6 @@
 //! Keeps the proxy of the user away from the MCP servers, whose addresses it would learn.
 
-use byok_runtime::{Launch, OpenError};
+use byok_brain::{Launch, OpenError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

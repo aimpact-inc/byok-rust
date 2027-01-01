@@ -11,30 +11,30 @@ mod message;
 mod servers;
 
 use crate::blobs::BlobError;
+pub use crate::brains::Refusal;
 use crate::gateway::{Gateway, Index, Limits, McpObservations, Serving};
 use crate::home::Homes;
 use crate::images::Images;
 use crate::mailbox::pause;
 use crate::memory::{AgentMemory, Unusable};
 use crate::restart::{RestartNeeded, Stuck};
-pub use crate::runtimes::Refusal;
 use crate::toolsets::{StdioTaskTools, TaskRight, TaskTools};
 use async_trait::async_trait;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError,
+    ProviderKey, SearchKeys, Session, SessionRef, StillRunning, ToolCall, ToolGate, ToolText,
+    TurnEnd, UserInput, Verdict, open_unless,
+};
 use byok_kernel::device::{
     self, Decision, Effect, Ending, Execution, Input, Message, NotSteered, Offer, OpenFault, Phase,
     decide,
 };
 use byok_kernel::{ApprovalId, AttemptId, Digest, MessageId};
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Launch, OpenError,
-    ProviderKey, Runtime, SearchKeys, Session, SessionRef, StillRunning, ToolCall, ToolGate,
-    ToolText, TurnEnd, UserInput, Verdict, open_unless,
-};
 use byok_store::{Entry, Journal, PreparationEntry, StoreError};
-use byok_wire::v9::ResultContract;
-use byok_wire::v9::common::{InputImages, Uuid};
-use byok_wire::v9::http::EventsPollQuery;
-use byok_wire::v9::terminal::{MemoryChange, ResultDocument, RuntimeFailure, TaskFailure};
+use byok_wire::v10::ResultContract;
+use byok_wire::v10::common::{InputImages, Uuid};
+use byok_wire::v10::http::EventsPollQuery;
+use byok_wire::v10::terminal::{BrainFailure, MemoryChange, ResultDocument, TaskFailure};
 pub(crate) use message::SendMessage;
 use servers::Servers;
 use std::collections::BTreeMap;
@@ -93,13 +93,13 @@ pub trait Workspaces: Send + Sync {
 
 /// What admission decided to run.
 pub struct Work {
-    /// A cancellation waits for the end of its start, see [`Runtime::start_unless`].
-    pub runtime: Arc<dyn Runtime>,
+    /// A cancellation waits for the end of its start, see [`Brain::start_unless`].
+    pub brain: Arc<dyn Brain>,
     pub launch: Launch,
     pub prompt: String,
     /// Every tool call waits for the Host. This replaces [`Launch::tool_gate`].
     pub host_approves: bool,
-    /// With `host_approves`, the runtime still decides about its own tools, under the rules of its
+    /// With `host_approves`, the brain still decides about its own tools, under the rules of its
     /// user, and gets no gate. The Host approves the calls of [`Self::tools`].
     pub own_rules: bool,
     /// `None` when the model sees no images.
@@ -140,7 +140,7 @@ impl Work {
 impl fmt::Debug for Work {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Work")
-            .field("runtime", self.runtime.descriptor())
+            .field("brain", self.brain.descriptor())
             .field("host_approves", &self.host_approves)
             .field("own_rules", &self.own_rules)
             .finish_non_exhaustive()
@@ -150,7 +150,7 @@ impl fmt::Debug for Work {
 /// What a claim can say of its admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admitted {
-    pub runtime: Descriptor,
+    pub brain: Descriptor,
     /// See [`Work::host_approves`].
     pub host_approves: bool,
     /// From the start of the admission to its end, with the wait for the home of the agent.
@@ -219,8 +219,8 @@ pub const MOST_USAGES: usize = 256;
 /// What the agent did for an execution until its report was fixed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Turn {
-    /// Provider-reported identity covering this complete turn, when the runtime confirmed one.
-    pub response_model: Option<byok_runtime::ResponseModel>,
+    /// Provider-reported identity covering this complete turn, when the brain confirmed one.
+    pub response_model: Option<byok_brain::ResponseModel>,
     pub session: SessionRef,
     /// Everything that the agent said. Only a completed execution has a whole answer here.
     pub text: String,
@@ -244,7 +244,7 @@ pub struct Turn {
     /// A completed execution has it when [`Work::result`] asks for one.
     pub document: Option<ResultDocument>,
     /// Latest provider rate-limit snapshot emitted during this turn.
-    pub last_rate_limits: Option<byok_runtime::RateLimits>,
+    pub last_rate_limits: Option<byok_brain::RateLimits>,
     /// `(body_sha256, initial_prompt_tokens, max_prompt_tokens)` for prepared executions (`ADR-0015`).
     pub prepared_observation: Option<(String, u64, u64)>,
 }
@@ -302,7 +302,7 @@ pub trait Outbox: Send + Sync {
 
     /// Makes the bytes of a message that the agent has for the Host. They are stored, so this
     /// happens once. `offer` is the stored content of the offer, which asks for the message. `None`
-    /// when the Host cannot take it, for example because the runtime gave its session a name that
+    /// when the Host cannot take it, for example because the brain gave its session a name that
     /// is too long.
     fn encode_message(
         &self,
@@ -513,7 +513,7 @@ impl Executions {
         self.message(attempt, given).await
     }
 
-    /// A steer that the runtime takes or refuses is acknowledged then, not at the end of the turn.
+    /// A steer that the brain takes or refuses is acknowledged then, not at the end of the turn.
     ///
     /// Queued by its first poll, see [`Executions`].
     pub async fn steer(&self, attempt: &AttemptId, steer: Steer) -> Result<(), Unacknowledged> {
@@ -633,7 +633,7 @@ fn fail(reason: impl Into<String>, retryable: bool) -> Given {
 fn no_image(error: &BlobError) -> Given {
     let reason = format!("an input image cannot be read: {error}");
     let invalid = matches!(error, BlobError::Mismatch | BlobError::TooLong(_));
-    let failure = TaskFailure::Runtime(RuntimeFailure::InvalidRequest);
+    let failure = TaskFailure::Brain(BrainFailure::InvalidRequest);
     Given {
         no_turn: invalid.then_some(NoTurn::NotStarted(failure)),
         ..fail(reason, !invalid)
@@ -971,7 +971,7 @@ impl Worker {
         if drain.send(true).is_err() {
             return;
         }
-        let _ = tokio::time::timeout(byok_runtime::pipe::CLOSE_WITHIN, async {
+        let _ = tokio::time::timeout(byok_brain::pipe::CLOSE_WITHIN, async {
             let _ = control.interrupt().await;
             let _ = control.close().await;
             drain.closed().await;
@@ -1091,9 +1091,9 @@ impl Task {
                         Message::Say(_) | Message::Settle { .. } | Message::Start => None,
                     };
                     let admitted = admitted.map(|(work, took)| Admitted {
-                        runtime: Descriptor {
+                        brain: Descriptor {
                             images: work.images.is_some(),
-                            ..work.runtime.descriptor().clone()
+                            ..work.brain.descriptor().clone()
                         },
                         host_approves: work.host_approves,
                         took: *took,
@@ -1214,7 +1214,7 @@ impl Task {
                     }
                 }
                 Effect::Steer => {
-                    // The runtime may take long to answer, and a cancellation must not wait for it.
+                    // The brain may take long to answer, and a cancellation must not wait for it.
                     // So whoever hands the steer over also acknowledges it.
                     if let (Some(worker), Some(steer)) = (&self.worker, steer.take()) {
                         let _ = worker.steers.send((steer, acknowledge.take()));
@@ -1387,10 +1387,10 @@ async fn admit(at: At, offer: Offer, content: String) {
     };
     at.give(match admitted {
         Ok(work) => {
-            let runtime = work.runtime.descriptor();
+            let brain = work.brain.descriptor();
             let runner = device::Runner {
-                executor: runtime.id.clone(),
-                steer: runtime.steer,
+                executor: brain.id.clone(),
+                steer: brain.steer,
             };
             Given {
                 work: Some((work, start.elapsed())),
@@ -1438,7 +1438,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         steers,
     } = reins;
     let Work {
-        runtime,
+        brain,
         mut launch,
         prompt,
         host_approves,
@@ -1461,7 +1461,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         .as_ref()
         .map(|provider| provider.context_tokens);
     let began = Instant::now();
-    let usage_per_request = runtime.descriptor().usage_per_request;
+    let usage_per_request = brain.descriptor().usage_per_request;
     let mut of_served = None;
     if host_approves && own_rules {
         of_served = Some(Arc::new(Served(gate)) as Arc<dyn ToolGate>);
@@ -1515,7 +1515,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
         Ok(served) => {
             let addresses = served.iter().map(|serving| serving.address().clone());
             launch.mcp_servers.extend(addresses);
-            match open_unless(&*runtime, launch, ended.clone()).await {
+            match open_unless(&*brain, launch, ended.clone()).await {
                 Ok(session) => Ok((session, served)),
                 Err(error) => {
                     for serving in served {
@@ -1801,7 +1801,7 @@ async fn run_worker(at: At, work: Work, gate: Arc<Tools>, servers: Servers, rein
     }
     lock(&turn).failure = match &end {
         Some(TurnEnd::Failed { class, .. }) => Some(class.clone()),
-        None => Some(FailureClass::RuntimeExited),
+        None => Some(FailureClass::BrainExited),
         Some(TurnEnd::Completed | TurnEnd::Interrupted) => None,
     };
     let end = match end {
@@ -1903,7 +1903,7 @@ async fn steered(
     }
 }
 
-/// Hands one steer after the other to the runtime, until the worker is gone.
+/// Hands one steer after the other to the brain, until the worker is gone.
 async fn steer_in_order(
     at: At,
     control: Arc<dyn Control>,
@@ -1985,7 +1985,7 @@ impl Tools {
 }
 
 enum Caller {
-    Runtime,
+    Brain,
     ProductMcp,
 }
 
@@ -2020,8 +2020,8 @@ impl Tools {
             if calls.revoked {
                 return execution_ended();
             }
-            // Only the runtime can call tools already granted by the offer.
-            if matches!(caller, Caller::Runtime) && self.own.contains(&&*call.name) {
+            // Only the brain can call tools already granted by the offer.
+            if matches!(caller, Caller::Brain) && self.own.contains(&&*call.name) {
                 return Verdict::Allow;
             }
             calls.last += 1;
@@ -2048,11 +2048,11 @@ impl Tools {
 #[async_trait]
 impl ToolGate for Tools {
     async fn authorize(&self, call: &ToolCall) -> Verdict {
-        self.request(call, Caller::Runtime).await
+        self.request(call, Caller::Brain).await
     }
 }
 
-/// Asks about the tools that the device serves when the runtime has no gate. A question that nobody
+/// Asks about the tools that the device serves when the brain has no gate. A question that nobody
 /// waits for any more goes away.
 #[derive(Debug)]
 struct Served(Arc<Tools>);
@@ -2061,7 +2061,7 @@ struct Served(Arc<Tools>);
 impl ToolGate for Served {
     async fn authorize(&self, call: &ToolCall) -> Verdict {
         let caller = if self.0.own.contains(&&*call.name) {
-            Caller::Runtime
+            Caller::Brain
         } else {
             Caller::ProductMcp
         };

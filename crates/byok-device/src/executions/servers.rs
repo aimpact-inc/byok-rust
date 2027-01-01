@@ -7,8 +7,8 @@ use crate::gateway::{
 };
 use crate::memory::{AgentMemory, MemoryAccess};
 use async_trait::async_trait;
+use byok_brain::{OpenError, ToolCall, ToolGate, Verdict};
 use byok_kernel::Digest;
-use byok_runtime::{OpenError, ToolCall, ToolGate, Verdict};
 use serde_json::Deserializer;
 use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
@@ -24,7 +24,7 @@ pub(super) struct Servers {
     memory: Option<MemoryAccess>,
     all: Vec<Server>,
     pub index: Index,
-    /// The agent only reads, see [`byok_runtime::Launch::read_only`].
+    /// The agent only reads, see [`byok_brain::Launch::read_only`].
     read_only: bool,
     secrets: Arc<Secrets>,
 }
@@ -67,7 +67,7 @@ impl Servers {
                 .tools
                 .as_ref()
                 .is_some_and(|tools| tools.search_has_gate);
-            // With its own rules the runtime has no gate, and the gateway asks for every server.
+            // With its own rules the brain has no gate, and the gateway asks for every server.
             if work.host_approves && !work.own_rules && !has_custom_gate {
                 servers.host_gates_search = true;
                 let permission = Arc::new(HostSearchPermission {
@@ -139,7 +139,7 @@ impl Servers {
         own.chain(memory.iter().copied()).collect()
     }
 
-    /// `gate` is asked before every call, for a runtime that does not ask it itself.
+    /// `gate` is asked before every call, for a brain that does not ask it itself.
     pub fn open(
         &self,
         gateway: &Gateway,
@@ -264,7 +264,7 @@ impl Secrets {
     }
 }
 
-/// Asks the Host about a call that no gate of the runtime has seen, and then who else decides.
+/// Asks the Host about a call that no gate of the brain has seen, and then who else decides.
 struct Gated {
     gate: Arc<dyn ToolGate>,
     then: Arc<dyn Permission>,

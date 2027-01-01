@@ -11,15 +11,16 @@
 
 ## 词汇
 
-| 词 | 含义 | wire v9 的名字 |
+| 词 | 含义 | wire v10 的名字 |
 | --- | --- | --- |
 | Tenant | 隔离边界，来自已认证的主体 | — |
 | Installation | 某产品在某台机器上的一次登记 | `deviceId` |
 | Agent | 拥有 home 和 session 的工作身份 | `agentRef` |
 | Run | 产品提交的一次工作，持有重试策略 | —（Host 侧叫 intent） |
 | Attempt | 把 Run 派给一个 Installation 的一次尝试 | `taskId` |
-| Executor | 认领 attempt 的 runtime | `executor.id` |
-| Session | runtime 的原生会话，不离开设备 | `sessionRef` |
+| Brain | 执行 Agent 会话的引擎 | `brain` |
+| Executor | 认领 attempt 的 Brain | `executor.id` |
+| Session | brain 的原生会话，不离开设备 | `sessionRef` |
 
 重试会产生新的 Attempt。旧 Attempt 的报告只会落到旧 Attempt 上，所以不需要 epoch。
 
@@ -37,7 +38,7 @@
 | I8 | 确认进程树已经全部结束，才释放 workspace | `byok-platform`：Windows 由内核的 Job 保证整棵树结束。Linux 和 macOS 只保证观察到过或仍有关联的进程已结束：macOS 上瞬间脱离的守护进程，以及 owner 和它的上级都被强杀前最后一次记录之后脱离的进程，可能漏掉。其余情况（`hidepid`、系统服务）见 `process_tree` 的模块文档 |
 | I9 | provider key 不进环境变量、命令行、文件、日志和协议消息 | 设备到 worker 的管道，已测；worker 到 Codex 走它的标准输入，已测；worker 发给设备的文字里，key 换成 `[redacted]`，已测；Claude Code 只能从环境变量拿 key，所以不接受 byok 的 key，用自己的登录；worker 到 pi-runtime 走它的标准输入，已测 |
 | I10 | 加密任务失败就是失败，不退回明文 | 设备一侧：`byok_device::sealed` 和 `byok_device::tasks` 的 `protect`，已测：客户端密封了输出的任务，设备发出的字节里没有 agent 的原文 |
-| I11 | runtime 做不到的选项会被拒绝，不会被悄悄忽略 | 合约，已测 |
+| I11 | brain 做不到的选项会被拒绝，不会被悄悄忽略 | 合约，已测 |
 | I12 | 同一个会话里，发给模型的工具、系统提示和已有的历史一字不变，新内容只加在后面；重开会话也一样 | Codex、Claude Code 和 pi-runtime，已测，包括重开会话；给 agent 的上下文，Bot 协作 B-3 |
 
 I12 保护用户的账单。厂商只对和上次完全相同的开头按缓存价计费，开头一变，整段历史就按原价重算。日期、打开的文件、记忆这类会变的内容放进当次的消息。压缩历史必然会让缓存失效一次，所以只在需要时做。
@@ -74,6 +75,6 @@ macOS 放在钥匙串，Windows 放在 Credential Manager。Linux 有两种，�
 ## 不做
 
 - 不在云端执行 agent，不替用户保管 key。
-- 不在 SDK 里放行业工具、具体连接器、报告、界面和品牌。IM 平台只收 Telegram 和 Discord 的收发，见 [ADR-0028](adr/0028-telegram-and-discord.md)。
+- 不在 SDK 里放行业工具、具体连接器、报告、界面和品牌。聊天连接、账号认领和收发由 SDK 提供，见 [ADR-0029](adr/0029-brain-and-chat.md)。
 - 不提供动态库插件接口。
 - 不兼容 TS 版的本地数据库文件，也不和 TS 版共用同一个 store。

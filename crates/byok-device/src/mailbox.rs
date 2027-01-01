@@ -30,10 +30,10 @@ mod outbox;
 use crate::executions::Unacknowledged;
 use async_trait::async_trait;
 use byok_store::{Letter, Mailbox, StoreError, Waiting};
-use byok_wire::v9::http::{
+use byok_wire::v10::http::{
     EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse, RefusalReason,
 };
-use byok_wire::v9::{Count, DecodeError, Envelope, MessageType, Payload};
+use byok_wire::v10::{Count, DecodeError, Envelope, MessageType, Payload};
 use inbox::Inbox;
 use outbox::Outbox;
 use std::collections::VecDeque;
@@ -106,7 +106,7 @@ pub enum Incoming {
         envelope: Envelope,
         payload: Payload,
     },
-    /// The type goes to a device, and the frame or the payload breaks a rule of wire v9. The Host
+    /// The type goes to a device, and the frame or the payload breaks a rule of wire v10. The Host
     /// sends the same bytes again, so waiting does not help: when somebody waits for an answer, the
     /// receiver gives one, and then acknowledges.
     Unreadable {

@@ -36,6 +36,16 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo xtask arch
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - name: Exercise chat onboarding and the local Host round trip
+        working-directory: crates/byok-channels/bridge
+        run: |
+          npm ci --ignore-scripts
+          sh prepare.sh
+          node --test session.test.mjs
+          cargo test -p byok-channels --locked --test channels local_chat_round_trip -- --ignored
       - name: Check the exported rules without Rust
         run: node crates/byok-kernel/rules/check.mjs
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
@@ -130,7 +140,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --all-targets --locked --keep-going -- -D warnings
+      - run: cargo clippy --package byok-platform --package byok-brain --package byok-worker --package byok-device --package byok-cli --all-targets --locked --keep-going -- -D warnings
 
   # macOS runs by hand, see macos.yml.
   platform:
@@ -146,7 +156,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --package byok-platform --package byok-runtime --package byok-worker --package byok-device --package byok-cli --locked --no-fail-fast
+      - run: cargo test --package byok-platform --package byok-brain --package byok-worker --package byok-device --package byok-cli --locked --no-fail-fast
 
   # Rust and the published TypeScript SDK read what the other writes. `cargo test` needs no Bun.
   interop:

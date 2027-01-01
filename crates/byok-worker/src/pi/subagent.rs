@@ -14,12 +14,12 @@ use super::{
 use crate::redact::Redactor;
 use crate::tools::text::{Limit, MAX_BYTES, head, size};
 use crate::tools::{Answer, Tools};
-use byok_platform::directory::Directory;
-use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
-use byok_runtime::{
+use byok_brain::{
     Event, FailureClass, McpServer, Protocol, ProviderKey, SearchKeys, SessionRef, StillRunning,
     ToolGate, TurnEnd,
 };
+use byok_platform::directory::Directory;
+use byok_platform::process_tree::{OwnedTree, Pipes, ProcessTrees, Root, SpawnError};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -823,7 +823,7 @@ impl SubagentRunner {
         let SpawnedSubagent { tree, pipes } = match spawned {
             Ok(spawned) => spawned,
             Err(reason) => {
-                return self.failed_answer(label, FailureClass::RuntimeExited, &reason);
+                return self.failed_answer(label, FailureClass::BrainExited, &reason);
             }
         };
 
@@ -954,7 +954,7 @@ impl SubagentRunner {
                     .ok()
                     .and_then(Result::ok)
                     .unwrap_or_default();
-                let reason = if class == FailureClass::RuntimeExited && !stderr_tail.is_empty() {
+                let reason = if class == FailureClass::BrainExited && !stderr_tail.is_empty() {
                     format!("{message}: {stderr_tail}")
                 } else {
                     message
@@ -984,7 +984,7 @@ impl SubagentRunner {
                 } else {
                     format!("{reason}: {stderr_tail}")
                 };
-                self.failed_answer(label, FailureClass::RuntimeExited, &full)
+                self.failed_answer(label, FailureClass::BrainExited, &full)
             }
         }
     }
@@ -1119,8 +1119,8 @@ impl SubagentRunner {
                 events: Some(events),
                 end: TurnEnd::Failed {
                     message: reason,
-                    evidence: byok_runtime::Evidence::Structured,
-                    class: FailureClass::RuntimeExited,
+                    evidence: byok_brain::Evidence::Structured,
+                    class: FailureClass::BrainExited,
                 },
                 final_text: String::new(),
                 all_text: String::new(),
@@ -1133,8 +1133,8 @@ impl SubagentRunner {
                 events: Some(events),
                 end: TurnEnd::Failed {
                     message: format!("failed to send subagent prompt: {err}"),
-                    evidence: byok_runtime::Evidence::Structured,
-                    class: FailureClass::RuntimeExited,
+                    evidence: byok_brain::Evidence::Structured,
+                    class: FailureClass::BrainExited,
                 },
                 final_text: String::new(),
                 all_text: String::new(),
@@ -1171,8 +1171,8 @@ impl SubagentRunner {
                     None => {
                         break TurnEnd::Failed {
                             message: "subagent exited unexpectedly".into(),
-                            evidence: byok_runtime::Evidence::Structured,
-                            class: FailureClass::RuntimeExited,
+                            evidence: byok_brain::Evidence::Structured,
+                            class: FailureClass::BrainExited,
                         };
                     }
                 }
@@ -1262,7 +1262,7 @@ fn class_name(class: &FailureClass) -> &'static str {
         FailureClass::InvalidRequest => "invalid_request",
         FailureClass::Overloaded => "overloaded",
         FailureClass::Provider => "provider",
-        FailureClass::RuntimeExited => "runtime_exited",
+        FailureClass::BrainExited => "brain_exited",
         FailureClass::LimitReached => "limit_reached",
         FailureClass::OutputSchema => "output_schema",
         FailureClass::Unknown => "unknown",
@@ -1541,7 +1541,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn finish_entry_retains_active_entry_and_permit_while_subagent_tools_are_busy() {
-        use byok_runtime::Launch;
+        use byok_brain::Launch;
 
         let temp = tempfile::tempdir().unwrap();
         let root = if cfg!(unix) {

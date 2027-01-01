@@ -14,14 +14,14 @@ use crate::crypto::{TAG_BYTES, mac, sha256, sign, signature_matches};
 use crate::member::{MemberBundle, MemberId, MemberKeys};
 use crate::padding::{frame_length, pad, unpad};
 use crate::scalar::{content_hash, digest_text};
-use crate::v9::common::{ContentHash, NonEmpty};
-use crate::v9::json::{Json, Object};
-use crate::v9::sealed::{
+use crate::v10::common::{ContentHash, NonEmpty};
+use crate::v10::json::{Json, Object};
+use crate::v10::sealed::{
     Ciphertext, CiphertextRef, ContentMac, INLINE_MAX_PADDED_BYTES, PaddedLength, SealedCategory,
     SealedChainHead, SealedFields, SealedNonce, SealedSalt, SealedScope, SealedSender,
     SealedSignature, SealedSuite,
 };
-use crate::v9::{Count, Int, Positive};
+use crate::v10::{Count, Int, Positive};
 
 const VERSION: i64 = 2;
 const MAC_DOMAIN: &str = "byok-content-mac-v1\n";

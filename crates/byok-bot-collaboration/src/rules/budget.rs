@@ -64,7 +64,7 @@ impl Limits {
 /// What a run used. The Host reports it only for a run that worked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Usage {
-    /// Absent when the runtime does not measure it. The time since the device took the
+    /// Absent when the brain does not measure it. The time since the device took the
     /// run counts then.
     pub ms: Option<u64>,
     pub tokens: u64,

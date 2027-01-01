@@ -1,12 +1,12 @@
 //! Exhaustive tests for ADR-0023 exact-integer zero-extra-fee pre-call gating and `PaceDrain`.
 #![allow(clippy::unwrap_used)]
 
+use byok_brain::{AccountUsage, AccountUsageWindow, RateLimitWindow, RateLimits};
 use byok_device::pace::{
     AccountCapacitySnapshot, AccountKey, AccountPaceConfig, BucketThresholds, ClassPacePolicy,
     CostGateReason, GateInput, HardCapProof, OverageBilling, PaceBucket, PaceClass, PaceConfig,
     PaceRouter, QuotaKnowledge, RouteRequest, ShortWindowState, gate_account,
 };
-use byok_runtime::{AccountUsage, AccountUsageWindow, RateLimitWindow, RateLimits};
 use tempfile::TempDir;
 
 const DAY_MS: u64 = 86_400_000;
@@ -1395,7 +1395,7 @@ fn a_cold_start_needs_permission_for_unknown_billing_and_respects_provider_refus
 
 #[test]
 fn a_model_window_does_not_reduce_the_capacity_of_the_whole_account() {
-    use byok_runtime::AccountUsageScope;
+    use byok_brain::AccountUsageScope;
     for scope in [
         AccountUsageScope::Model { name: "a".into() },
         AccountUsageScope::Models {

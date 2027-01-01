@@ -16,7 +16,7 @@ use crate::canonical::canonical_bytes;
 use crate::object;
 use crate::padding::{pad, padded_length};
 use crate::scalar::{content_hash, unsigned};
-use crate::v9::common::ContentHash;
+use crate::v10::common::ContentHash;
 
 /// What the content carries beside the reference to the blob.
 #[derive(Clone, Debug, PartialEq, Eq)]

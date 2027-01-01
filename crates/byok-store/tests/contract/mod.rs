@@ -137,7 +137,7 @@ pub async fn concurrent_claims<S: AttemptStore + 'static>(open: impl AsyncFn() -
                     ready: &ready,
                     first: AtomicBool::new(true),
                 };
-                let command = claim(&format!("runtime-{index}"));
+                let command = claim(&format!("brain-{index}"));
                 execute(&contender, &tenant, &attempt_id(), command).await
             });
         }
@@ -261,7 +261,7 @@ pub async fn interrupted_delivery<S: AttemptStore>(
     ));
 }
 
-// SQLite uses the multi-threaded runtime only for the checks that need it.
+// SQLite uses the multi-threaded brain only for the checks that need it.
 macro_rules! shared_checks {
     ($register:ident) => {
         $register! {

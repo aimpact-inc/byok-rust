@@ -316,7 +316,7 @@ fn thread(state: &Value, id: &str, facts: &Value) -> Thread {
     }));
     let setup = &row["session"]["provider"];
     let setup = json!({ "provider": if setup.is_null() { &row["provider"] } else { setup },
-        "runtime": "runtime", "account": "default", "opening": "1",
+        "brain": "brain", "account": "default", "opening": "1",
         "can_resume": true });
     let session = &row["session"]["sessionRef"];
     let running = running.first().map(|turn| {
@@ -1167,7 +1167,7 @@ fn start<'a>(
         run: RunId::new("run").unwrap(),
         setup: Setup {
             provider: "provider".into(),
-            runtime: "runtime".into(),
+            brain: "brain".into(),
             account: Account::Default,
             opening: "1".into(),
             can_resume: true,
@@ -1383,7 +1383,7 @@ fn thread_with(state: &Value, id: &str, busy: bool) -> Thread {
     let queue = row["state"]["queue"].as_array_mut().unwrap();
     queue.retain(|queued| !queued["joins_until"].is_null());
     row["running"] = json!({ "turn": "busy", "root": "busy", "run": "busy", "since": 0, "claimed_at": 0,
-        "device": "device", "setup": { "provider": "p", "runtime": "r", "account": "default", "opening": "1",
+        "device": "device", "setup": { "provider": "p", "brain": "r", "account": "default", "opening": "1",
         "can_resume": true },
         "session": { "plan": "fresh", "reset": null }, "cancelling": false,
             "lane": "foreground", "tries": 0 });
@@ -2343,7 +2343,7 @@ fn end_with(
 fn runs(thread: &Thread, by: &Turn) -> Thread {
     let mut row = serde_json::to_value(thread).unwrap();
     row["running"] = json!({ "turn": by.id, "root": by.root, "run": by.id, "since": 0,
-        "claimed_at": 0, "device": "device", "setup": { "provider": "p", "runtime": "r",
+        "claimed_at": 0, "device": "device", "setup": { "provider": "p", "brain": "r",
             "account": "default", "opening": "1", "can_resume": true },
         "session": { "plan": "fresh", "reset": null }, "cancelling": false,
             "lane": "foreground", "tries": 0 });

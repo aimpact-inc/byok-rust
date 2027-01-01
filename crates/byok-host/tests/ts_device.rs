@@ -8,7 +8,7 @@ use byok_kernel::attempt::{self, Closing, Command as Step, Report, Settlement};
 use byok_kernel::run::Phase;
 use byok_kernel::{Executor, InstallationId};
 use byok_store::blobs::BlobId;
-use byok_wire::v9::lifecycle::Artifact;
+use byok_wire::v10::lifecycle::Artifact;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;

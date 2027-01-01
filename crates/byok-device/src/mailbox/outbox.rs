@@ -1,9 +1,9 @@
 use super::{Answer, Lost, Post, Receiver, Transport, Trouble, pause};
 use byok_store::{Mailbox, Waiting};
-use byok_wire::v9::http::{
+use byok_wire::v10::http::{
     Entry, MessagesSendRequest, MessagesSendResponse, RefusalReason, SendOutcome,
 };
-use byok_wire::v9::{Envelope, MessageType};
+use byok_wire::v10::{Envelope, MessageType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;

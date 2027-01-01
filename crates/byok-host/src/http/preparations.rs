@@ -4,8 +4,8 @@
 use super::answer::{Answer, Stop, internal, json, read, refuse};
 use super::{App, SMALL_BODY};
 use crate::runs::PreparationNotTaken;
-use byok_wire::v9::common::{AgentId, AgentProfileRevision, AgentRef, Uuid};
-use byok_wire::v9::http::{Body as _, InputPreparationCompletionRequest};
+use byok_wire::v10::common::{AgentId, AgentProfileRevision, AgentRef, Uuid};
+use byok_wire::v10::http::{Body as _, InputPreparationCompletionRequest};
 use http::request::Parts;
 use http::{Response, StatusCode};
 use percent_encoding::percent_decode_str;

@@ -1,8 +1,8 @@
 //! What only a new start of the device clears up.
 
+use byok_brain::StillRunning;
 use byok_kernel::AttemptId;
-use byok_runtime::StillRunning;
-use byok_wire::v9::common::AgentId;
+use byok_wire::v10::common::AgentId;
 use tokio::sync::watch;
 
 /// Something that this process cannot prove any more. It keeps what it holds until the process has

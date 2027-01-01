@@ -3,19 +3,19 @@
 //!
 //! Pinning hashes every regular file in a skill directory and validates its `SKILL.md` frontmatter
 //! against a closed allowlist (`name`, `description`, optional `license`). Local `agentskills.io`
-//! fields that could influence runtime behavior (`compatibility`, `metadata`, `allowed-tools`) are
+//! fields that could influence brain behavior (`compatibility`, `metadata`, `allowed-tools`) are
 //! stripped from the projected `SKILL.md`, and any unknown or executable field is rejected.
 //!
 //! Before claiming a task, [`Skills::project`] re-walks every pinned directory without following
 //! symlinks or hardlinks, verifies every file's size and SHA-256 against the pinned manifest, and
 //! fails closed with [`DeclineCode::ContextHashMismatch`] if anything changed on disk.
 
-use crate::runtimes::Refusal;
+use crate::brains::Refusal;
 use base16ct::lower::encode_string as hex;
+use byok_brain::Skill;
 use byok_platform::directory::{Directory, FileVersion, Kind, links};
-use byok_runtime::Skill;
-use byok_wire::v9::common::SkillId;
-use byok_wire::v9::lifecycle::DeclineCode;
+use byok_wire::v10::common::SkillId;
+use byok_wire::v10::lifecycle::DeclineCode;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};

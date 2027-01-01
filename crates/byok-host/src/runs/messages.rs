@@ -8,12 +8,12 @@ use byok_kernel::attempt::Attempt;
 use byok_kernel::{AttemptId, InstallationId, RunId, TenantId};
 use byok_store::runs::{AGENT_MESSAGES, RowChange, tell, write_rows};
 use byok_store::{Applied, StoreError};
-use byok_wire::v9::agent::{
+use byok_wire::v10::agent::{
     Disposition, MessageDigest, MessageDisposition, MessagePublish, PlainMessage, ReasonCode,
 };
-use byok_wire::v9::common::{AgentRef, Uuid};
-use byok_wire::v9::offer::{Offer, SessionSelection};
-use byok_wire::v9::{Checked, MessageType, Payload};
+use byok_wire::v10::common::{AgentRef, Uuid};
+use byok_wire::v10::offer::{Offer, SessionSelection};
+use byok_wire::v10::{Checked, MessageType, Payload};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -260,7 +260,7 @@ impl Runs {
         let Some(Payload::TaskComplete(complete)) = said else {
             return Ok(false);
         };
-        let byok_wire::v9::terminal::Complete::Plain(complete) = &**complete else {
+        let byok_wire::v10::terminal::Complete::Plain(complete) = &**complete else {
             return Ok(false);
         };
         let Some((message, _)) = self.message_record(tenant, attempt, offer).await? else {

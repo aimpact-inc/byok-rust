@@ -1,0 +1,38 @@
+# 聊天连接
+
+`byok_channels::Channels::open` 启动一个本地 Node.js 24 子进程。它只加载选中的聊天适配器。Rust Host 使用原来的 Inbox、Desk、Messaging 和 outbox。应用内聊天也走这条路。没有使用这些渠道的程序无需安装 Node。
+
+## 准备
+
+在此目录执行以下命令。需要 Git、tar 和 patch，Windows 可以使用 Git Bash。
+
+```sh
+npm ci --ignore-scripts
+sh prepare.sh
+node --test session.test.mjs
+cargo test -p byok-channels --locked --test channels local_chat_round_trip -- --ignored
+```
+
+构建用的源码固定在 [Mingle 1b2e52a](https://github.com/earayu/Mingle/tree/1b2e52afb4cc20fba4f67230e8e1b063d6267e15/src/channels)。已有该提交时可执行 `sh prepare.sh /path/to/Mingle`。随产品分发 main.mjs、session.mjs、package.json、node_modules、adapters/src 和 adapters/LICENSE，保留依赖的许可证。源码里的 Telegram 转发和飞书合并转发通过 forwarded.patch 标注为引文。请在构建机准备，运行时无需访问源码仓库。
+
+## 从创建到收发
+
+1. 将同一个 `Arc<Channels>` 交给 Host 作为 Platform。用受信任的 Node 和 main.mjs 绝对路径、App、已认证的 TenantId 以及该 Host 的 Inbox 调用 `channels.open`。每个连接独占一个 Chat，持续消费 `chat.next().await`。丢弃 Chat 会停止连接。事件流结束代表进程关闭，不能据此认定投递成功。
+2. 根据 Event::Guide 展示 method、manual、url 和 actions。字段 key 和 secret 由适配器提供。扫码调用 `chat.start(agent, None)`，手工填表传 `Some(BTreeMap)`。Progress 中的 qr_ready 包含 qrContent 和 expiresAt，needs_code 用 `chat.code` 回答。等待管理员批准时保留连接，等 Ready 再允许收发。
+3. Save 包含完整凭据。只保存到该租户、平台和机器人的私有保险库，同一连接再次 Save 时覆盖。恢复用 `chat.resume(saved)`。Claim 的验证码只在主人的本机界面展示，十分钟内在私聊输入，五次错误后失效。禁止将 Save、Claim、二维码或验证码写日志、交给模型或放入命令行。
+4. 通过 Owner 事件把平台用户 ID 绑定到产品中已认证的主人。Desk::seat 按租户、平台、机器人和用户 ID 返回 Seat。群和话题还要按 Account.address 在 Desk::group_seat 明确授权，使用隔离的 Bot 和主线程。默认拒绝群消息。Desk::heard 收到回合后唤醒 Host，回复由原 outbox 投递。
+5. 应用内聊天在登录后使用 App::Local，agent 参数是稳定且唯一的连接 ID。用 `chat.post(text)` 发消息，Answer 返回文字和回复目标。可运行的 Rust 示例见 [local_chat_round_trip](../tests/channels/main.rs)。
+
+| App | 接入 |
+| --- | --- |
+| WeChat | 扫码，必要时输入手机验证码 |
+| WeCom | 扫码或 botId、secret |
+| Feishu | 扫码、桌面链接或 appId、appSecret |
+| DingTalk | 扫码、桌面链接或 clientId、clientSecret |
+| Qq | 扫码或 appId、appSecret |
+| Slack | botToken 和 appToken |
+| Discord、Telegram | token |
+| IMessage | 仅 macOS 自聊。用 setup(None) 查询权限，用户主动选择后用 setup(Some(action)) 触发设置 |
+| Local | 已认证的应用内主人，无外部凭据 |
+
+这里只传文字。媒体、反应、流式卡片、历史补发和跨平台账号自动合并不在接口内。适配器报告的是平台能力，不代表 Rust 接口暴露了全部能力。原生 Telegram 和 Discord 私聊与子进程不可同时监听同一个机器人。

@@ -2,8 +2,11 @@
 
 use crate::connection::transport;
 use crate::device::{Device, Nothing, until_stopped};
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{Brain as _, Descriptor};
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{Download as _, Upload as _};
+use byok_device::brains::{Brains, Candidate};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::executions::Executions;
 use byok_device::home::DeviceRoot;
@@ -11,15 +14,12 @@ use byok_device::http::{Ask, Client, Request};
 use byok_device::identity::{Identity, IdentityError};
 use byok_device::mailbox::{Connection, Transport as _};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{CAPABILITIES, TaskOutbox, Tasks};
 use byok_device::workspaces::AgentWorkspaces;
 use byok_kernel::Executor;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Runtime as _};
 use byok_store::{SqliteJournal, SqliteMailbox, SqliteProfileStore};
-use byok_wire::v9::common::ClientVersion;
-use byok_wire::v9::{Count, List, MessageType, Payload};
+use byok_wire::v10::common::ClientVersion;
+use byok_wire::v10::{Count, List, MessageType, Payload};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Lines, Write};
@@ -131,7 +131,7 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
     identity.pair(&server.text("code")).await.unwrap();
 
     let inventory = json!({
-        "protocolVersions": [9],
+        "protocolVersions": [10],
         "deviceId": "",
         "productId": "",
         "capabilities": CAPABILITIES,
@@ -151,7 +151,7 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
         capabilities: List::new(hello.capabilities.to_vec()).unwrap(),
         client_version: Some(ClientVersion::new("1.2.3").unwrap()),
         harnesses: hello.harnesses.clone(),
-        runtime_unavailable: None,
+        brain_unavailable: None,
         configured_toolsets: None,
     };
     let transport = HttpTransport::new(identity.clone(), introduction).unwrap();
@@ -171,16 +171,16 @@ async fn the_typescript_server_gives_a_task_and_takes_its_result() {
     let root = DeviceRoot::open(&place.join("root")).unwrap();
     let providers = Arc::new(Providers::open(&root, Box::new(Nothing)).unwrap());
     let pi = Candidate {
-        runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+        brain: Arc::new(ScriptedBrain::new(Descriptor {
             id: Executor::new("pi").unwrap(),
             instructions: true,
-            ..ScriptedRuntime::plain().descriptor().clone()
+            ..ScriptedBrain::plain().descriptor().clone()
         })),
         executable: None,
     };
-    let runtimes = Runtimes::new(vec![pi], providers);
+    let brains = Brains::new(vec![pi], providers);
     let admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         false,
         Arc::new(transport.blobs()),

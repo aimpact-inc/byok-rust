@@ -1,7 +1,7 @@
 //! The images that a user gives to an agent, as files that the agent can open.
 
 use crate::blobs::{BlobError, Download};
-use byok_wire::v9::common::{ImageMediaType, InputImage, InputImages};
+use byok_wire::v10::common::{ImageMediaType, InputImage, InputImages};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ pub struct Images {
     /// Those of the prompt.
     pub of_prompt: Option<InputImages>,
     blobs: Arc<dyn Download>,
-    /// It goes away after the session, as [`UserInput::images`](byok_runtime::UserInput::images)
+    /// It goes away after the session, as [`UserInput::images`](byok_brain::UserInput::images)
     /// wants.
     directory: PathBuf,
 }

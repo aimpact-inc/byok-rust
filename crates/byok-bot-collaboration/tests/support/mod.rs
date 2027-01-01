@@ -7,9 +7,9 @@ use byok_host::runs::{Home, Runs};
 use byok_kernel::TenantId;
 use byok_store::SqliteStore;
 use byok_store::blobs::{BlobError, BlobId, BlobStore, Stage, Unchecked, Version};
-use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
-use byok_wire::v9::offer::Offer;
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v10::http::{HomeProjectionCompletion, HomeProjectionOutcome};
+use byok_wire::v10::offer::Offer;
+use byok_wire::v10::{MessageType, Payload};
 use serde_json::{Value, json};
 use std::sync::Arc;
 

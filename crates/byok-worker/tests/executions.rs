@@ -1,4 +1,4 @@
-//! What the device does when its runtime and its workspaces behave as a script says. `journal.rs`
+//! What the device does when its brain and its workspaces behave as a script says. `journal.rs`
 //! has real processes and kills them.
 
 #![allow(clippy::unwrap_used)]
@@ -6,6 +6,11 @@
 mod stage;
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch,
+    OpenError, Session, SessionRef, StillRunning, ToolText, TurnEnd, UserInput,
+};
 use byok_device::executions::{
     Declined, Executions, MOST_OUTPUT_BYTES, MemoryEvidence, NoTurn, Outbox, Outgoing,
     REPORT_TOO_LONG, REPORT_UNSEALABLE, Refusal, Steer, Turn, Unacknowledged, Unsealable, Usage,
@@ -17,13 +22,8 @@ use byok_kernel::device::{
     Decision, Execution, Input, Message, NotSteered, Offer, OpenFault, Report, Runner, decide,
 };
 use byok_kernel::{AgentId, ApprovalId, AttemptId, MessageId};
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, Evidence, FailureClass, Found, Launch, OpenError,
-    Runtime, Session, SessionRef, StillRunning, ToolText, TurnEnd, UserInput,
-};
 use byok_store::{Entry, Journal, SqliteJournal};
-use byok_wire::v9::lifecycle::DeclineCode;
+use byok_wire::v10::lifecycle::DeclineCode;
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -53,7 +53,7 @@ fn offer() -> Offer {
 fn descriptor() -> Descriptor {
     Descriptor {
         steer: true,
-        ..ScriptedRuntime::plain().descriptor().clone()
+        ..ScriptedBrain::plain().descriptor().clone()
     }
 }
 
@@ -98,15 +98,15 @@ struct Plan {
 
 type Call = Pin<Box<dyn Future<Output = Result<(), Unacknowledged>> + Send>>;
 
-/// The workspaces, the runtime and its session, and the way to the coordinator.
+/// The workspaces, the brain and its session, and the way to the coordinator.
 struct Script {
     /// What happened, in order.
     log: Mutex<Vec<String>>,
     plan: Plan,
     proofs: AtomicUsize,
-    /// Each one lets the runtime open one session.
+    /// Each one lets the brain open one session.
     opens: Semaphore,
-    /// Each one lets the runtime answer one steer.
+    /// Each one lets the brain answer one steer.
     answers: Semaphore,
     events: Mutex<Option<mpsc::Sender<Event>>>,
     /// Must not return before the next message to the coordinator has been sent.
@@ -189,7 +189,7 @@ impl Workspaces for Seams {
         }
         Ok(Work {
             images: None,
-            runtime: Arc::new(self.clone()),
+            brain: Arc::new(self.clone()),
             launch: Launch {
                 cwd: PathBuf::new(),
                 scratch: PathBuf::new(),
@@ -211,7 +211,7 @@ impl Workspaces for Seams {
                 images: false,
                 skills: Vec::new(),
                 search: None,
-                search_keys: byok_runtime::SearchKeys::default(),
+                search_keys: byok_brain::SearchKeys::default(),
                 prepared: None,
             },
             prompt: prompt.into(),
@@ -234,7 +234,7 @@ impl Workspaces for Seams {
 }
 
 #[async_trait]
-impl Runtime for Seams {
+impl Brain for Seams {
     fn descriptor(&self) -> &Descriptor {
         &self.1
     }
@@ -336,7 +336,7 @@ impl Outbox for Seams {
         _attempt: &AttemptId,
         _offer: &str,
         _approval: ApprovalId,
-        _call: byok_runtime::ToolCall,
+        _call: byok_brain::ToolCall,
     ) -> Result<(), Unsealable> {
         unreachable!("no agent here asks")
     }
@@ -524,7 +524,7 @@ fn running() -> Execution {
 // --- Messages of the coordinator ----------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
-async fn steers_reach_the_runtime_one_by_one_in_order_and_hold_up_no_cancellation() {
+async fn steers_reach_the_brain_one_by_one_in_order_and_hold_up_no_cancellation() {
     let mut device = Device::open(None, Plan::default()).await;
     device.run().await;
     let (executions, script, attempt) = (&device.executions, &device.script, attempt());
@@ -581,7 +581,7 @@ async fn a_refused_steer_is_named_and_then_acknowledged_while_the_task_goes_on()
             ..Plan::default()
         };
         let mut device = Device::open(None, plan).await;
-        // The rules refuse the first one, and the runtime refuses the second.
+        // The rules refuse the first one, and the brain refuses the second.
         for (text, cause) in [("1", NotSteered::NotActive), ("2", cause)] {
             let executions = device.executions.clone();
             let call = async move { executions.steer(&attempt(), steer(text)).await };

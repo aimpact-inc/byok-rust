@@ -31,10 +31,10 @@ use byok_kernel::InstallationId;
 use byok_kernel::run::{Home, Retry};
 use byok_store::{Entry, Journal as _, SqliteJournal};
 use byok_wire::proof::AgentRef;
-use byok_wire::v9::common::NonEmpty;
-use byok_wire::v9::offer::Offer;
-use byok_wire::v9::terminal::{Complete, PlainComplete};
-use byok_wire::v9::{Envelope, MessageType, Payload};
+use byok_wire::v10::common::NonEmpty;
+use byok_wire::v10::offer::Offer;
+use byok_wire::v10::terminal::{Complete, PlainComplete};
+use byok_wire::v10::{Envelope, MessageType, Payload};
 use real::{OWN_KEY, Rig};
 use serde_json::{Value, json};
 use stage::{HOLD, LONG, PROMPTS, Stage, notes};
@@ -653,7 +653,7 @@ mod projection {
     use async_trait::async_trait;
     use byok_device::profiles::{Profiles, ProjectionError, Receipts};
     use byok_store::SqliteProfileStore;
-    use byok_wire::v9::http::{HomeProjectionCompletion, HomeProjectionOutcome};
+    use byok_wire::v10::http::{HomeProjectionCompletion, HomeProjectionOutcome};
     use std::sync::Arc;
 
     pub const PERSONA: &str = "You keep the lighthouse at the end of the pier.";

@@ -16,7 +16,7 @@ use crate::skills::{InspectedSkill, SkillError, copy_skill_dir, inspect_skill_di
 use crate::toolsets::{reserved_servers, server_name};
 use base16ct::lower::encode_string as hex;
 use byok_platform::directory::{Directory, FileVersion, Kind, links};
-use byok_wire::v9::common::{SkillId, ToolsetId};
+use byok_wire::v10::common::{SkillId, ToolsetId};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};

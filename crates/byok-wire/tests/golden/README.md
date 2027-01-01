@@ -1,4 +1,8 @@
-# Golden fixtures of wire v9
+# Wire v10 golden fixtures
+
+These are complete projections of the v9 corpus from Rust commit `3c840832f444bf89f66135369dc4b6ceb1936c23`. For the six versioned files, rename SDK runtime/Runtime to brain/Brain (preserving pi-runtime and the runtime Zod validation description), change v9 to v10, and advance frame v, protocolVersions and x-byok-protocolVersion from 9 to 10. Preserve JSON ordering and raw number spelling. The hashes below identify the resulting files. These projections do not establish interoperability with a released TypeScript v10 peer.
+
+## Original v9 provenance
 
 Copied unchanged from `packages/protocol/src/__tests__/golden/` in
 [aimpact-inc/byok-sdk](https://github.com/aimpact-inc/byok-sdk) at commit `52a63fe122cba3e11187dca0d50c2d8989724ec9` (Apache-2.0).
@@ -6,23 +10,23 @@ The TypeScript SDK is the authority. Replace the files as a whole; never edit a 
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
-| `v9.envelopes.ndjson` | `9290fe0bed3c0793514fa3a83debed14bd7c637a126e2c04c1e2889b18829439` | `golden_v9.rs` |
-| `v9.http.ndjson` | `7befec0b1796afa305383465b2b7d86b61614f2538bb861905c67aaea67595fa` | `payloads.rs` |
-| `wire-v9.schema.json` | `d76b248b6f4f4bf25209fd36dc02b9fd7b521df336896f307daad7d132148298` | M1, not read yet |
+| `v10.envelopes.ndjson` | `10e1232029095df3734176a44219fd491344a7d21ee3d4fbbd6af808d9028e55` | `golden_v10.rs` |
+| `v10.http.ndjson` | `59dc28dce93910e30ca16bc2716200d21c2d7240f14653a159da825bb15e79f1` | `payloads.rs` |
+| `wire-v10.schema.json` | `df8637eeea3fa61549bb246bb7403c48facd800351decf8348b2266954a4f1b1` | M1, not read yet |
 
 ## Payloads and HTTP bodies
 
-`generate-payloads.ts` writes these files from the TypeScript decoder at the same commit, with zod 4.6.7 and Bun 1.5.0.
+`generate-payloads.ts` wrote the original v9 files from the TypeScript decoder at the same commit, with zod 4.6.7 and Bun 1.5.0.
 
 | File | SHA-256 | Used by |
 | --- | --- | --- |
-| `v9.outputs.ndjson` | `5c0e13d298438e95707c57ee96d39526a36a7724855d3980473d6b2951f64e0a` | `payloads.rs` |
-| `v9.http-outputs.ndjson` | `f6deae5f9103dc48401d4766fe207cacacf01d5cb15f78276339e5182631a02d` | `payloads.rs` |
-| `v9.cases.ndjson` | `d241645ac5c38ed03d9e23d64eb14f0af98cd7f78dcdeb9207def2800aab8a6c` | `payloads.rs` |
+| `v10.outputs.ndjson` | `92195471aed5d328b3cc7fdbc23cae54481d1c2fd5659993173ef49eafd39a90` | `payloads.rs` |
+| `v10.http-outputs.ndjson` | `b531724e4d66c69c5e80b2d954ef83873b4181d4fbce8501678d7be0cc5201b9` | `payloads.rs` |
+| `v10.cases.ndjson` | `c2b1acec5e495d285a5e0aa40abe42b2b84cfaac50792d298ca206ecc58bf1f9` | `payloads.rs` |
 
-- `v9.outputs.ndjson` has the payload that the TypeScript codec writes for each active golden envelope. `v9.envelopes.ndjson` has 772 lines: 210 carry retired version 1 sealed members (kept as release evidence, refused on `sealed.v`) and 562 are active, of which 233 are `unchanged` and 329 have the same values in schema key order.
-- `v9.http-outputs.ndjson` has the same for each golden HTTP body. Of 119 lines, 103 are `unchanged` and 16 are in schema key order.
-- `v9.cases.ndjson` has valid payloads and bodies, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
+- `v10.outputs.ndjson` has the projected payload from the v9 TypeScript codec for each active golden envelope. `v10.envelopes.ndjson` has 772 lines: 210 carry retired version 1 sealed members (kept as release evidence, refused on `sealed.v`) and 562 are active, of which 233 are `unchanged` and 329 have the same values in schema key order.
+- `v10.http-outputs.ndjson` has the same for each golden HTTP body. Of 119 lines, 103 are `unchanged` and 16 are in schema key order.
+- `v10.cases.ndjson` has valid payloads and bodies, edits of them, and the verdict or output for each edit. `typescript: accepted` marks input that this crate refuses on purpose: a lone surrogate, which a Rust string cannot hold; JSON deeper than 130 levels, where TypeScript has no limit but the stack; and a number outside the double range, which TypeScript reads as `Infinity`.
 
 Two more inputs that TypeScript takes and this crate refuses have no row in the file:
 

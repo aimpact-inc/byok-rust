@@ -1,0 +1,34 @@
+--- a/src/channels/telegram/telegram.ts
++++ b/src/channels/telegram/telegram.ts
+@@ -508,6 +508,7 @@
+   add(message.video, `video-${message.message_id}.mp4`);
+
+   return {
++    forwarded: "forward_origin" in message || "forward_date" in message,
+     platformId: String(message.message_id),
+     chat,
+     sender: { id: String(message.from.id), name: displayName(message.from), isBot: message.from.is_bot },
+--- a/src/channels/feishu/feishu.ts
++++ b/src/channels/feishu/feishu.ts
+@@ -506,7 +506,10 @@
+             forwardedFiles = forwardedAttachments(items, message.messageId);
+           }
+         }
+-        return toInbound(resolved, bot, name, isBot, forwardedFiles);
++        const inbound = toInbound(resolved, bot, name, isBot, forwardedFiles);
++        if (inbound && (raw?.message?.message_type ?? message.rawContentType) === "merge_forward")
++          return { ...inbound, forwarded: true };
++        return inbound;
+       };
+
+       /** A message read through the API (history, or one a message quotes), as the core takes it. */
+--- a/src/channels/channel.ts
++++ b/src/channels/channel.ts
+@@ -232,6 +232,7 @@
+ }
+
+ export interface InboundMessage {
++  readonly forwarded?: boolean;
+   readonly platformId: string;
+   readonly chat: ChatRef;
+   readonly sender: Sender;

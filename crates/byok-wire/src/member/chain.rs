@@ -16,9 +16,9 @@ use crate::object;
 use crate::scalar::digest_text;
 use crate::sealed::is_category_list;
 use crate::typed::{Text as _, Version, next, nullable_text, positive, public_jwk, text};
-use crate::v9::Positive;
-use crate::v9::common::{ContentHash, NonEmpty};
-use crate::v9::sealed::{SealedCategory, SealedChainHead};
+use crate::v10::Positive;
+use crate::v10::common::{ContentHash, NonEmpty};
+use crate::v10::sealed::{SealedCategory, SealedChainHead};
 
 /// The longest entry that a Host takes.
 pub const MAX_CHAIN_ENTRY_BYTES: usize = 65_536;

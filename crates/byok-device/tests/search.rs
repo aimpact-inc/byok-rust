@@ -3,11 +3,13 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{Brain, Descriptor, Found, Launch, OpenError, Session};
+use byok_device::brains::{Brains, Candidate};
 use byok_device::gateway::{Gateway, Grant, GrantHolder, Limits, Permission, Tools};
 use byok_device::home::DeviceRoot;
 use byok_device::identity::Secrets;
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::search::{
     BYOK_WEB_SEARCH_SERVER, BYOK_WEB_SEARCH_TOOL, ProviderKey, Search, SearchChannelKind,
     SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, SlotChange, ToolCall,
@@ -15,11 +17,9 @@ use byok_device::search::{
 };
 use byok_kernel::Executor;
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Found, Launch, OpenError, Runtime, Session};
-use byok_wire::v9::Checked;
-use byok_wire::v9::common::HarnessId;
-use byok_wire::v9::offer::{ExecutionTarget, HarnessSelection, HarnessTarget};
+use byok_wire::v10::Checked;
+use byok_wire::v10::common::HarnessId;
+use byok_wire::v10::offer::{ExecutionTarget, HarnessSelection, HarnessTarget};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::server::conn::http1;
@@ -58,12 +58,12 @@ impl Secrets for MemorySecrets {
     }
 }
 
-struct StubRuntime {
+struct StubBrain {
     descriptor: Descriptor,
 }
 
 #[async_trait]
-impl Runtime for StubRuntime {
+impl Brain for StubBrain {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -194,7 +194,7 @@ fn plain_launch() -> Launch {
         images: false,
         skills: Vec::new(),
         search: None,
-        search_keys: byok_runtime::SearchKeys::default(),
+        search_keys: byok_brain::SearchKeys::default(),
         prepared: None,
     }
 }
@@ -243,24 +243,24 @@ async fn channel3_mounts_read_only_pool_tool_enforces_gate_budget_and_redacts_ke
         mcp_servers: true,
         tool_gate: true,
         search: false,
-        ..ScriptedRuntime::plain().descriptor().clone()
+        ..ScriptedBrain::plain().descriptor().clone()
     };
     let bare_desc = Descriptor {
         id: Executor::new("bare").unwrap(),
         mcp_servers: false,
         search: false,
-        ..ScriptedRuntime::plain().descriptor().clone()
+        ..ScriptedBrain::plain().descriptor().clone()
     };
-    let runtimes = Runtimes::new(
+    let brains = Brains::new(
         vec![
             Candidate {
-                runtime: Arc::new(StubRuntime {
+                brain: Arc::new(StubBrain {
                     descriptor: mcp_desc.clone(),
                 }),
                 executable: None,
             },
             Candidate {
-                runtime: Arc::new(StubRuntime {
+                brain: Arc::new(StubBrain {
                     descriptor: bare_desc,
                 }),
                 executable: None,
@@ -270,7 +270,7 @@ async fn channel3_mounts_read_only_pool_tool_enforces_gate_budget_and_redacts_ke
     )
     .with_search(search.clone());
 
-    // Bare runtime without native search or MCP fails closed on SearchRoute::Tool (I11).
+    // Bare brain without native search or MCP fails closed on SearchRoute::Tool (I11).
     let bare_target = ExecutionTarget::Harness(
         Checked::new(HarnessTarget {
             harness_id: HarnessId::new("bare").unwrap(),
@@ -282,13 +282,13 @@ async fn channel3_mounts_read_only_pool_tool_enforces_gate_budget_and_redacts_ke
         })
         .unwrap(),
     );
-    let refused = runtimes.choose(&bare_target, plain_launch(), false).await;
+    let refused = brains.choose(&bare_target, plain_launch(), false).await;
     assert_eq!(
         refused.unwrap_err().code.map(|c| c.as_str().to_owned()),
         Some("offer_capability_missing".into())
     );
 
-    // Non-pi MCP runtime gets the Channel 3 tool even when `host_approves == true`, without
+    // Non-pi MCP brain gets the Channel 3 tool even when `host_approves == true`, without
     // receiving any search API keys in `launch.search_keys`.
     let mcp_target = ExecutionTarget::Harness(
         Checked::new(HarnessTarget {
@@ -301,7 +301,7 @@ async fn channel3_mounts_read_only_pool_tool_enforces_gate_budget_and_redacts_ke
         })
         .unwrap(),
     );
-    let chosen = runtimes
+    let chosen = brains
         .choose(&mcp_target, plain_launch(), true)
         .await
         .unwrap();
@@ -315,7 +315,7 @@ async fn channel3_mounts_read_only_pool_tool_enforces_gate_budget_and_redacts_ke
         grant: Grant::new(),
         calls: gate_calls.clone(),
     });
-    let tools = runtimes
+    let tools = brains
         .search_tool(&mcp_desc, false, Some(perm.clone()))
         .await
         .unwrap()

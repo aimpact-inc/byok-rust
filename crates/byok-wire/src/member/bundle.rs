@@ -8,8 +8,8 @@ use crate::crypto::{sign, signature_matches};
 use crate::hpke::{P256PrivateKey, P256PublicKey};
 use crate::object;
 use crate::typed::{Version, optional_text, positive, public_jwk, text};
-use crate::v9::Positive;
-use crate::v9::common::NonEmpty;
+use crate::v10::Positive;
+use crate::v10::common::NonEmpty;
 
 const KEM_DOMAIN: &[u8] = b"byok-member-kem-v1\n";
 

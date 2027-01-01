@@ -49,7 +49,7 @@ impl Product for Seat {
             device: device.clone(),
             device_limit: DeviceLimit::new(2).unwrap(),
             provider: "model".into(),
-            runtime: target["harnessId"].as_str().unwrap().into(),
+            brain: target["harnessId"].as_str().unwrap().into(),
             account: Account::Default,
             can_resume: true,
             target: offer.terms().target.clone(),

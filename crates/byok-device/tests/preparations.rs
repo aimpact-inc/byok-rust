@@ -5,8 +5,13 @@
 #![allow(clippy::unwrap_used)]
 
 use async_trait::async_trait;
+use byok_brain::{
+    Brain, Control, ControlError, Descriptor, Event, FailureClass, Found, Launch, OpenError,
+    PrepareInput, PreparedOutput, Session, SessionRef, TurnEnd, UserInput,
+};
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{BlobError, Download};
+use byok_device::brains::{Brains, Candidate};
 use byok_device::connection::Speaker;
 use byok_device::executions::{Declined, Executions};
 use byok_device::home::DeviceRoot;
@@ -17,7 +22,6 @@ use byok_device::preparations::{
 };
 use byok_device::profiles::{Profiles, ProjectionError, Receipts};
 use byok_device::providers::{Capabilities, KeyChange, Providers};
-use byok_device::runtimes::{Candidate, Runtimes};
 use byok_device::tasks::{Assignment, TaskOutbox, Tasks};
 use byok_device::toolsets::Toolsets;
 use byok_device::workspaces::{Admission, AgentWorkspaces};
@@ -25,23 +29,19 @@ use byok_kernel::device::Execution;
 use byok_kernel::preparation::{PreparationPhase, PreparationRecord, StoredPreparationOutcome};
 use byok_kernel::{AttemptId, Digest, Executor};
 use byok_platform::key_store::KeyStoreError;
-use byok_runtime::{
-    Control, ControlError, Descriptor, Event, FailureClass, Found, Launch, OpenError, PrepareInput,
-    PreparedOutput, Runtime, Session, SessionRef, TurnEnd, UserInput,
-};
 use byok_store::{
     Entry, Journal, PreparationEntry, SqliteJournal, SqliteMailbox, SqliteProfileStore, StoreError,
 };
-use byok_wire::v9::common::{AgentRef, BlobRef, ClientVersion, ProviderProfileRef};
-use byok_wire::v9::http::{
+use byok_wire::v10::common::{AgentRef, BlobRef, ClientVersion, ProviderProfileRef};
+use byok_wire::v10::http::{
     ActivityIngress, Body as _, EventsPollQuery, EventsPollResponse, HomeProjectionCompletion,
     InputPreparationCompletionRequest, InputPreparationReadback, MessagesSendRequest,
     MessagesSendResponse,
 };
-use byok_wire::v9::input_preparation::{InputPreparation, PreparationRejectionReason};
-use byok_wire::v9::json::Number;
-use byok_wire::v9::lifecycle::DeclineCode;
-use byok_wire::v9::{Envelope, Int, Payload, Positive};
+use byok_wire::v10::input_preparation::{InputPreparation, PreparationRejectionReason};
+use byok_wire::v10::json::Number;
+use byok_wire::v10::lifecycle::DeclineCode;
+use byok_wire::v10::{Envelope, Int, Payload, Positive};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::server::conn::http1;
@@ -136,7 +136,7 @@ impl MockHost {
         let mut state = self.state.lock().unwrap();
         let seq = state.inbox.len() + 1;
         let mut message = json!({
-            "v": 9,
+            "v": 10,
             "id": uuid(seq),
             "ts": "2026-01-01T00:00:00Z",
             "type": name,
@@ -225,7 +225,7 @@ impl PreparationReceipts for MockHost {
 
 #[async_trait]
 impl Transport for MockHost {
-    async fn connect(&self, _cursor: byok_wire::v9::Count) -> Result<(), Lost> {
+    async fn connect(&self, _cursor: byok_wire::v10::Count) -> Result<(), Lost> {
         Ok(())
     }
 
@@ -295,7 +295,7 @@ impl FakePreparer {
                 prepare_input: true,
                 effort: true,
                 provider: true,
-                ..byok_runtime::testing::ScriptedRuntime::plain()
+                ..byok_brain::testing::ScriptedBrain::plain()
                     .descriptor()
                     .clone()
             },
@@ -308,7 +308,7 @@ impl FakePreparer {
 }
 
 #[async_trait]
-impl Runtime for FakePreparer {
+impl Brain for FakePreparer {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -344,9 +344,9 @@ impl Runtime for FakePreparer {
         }
         let _ = input.prompt;
         Ok(PreparedOutput {
-            runtime_name: "pi-runtime".into(),
-            runtime_version: "0.1.2".into(),
-            runtime_commit: COMMIT_HEX.into(),
+            brain_name: "pi-runtime".into(),
+            brain_version: "0.1.2".into(),
+            brain_commit: COMMIT_HEX.into(),
             body_sha256: BODY_SHA.into(),
             body_bytes: 123,
             tool_definitions_json: "[]".into(),
@@ -398,7 +398,7 @@ impl Control for FakeControl {
         Ok(())
     }
 
-    async fn close(&self) -> Result<(), byok_runtime::StillRunning> {
+    async fn close(&self) -> Result<(), byok_brain::StillRunning> {
         Ok(())
     }
 }
@@ -562,7 +562,7 @@ fn prep_request(
         "accountingPolicyRef": if include_policy {
             json!({
                 "revision": "acct-1",
-                "ruledRuntime": format!("pi-runtime@0.1.2+{COMMIT_HEX}"),
+                "ruledBrain": format!("pi-runtime@0.1.2+{COMMIT_HEX}"),
                 "ruledTarget": { "endpoint": base_url, "modelId": model_id },
                 "ruledResidualKeys": []
             })
@@ -577,7 +577,7 @@ fn prep_request(
             .remove("accountingPolicyRef");
     }
     let env = json!({
-        "v": 9,
+        "v": 10,
         "id": uuid(900),
         "ts": "2026-01-01T00:00:00Z",
         "type": "agent.input.preparation",
@@ -622,7 +622,7 @@ fn prepared_offer_json(
 
 fn offer_envelope(task: &str, payload: &Value) -> (byok_kernel::device::Offer, String) {
     let raw = json!({
-        "v": 9,
+        "v": 10,
         "id": uuid(777),
         "ts": "2026-01-01T00:00:00Z",
         "type": "task.offer",
@@ -653,26 +653,26 @@ async fn setup_device(
     root: &Path,
     host: Arc<MockHost>,
     journal: Arc<dyn Journal>,
-    runtime: Arc<dyn Runtime>,
+    brain: Arc<dyn Brain>,
     toolsets: Option<Toolsets>,
 ) -> Setup {
-    setup_device_with(root, host, journal, runtime, toolsets, Memory::default()).await
+    setup_device_with(root, host, journal, brain, toolsets, Memory::default()).await
 }
 
 async fn setup_device_with(
     root: &Path,
     host: Arc<MockHost>,
     journal: Arc<dyn Journal>,
-    runtime: Arc<dyn Runtime>,
+    brain: Arc<dyn Brain>,
     toolsets: Option<Toolsets>,
     secrets: Memory,
 ) -> Setup {
     let device_root = DeviceRoot::open(&root.join("root")).unwrap();
     let providers = Arc::new(Providers::open(&device_root, Box::new(secrets)).unwrap());
     let homes = device_root.recover().await;
-    let runtimes = Runtimes::new(
+    let brains = Brains::new(
         vec![Candidate {
-            runtime,
+            brain,
             executable: None,
         }],
         providers,
@@ -685,7 +685,7 @@ async fn setup_device_with(
         "device-1".into(),
         journal,
         host.clone(),
-        runtimes.clone(),
+        brains.clone(),
         &homes,
         BTreeMap::new(),
         scratch,
@@ -712,7 +712,7 @@ async fn setup_device_with(
     let outbox =
         Arc::new(TaskOutbox::new(post, speaker, None, profiles).with_preparations(preps.clone()));
     let mut admission = TaskAdmission::new(
-        runtimes,
+        brains,
         BTreeMap::new(),
         false,
         Arc::new(NoBlobs),
@@ -788,9 +788,9 @@ async fn salesko_v1_rejections_and_permanent_host_reply_settlement() {
         "prompt": { "systemPrompt": "sys" },
         "messages": [{ "role": "assistant", "text": "not user" }]
     });
-    bad_role.context = byok_wire::v9::input_preparation::ContextDocument::Inline(
-        byok_wire::v9::input_preparation::InlineContextDocument {
-            inline: byok_wire::v9::input_preparation::InlineContext::new(doc.to_string()).unwrap(),
+    bad_role.context = byok_wire::v10::input_preparation::ContextDocument::Inline(
+        byok_wire::v10::input_preparation::InlineContextDocument {
+            inline: byok_wire::v10::input_preparation::InlineContext::new(doc.to_string()).unwrap(),
         },
     );
     preps.take(bad_role).await.unwrap();
@@ -875,11 +875,11 @@ async fn salesko_v1_rejections_and_permanent_host_reply_settlement() {
 }
 
 fn salesko_effort(request: &mut InputPreparation) {
-    use byok_wire::v9::Nullable;
-    use byok_wire::v9::input_preparation::{EffortToken, ThinkingLevel, ThinkingLevelMap};
+    use byok_wire::v10::Nullable;
+    use byok_wire::v10::input_preparation::{EffortToken, ThinkingLevel, ThinkingLevelMap};
     let model = &mut request.selection.model;
     model.reasoning = true;
-    model.provider = byok_wire::v9::common::OpaqueId::new("byok-sdk-binding-zai").unwrap();
+    model.provider = byok_wire::v10::common::OpaqueId::new("byok-sdk-binding-zai").unwrap();
     model.thinking_level_map = Some(ThinkingLevelMap {
         off: Nullable(None),
         minimal: Nullable(None),
@@ -891,12 +891,12 @@ fn salesko_effort(request: &mut InputPreparation) {
     });
     request.selection.options.reasoning_effort = Some(ThinkingLevel::Medium);
     request.selection.options.cache_retention =
-        byok_wire::v9::input_preparation::CacheRetention::Short;
+        byok_wire::v10::input_preparation::CacheRetention::Short;
 }
 
 #[tokio::test]
-async fn preparation_refuses_an_unsupported_or_unmapped_effort_before_runtime_work() {
-    for case in ["runtime", "model", "unmapped", "compat"] {
+async fn preparation_refuses_an_unsupported_or_unmapped_effort_before_brain_work() {
+    for case in ["brain", "model", "unmapped", "compat"] {
         let (_dir, root) = temp_canonical();
         let host = Arc::new(MockHost::default());
         let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
@@ -911,11 +911,11 @@ async fn preparation_refuses_an_unsupported_or_unmapped_effort_before_runtime_wo
         );
         salesko_effort(&mut req);
         match case {
-            "runtime" => fake.descriptor.effort = false,
+            "brain" => fake.descriptor.effort = false,
             "model" => req.selection.model.reasoning = false,
             "unmapped" => {
                 req.selection.options.reasoning_effort =
-                    Some(byok_wire::v9::input_preparation::ThinkingLevel::Low)
+                    Some(byok_wire::v10::input_preparation::ThinkingLevel::Low)
             }
             "compat" => {
                 req.selection
@@ -941,7 +941,7 @@ async fn preparation_refuses_an_unsupported_or_unmapped_effort_before_runtime_wo
 }
 
 #[tokio::test]
-async fn preparation_refuses_a_temperature_that_the_runtime_refuses() {
+async fn preparation_refuses_a_temperature_that_the_brain_refuses() {
     let (_dir, root) = temp_canonical();
     let host = Arc::new(MockHost::default());
     let journal = Arc::new(SqliteJournal::open(&root.join("journal")).unwrap());
@@ -975,15 +975,15 @@ async fn a_profile_does_not_change_the_prepared_temperature() {
         let profile = {
             let device_root = DeviceRoot::open(&root.join("root")).unwrap();
             let providers = Providers::open(&device_root, Box::new(secrets.clone())).unwrap();
-            let provider = byok_runtime::Provider {
-                protocol: byok_runtime::Protocol::OpenAiChat,
+            let provider = byok_brain::Provider {
+                protocol: byok_brain::Protocol::OpenAiChat,
                 vendor: None,
                 plan: None,
                 base_url: url.into(),
                 model: "gpt-test".into(),
                 context_tokens: 4096,
                 output_tokens: 256,
-                cache_retention: Some(byok_runtime::CacheRetention::Off),
+                cache_retention: Some(byok_brain::CacheRetention::Off),
                 temperature: stored,
                 allow_lan_http: false,
                 ca_cert_path: None,
@@ -1090,7 +1090,7 @@ async fn adr0015_five_point_crash_kill_matrix() {
     preps.take(req.clone()).await.unwrap();
     assert_eq!(fake.prepare_calls.load(SeqCst), before_recover_calls);
     let mut tampered = req.clone();
-    tampered.policy_revision = byok_wire::v9::common::OpaqueId::new("p2").unwrap();
+    tampered.policy_revision = byok_wire::v10::common::OpaqueId::new("p2").unwrap();
     preps.take(tampered).await.unwrap();
     assert_eq!(
         host.completions().last().unwrap()["reason"],
@@ -1226,7 +1226,7 @@ async fn prepared_offer_guards_reject_unsupported_terms() {
     let base = prepared_offer_json("prep-1", "req-d", "art-d", &[]);
     let decode = |v: &Value| {
         json!({
-            "v": 9, "id": uuid(1), "ts": "2026-01-01T00:00:00Z",
+            "v": 10, "id": uuid(1), "ts": "2026-01-01T00:00:00Z",
             "type": "task.offer", "task_id": "t-1", "seq": 1, "payload": v
         })
         .to_string()
@@ -1263,11 +1263,11 @@ async fn prepared_offer_guards_reject_unsupported_terms() {
     else {
         panic!("expected task.offer payload");
     };
-    let byok_wire::v9::offer::Offer::Plain(checked) = *offer else {
+    let byok_wire::v10::offer::Offer::Plain(checked) = *offer else {
         panic!("expected plain offer");
     };
     let mut with_coord = checked.into_inner();
-    with_coord.coordinator = Some(byok_wire::v9::True);
+    with_coord.coordinator = Some(byok_wire::v10::True);
     let err = Assignment::plain_with_preparations(with_coord, true).unwrap_err();
     assert!(
         matches!(err, Declined::Unable(ref r) if r.code == Some(DeclineCode::CoordinatorUnsupported))
@@ -1365,7 +1365,7 @@ async fn usage_unavailable_and_context_overflow_fail_with_contract_reasons() {
 #[tokio::test]
 async fn tool_surface_tamper_declines_before_claim_with_zero_starts() {
     use byok_device::toolsets::StdioToolset;
-    use byok_wire::v9::common::ToolsetId;
+    use byok_wire::v10::common::ToolsetId;
 
     let (_dir, root) = temp_canonical();
     let tool_file = root.join("tool-name.txt");
@@ -1445,12 +1445,12 @@ for line in sys.stdin:
 }
 
 #[derive(Debug)]
-struct PiUnpinnedRuntime {
+struct PiUnpinnedBrain {
     descriptor: Descriptor,
     executable: PathBuf,
 }
 
-impl PiUnpinnedRuntime {
+impl PiUnpinnedBrain {
     fn new(executable: PathBuf) -> Self {
         Self {
             descriptor: Descriptor {
@@ -1459,7 +1459,7 @@ impl PiUnpinnedRuntime {
                 mcp_servers: true,
                 prepare_input: true,
                 provider: true,
-                ..byok_runtime::testing::ScriptedRuntime::plain()
+                ..byok_brain::testing::ScriptedBrain::plain()
                     .descriptor()
                     .clone()
             },
@@ -1468,7 +1468,7 @@ impl PiUnpinnedRuntime {
     }
 
     fn host_config(
-        provider: &byok_runtime::Provider,
+        provider: &byok_brain::Provider,
         session_dir: &Path,
         session_id: &str,
         instructions: Option<&str>,
@@ -1566,7 +1566,7 @@ impl Control for PiUnpinnedControl {
         Ok(())
     }
 
-    async fn close(&self) -> Result<(), byok_runtime::StillRunning> {
+    async fn close(&self) -> Result<(), byok_brain::StillRunning> {
         let _ = self
             .stdin
             .lock()
@@ -1582,7 +1582,7 @@ impl Control for PiUnpinnedControl {
 }
 
 #[async_trait]
-impl Runtime for PiUnpinnedRuntime {
+impl Brain for PiUnpinnedBrain {
     fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -1595,7 +1595,7 @@ impl Runtime for PiUnpinnedRuntime {
     }
 
     async fn prepare(&self, input: PrepareInput) -> Result<PreparedOutput, OpenError> {
-        let (runtime_version, runtime_commit) = self.probe_build(&input.scratch).await;
+        let (brain_version, brain_commit) = self.probe_build(&input.scratch).await;
         let session_dir = input
             .scratch
             .join(format!("pi-prepare-session-{}", input.session_id));
@@ -1652,9 +1652,9 @@ impl Runtime for PiUnpinnedRuntime {
         let _ = fs::remove_file(&cfg_path);
         let frame = frame.ok_or_else(|| OpenError::Failed("missing prepared_request".into()))?;
         Ok(PreparedOutput {
-            runtime_name: "pi-runtime".into(),
-            runtime_version,
-            runtime_commit,
+            brain_name: "pi-runtime".into(),
+            brain_version,
+            brain_commit,
             body_sha256: frame["bodySha256"].as_str().unwrap().to_owned(),
             body_bytes: frame["bodyBytes"].as_u64().unwrap(),
             tool_definitions_json: "[]".into(),
@@ -1777,7 +1777,7 @@ impl Runtime for PiUnpinnedRuntime {
                             let _ = tx
                                 .send(Event::TurnEnded(TurnEnd::Failed {
                                     message: msg,
-                                    evidence: byok_runtime::Evidence::Structured,
+                                    evidence: byok_brain::Evidence::Structured,
                                     class: FailureClass::InvalidRequest,
                                 }))
                                 .await;
@@ -1808,10 +1808,10 @@ async fn real_pi_runtime_salesko_round_matches_mock_server_body() {
     let (_dir, root) = temp_canonical();
     let mut env = BTreeMap::new();
     env.insert("PATH".into(), std::env::var_os("PATH").unwrap_or_default());
-    let found_pi = PiUnpinnedRuntime::new(pi_path.clone());
+    let found_pi = PiUnpinnedBrain::new(pi_path.clone());
     assert!(
         found_pi.descriptor().prepare_input,
-        "pi runtime must advertise prepare_input"
+        "pi brain must advertise prepare_input"
     );
 
     let captured_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
@@ -1854,9 +1854,9 @@ async fn real_pi_runtime_salesko_round_matches_mock_server_body() {
     let device_root = DeviceRoot::open(&root.join("root")).unwrap();
     let providers = Arc::new(Providers::open(&device_root, Box::new(Memory::default())).unwrap());
     let homes = device_root.recover().await;
-    let runtimes = Runtimes::new(
+    let brains = Brains::new(
         vec![Candidate {
-            runtime: Arc::new(found_pi),
+            brain: Arc::new(found_pi),
             executable: Some(PathBuf::from(&pi_path)),
         }],
         providers,
@@ -1870,7 +1870,7 @@ async fn real_pi_runtime_salesko_round_matches_mock_server_body() {
             "device-1".into(),
             journal.clone(),
             host.clone(),
-            runtimes.clone(),
+            brains.clone(),
             &homes,
             env.clone(),
             scratch,
@@ -1890,16 +1890,16 @@ async fn real_pi_runtime_salesko_round_matches_mock_server_body() {
     // Mark prepared artifact ready by sending with matching accounting policy for execution.
     let ruled = format!(
         "{}@{}+{}",
-        receipt["binding"]["runtime"]["name"].as_str().unwrap(),
-        receipt["binding"]["runtime"]["version"].as_str().unwrap(),
-        receipt["binding"]["runtime"]["commit"].as_str().unwrap(),
+        receipt["binding"]["brain"]["name"].as_str().unwrap(),
+        receipt["binding"]["brain"]["version"].as_str().unwrap(),
+        receipt["binding"]["brain"]["commit"].as_str().unwrap(),
     );
     let mut ready_req = prep_request(&uuid(41), &base_url, "gpt-test", 4096, vec![], true);
     ready_req
         .accounting_policy_ref
         .as_mut()
         .unwrap()
-        .ruled_runtime = byok_wire::v9::common::OpaqueId::new(ruled).unwrap();
+        .ruled_brain = byok_wire::v10::common::OpaqueId::new(ruled).unwrap();
     preps.take(ready_req).await.unwrap();
     let ready_receipt = &host.completions()[1]["receipt"];
     assert_eq!(ready_receipt["ready"], true, "{ready_receipt}");
@@ -1920,7 +1920,7 @@ async fn real_pi_runtime_salesko_round_matches_mock_server_body() {
     let outbox =
         Arc::new(TaskOutbox::new(post, speaker, None, profiles).with_preparations(preps.clone()));
     let admission = Arc::new(
-        TaskAdmission::new(runtimes, env, false, Arc::new(NoBlobs), outbox.clone())
+        TaskAdmission::new(brains, env, false, Arc::new(NoBlobs), outbox.clone())
             .with_preparations(preps),
     );
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, admission));

@@ -16,7 +16,7 @@ use super::{
 use crate::gateway::{RemoteAuth, RemoteSpec, validate_mcp_server_name, validate_remote_spec};
 use crate::toolsets::server_name;
 use byok_platform::directory::{Directory, FileVersion, ReplaceError};
-use byok_wire::v9::common::{SkillId, ToolsetId};
+use byok_wire::v10::common::{SkillId, ToolsetId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;

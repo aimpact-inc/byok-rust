@@ -13,25 +13,25 @@
 //! ends the connection. A 404 does not: a Host that is being deployed answers with it too.
 
 use crate::blobs::Blobs;
+use crate::brains::Scan;
 use crate::http::{Answer, Ask, Client, HttpError, Request};
 use crate::identity::{Identity, IdentityError, Installation, StoredPairing};
 use crate::mailbox::{Halt, Lost, Transport};
 use crate::preparations::{INPUT_PREPARATION_CAPABILITY, PreparationReceipts};
 use crate::profiles::Profiles;
-use crate::runtimes::Scan;
 use crate::skills::SKILL_SELECTION_CAPABILITY;
 use crate::tasks::{CAPABILITIES, SEALED_CAPABILITY};
 use crate::toolsets::{TASK_CONTEXT_CAPABILITY, Toolsets};
 use async_trait::async_trait;
 use base16ct::lower::encode_string as hex;
 use byok_store::ProfileStore;
-use byok_wire::v9::common::{ClientVersion, ConfiguredToolsets};
-use byok_wire::v9::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
-use byok_wire::v9::http::{
+use byok_wire::v10::common::{ClientVersion, ConfiguredToolsets};
+use byok_wire::v10::conn::{HarnessInfo, Hello, Inventory, ProtocolVersion, UnavailableHarness};
+use byok_wire::v10::http::{
     ActivityIngress, Body, Entry, EventsPollQuery, EventsPollResponse, MessagesSendRequest,
     MessagesSendResponse, RefusalReason, SendOutcome,
 };
-use byok_wire::v9::{
+use byok_wire::v10::{
     Count, Envelope, Header, List, Payload, PayloadError, SafeInteger, VERSION, date_time,
 };
 use serde::Deserialize;
@@ -77,7 +77,7 @@ pub struct Introduction {
     pub capabilities: List<String, 0, 63>,
     pub client_version: Option<ClientVersion>,
     pub harnesses: Inventory<HarnessInfo>,
-    pub runtime_unavailable: Option<Inventory<UnavailableHarness>>,
+    pub brain_unavailable: Option<Inventory<UnavailableHarness>>,
     pub configured_toolsets: Option<ConfiguredToolsets>,
 }
 
@@ -89,7 +89,7 @@ impl Introduction {
             capabilities: List::new(CAPABILITIES.map(str::to_owned).to_vec())?,
             client_version: ClientVersion::new(client_version).ok(),
             harnesses: Inventory::new(scan.usable)?,
-            runtime_unavailable: Some(Inventory::new(scan.unavailable)?),
+            brain_unavailable: Some(Inventory::new(scan.unavailable)?),
             configured_toolsets: None,
         })
     }
@@ -389,7 +389,7 @@ impl HttpTransport {
             mut capabilities,
             client_version,
             harnesses,
-            runtime_unavailable,
+            brain_unavailable,
             configured_toolsets,
         } = self.introduced().borrow_and_update().clone();
         let is_ours = |name: &String| name == TASK_CONTEXT_CAPABILITY;
@@ -419,7 +419,7 @@ impl HttpTransport {
             product_id: self.session.identity.product_id().to_owned(),
             client_version,
             harnesses,
-            runtime_unavailable,
+            brain_unavailable,
             configured_toolsets,
             cursor: Some(cursor),
         }

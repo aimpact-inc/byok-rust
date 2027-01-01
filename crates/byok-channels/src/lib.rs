@@ -1,13 +1,14 @@
-//! Telegram and Discord for [`byok_bot_collaboration::messaging`].
+//! Chat connections for [`byok_bot_collaboration::messaging`].
 //!
 //! The product adds each connected [`Bot`] to the [`Channels`], which are the [`Platform`] of its
 //! [`Messaging`](byok_bot_collaboration::messaging::Messaging), and gives [`Bot::listen`] a task.
-//! Only direct messages come in. The product says in [`Desk::seat`] whom an account belongs to, and
+//! Native Telegram and Discord listeners take direct messages. See [chat] for the other modes. The product says in [`Desk::seat`] whom an account belongs to, and
 //! the Host decides the rest.
 //!
 //! The transports follow <https://github.com/yetone/alma>; see `NOTICE` of the repository.
 
 mod address;
+pub mod chat;
 mod discord;
 mod http;
 mod inbox;
@@ -107,6 +108,7 @@ impl Bot {
 /// The bots of all tenants. A message leaves only through a bot of its own tenant.
 pub struct Channels {
     words: Arc<dyn Words>,
+    chats: chat::Links,
     bots: RwLock<BTreeMap<(TenantId, &'static str, String), Bot>>,
 }
 
@@ -119,7 +121,11 @@ impl fmt::Debug for Channels {
 impl Channels {
     pub fn new(words: Arc<dyn Words>) -> Self {
         let bots = RwLock::default();
-        Self { words, bots }
+        Self {
+            words,
+            bots,
+            chats: Default::default(),
+        }
     }
 
     /// Replaces the same bot with another token.
@@ -149,6 +155,9 @@ impl Platform for Channels {
             To::Reply { message, token } => (token.0.as_str(), address::last(message)),
             To::Push { target } => (target, None),
         };
+        if address.starts_with("chat/") {
+            return self.chats.send(&*self.words, message, address).await;
+        }
         let bot = Address::parse(address)
             .and_then(|to| Some((self.bot(message.tenant, message.platform, to.bot)?, to)));
         let Some((bot, to)) = bot else {

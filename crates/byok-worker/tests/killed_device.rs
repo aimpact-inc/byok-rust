@@ -5,8 +5,8 @@
 
 mod stage;
 
+use byok_brain::open;
 use byok_device::worker::Workers;
-use byok_runtime::open;
 use stage::{LONG, STAGE, Stage};
 use std::process::{Command, Stdio};
 
@@ -20,8 +20,8 @@ async fn device() {
     let program = env!("CARGO_BIN_EXE_byok-worker-scripted");
     let workers = Workers::open(program.into(), &stage.path("records")).unwrap();
     let launch = stage.launch();
-    let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
-    let mut session = open(&runtimes[0], launch).await.unwrap();
+    let brains = workers.brains(launch.env.clone()).await.unwrap();
+    let mut session = open(&brains[0], launch).await.unwrap();
     session.control.prompt("endless".into()).await.unwrap();
     session.events.recv().await.unwrap();
     stage.appear("device");

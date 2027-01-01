@@ -37,8 +37,8 @@ use byok_store::runs::{
     self, JoinError, RowChange, RowCheck, RunError, RunStore, WakingRow, write_rows,
 };
 use byok_store::{Applied, StoreError};
-use byok_wire::v9::PayloadError;
-use byok_wire::v9::offer::{AgentMemory, Offer as WireOffer};
+use byok_wire::v10::PayloadError;
+use byok_wire::v10::offer::{AgentMemory, Offer as WireOffer};
 use news::News;
 use rows::{
     Begin, Freeing, Outgoing, Record, Rows, Work, change, deadlines, decode, ready, room_of,

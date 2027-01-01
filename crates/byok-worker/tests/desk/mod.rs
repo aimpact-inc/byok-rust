@@ -6,6 +6,7 @@
 
 use crate::stage::{BREAK, LONG, Stage};
 use async_trait::async_trait;
+use byok_brain::SessionRef;
 use byok_device::executions::{
     Declined, Executions, NoTurn, Outbox, Outgoing, Refusal, Turn, Unsealable, Work,
 };
@@ -15,7 +16,6 @@ use byok_device::worker::Workers;
 use byok_device::workspaces::{Admission, AgentWorkspaces, Place};
 use byok_kernel::device::{Execution, Message, Offer, Report};
 use byok_kernel::{AgentId, ApprovalId, AttemptId, MessageId};
-use byok_runtime::SessionRef;
 use byok_store::SqliteJournal;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -97,10 +97,10 @@ impl Admission for Admit {
         if prompt == SILENT {
             launch.env.insert(BREAK.into(), SILENT.into());
         }
-        let mut runtimes = self.workers.runtimes(launch.env.clone()).await.unwrap();
+        let mut brains = self.workers.brains(launch.env.clone()).await.unwrap();
         Ok(Work {
             images: None,
-            runtime: Arc::new(runtimes.remove(0)),
+            brain: Arc::new(brains.remove(0)),
             launch,
             prompt: prompt.into(),
             host_approves: false,
@@ -138,7 +138,7 @@ impl Outbox for Post {
         _attempt: &AttemptId,
         _offer: &str,
         _approval: ApprovalId,
-        _call: byok_runtime::ToolCall,
+        _call: byok_brain::ToolCall,
     ) -> Result<(), Unsealable> {
         unreachable!("no agent here asks")
     }

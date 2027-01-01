@@ -2,8 +2,8 @@
 
 use super::{OfferError, Proposable, Role};
 use byok_host::schedule::{Fields, Schedule};
-use byok_wire::v9::ResultSchema;
-use byok_wire::v9::json::{Json, Number, Object};
+use byok_wire::v10::ResultSchema;
+use byok_wire::v10::json::{Json, Number, Object};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 

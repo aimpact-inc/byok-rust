@@ -12,12 +12,12 @@ use byok_store::StoreError;
 use byok_store::blob_rows::{self, Namer, names};
 use byok_store::blobs::BlobId;
 use byok_store::runs::{JoinError, Joined, RowChange, RowCheck};
-use byok_wire::v9::Payload;
-use byok_wire::v9::common::{BlobRef, InputImage};
-use byok_wire::v9::lifecycle::Decline;
-use byok_wire::v9::offer::{Instruction, Offer};
-use byok_wire::v9::sealed::{Ciphertext, CiphertextRef};
-use byok_wire::v9::terminal::{Cancelled, Complete, Fail};
+use byok_wire::v10::Payload;
+use byok_wire::v10::common::{BlobRef, InputImage};
+use byok_wire::v10::lifecycle::Decline;
+use byok_wire::v10::offer::{Instruction, Offer};
+use byok_wire::v10::sealed::{Ciphertext, CiphertextRef};
+use byok_wire::v10::terminal::{Cancelled, Complete, Fail};
 use std::collections::BTreeMap;
 
 const AREA: &str = "blob-readers";

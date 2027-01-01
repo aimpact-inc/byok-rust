@@ -22,8 +22,8 @@ use byok_store::testing::{self, Meter, Work, dump};
 use byok_store::{
     Applied, AttemptStore, FileBlobs, Mail as Letter, SqliteStore, StoreError, blob_rows,
 };
-use byok_wire::v9::offer::{AgentMemory, Offer as WireOffer};
-use byok_wire::v9::{Checked, True};
+use byok_wire::v10::offer::{AgentMemory, Offer as WireOffer};
+use byok_wire::v10::{Checked, True};
 use std::ops::Deref;
 use std::path::Path;
 use std::pin::Pin;
@@ -229,7 +229,7 @@ fn start(of: &str, next: &str, run: &str) -> Start {
         owner: owner(),
         setup: Setup {
             provider: "provider".into(),
-            runtime: "codex".into(),
+            brain: "codex".into(),
             account: Account::Default,
             opening: "opening".into(),
             can_resume: true,

@@ -18,16 +18,16 @@ mod stage;
 mod tool_stage;
 
 use async_trait::async_trait;
-use byok_device::gateway::{Gateway, Limits};
-use byok_device::worker::{WorkerRuntime, Workers};
-use byok_runtime::testing::{Prompts, check_runtime};
-use byok_runtime::{
-    CacheRetention, ControlError, DiscoveredModel, Event, Evidence, FailureClass, FileRoot, Launch,
-    McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, QuotaScope, Runtime,
+use byok_brain::testing::{Prompts, check_brain};
+use byok_brain::{
+    Brain, CacheRetention, ControlError, DiscoveredModel, Event, Evidence, FailureClass, FileRoot,
+    Launch, McpServer, OpenError, Protocol, Provider, ProviderAccess, ProviderKey, QuotaScope,
     SearchKeys, SearchRoute, SearchToolBackend, SearchToolProvider, SearchToolTarget, Session,
     SessionRef, Skill, ToolCall, ToolGate, ToolText, TurnEnd, Unavailable, UnavailableCause,
     UserInput, Verdict, WebSearch, open, probe,
 };
+use byok_device::gateway::{Gateway, Limits};
+use byok_device::worker::{WorkerBrain, Workers};
 use gateway_stage::{ANSWER, Ask, OneGrant, REFUSAL};
 use serde_json::{Value, json};
 use stage::model::{Model, images, provider};
@@ -120,7 +120,7 @@ impl Rig {
             .collect()
     }
 
-    async fn runtime(&self, launch: &Launch) -> WorkerRuntime {
+    async fn brain(&self, launch: &Launch) -> WorkerBrain {
         let program = if launch
             .env
             .contains_key(std::ffi::OsStr::new(stage::FAKE_PI))
@@ -130,16 +130,16 @@ impl Rig {
             self.program()
         };
         let workers = Workers::open(program, &self.stage.path("records")).unwrap();
-        let runtimes = workers.runtimes(launch.env.clone()).await.unwrap();
-        let mut runtimes = runtimes.into_iter();
-        runtimes
-            .find(|runtime| runtime.descriptor().id.as_str() == "pi")
+        let brains = workers.brains(launch.env.clone()).await.unwrap();
+        let mut brains = brains.into_iter();
+        brains
+            .find(|brain| brain.descriptor().id.as_str() == "pi")
             .unwrap()
     }
 
     async fn open(&self, launch: Launch) -> Result<Session, OpenError> {
-        let runtime = self.runtime(&launch).await;
-        timeout(LONG, open(&runtime, launch)).await.unwrap()
+        let brain = self.brain(&launch).await;
+        timeout(LONG, open(&brain, launch)).await.unwrap()
     }
 }
 
@@ -249,12 +249,12 @@ fn text(events: &[Event]) -> String {
 }
 
 fn push_wire_tool_events(
-    wire_events: &mut Vec<byok_wire::v9::event::AgentEvent>,
+    wire_events: &mut Vec<byok_wire::v10::event::AgentEvent>,
     events: &[Event],
 ) {
-    use byok_wire::v9::common::ToolCallId;
-    use byok_wire::v9::event::{AgentEvent, ToolValue};
-    use byok_wire::v9::json::Json;
+    use byok_wire::v10::common::ToolCallId;
+    use byok_wire::v10::event::{AgentEvent, ToolValue};
+    use byok_wire::v10::json::Json;
 
     let mut names = std::collections::HashMap::<String, String>::new();
     for event in events {
@@ -533,8 +533,8 @@ fn plain() -> Value {
 async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
     let rig = Rig::new();
     let launch = rig.launch();
-    let runtime = rig.runtime(&launch).await;
-    let found = probe(&runtime, launch.clone()).await.unwrap();
+    let brain = rig.brain(&launch).await;
+    let found = probe(&brain, launch.clone()).await.unwrap();
     let manifest: Value = serde_json::from_str(include_str!("../src/pi/manifest.json")).unwrap();
     let version = manifest["version"].as_str().unwrap();
     assert_eq!(found.version.as_deref(), Some(version));
@@ -549,7 +549,7 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
             .args([
                 "--force",
                 "--options",
-                "runtime",
+                "brain",
                 "--identifier",
                 "com.aimpact.byok.pi-runtime.test",
                 "--sign",
@@ -566,9 +566,9 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
         );
         let mut ok_signed = launch.clone();
         ok_signed.executable = Some(resigned.clone());
-        let found_signed = probe(&runtime, ok_signed.clone()).await.unwrap();
+        let found_signed = probe(&brain, ok_signed.clone()).await.unwrap();
         assert_eq!(found_signed.version.as_deref(), Some(version));
-        let session = open(&runtime, ok_signed).await.unwrap();
+        let session = open(&brain, ok_signed).await.unwrap();
         session.control.close().await.unwrap();
 
         let tampered_signed = rig.stage.path("pi-tampered-signed");
@@ -584,8 +584,8 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
         let mut bad_signed = launch.clone();
         bad_signed.executable = Some(tampered_signed);
         for result in [
-            probe(&runtime, bad_signed.clone()).await.map(drop),
-            open(&runtime, bad_signed).await.map(drop),
+            probe(&brain, bad_signed.clone()).await.map(drop),
+            open(&brain, bad_signed).await.map(drop),
         ] {
             assert!(
                 matches!(
@@ -608,8 +608,8 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
     let mut bad = launch;
     bad.executable = Some(tampered);
     for result in [
-        probe(&runtime, bad.clone()).await.map(drop),
-        open(&runtime, bad).await.map(drop),
+        probe(&brain, bad.clone()).await.map(drop),
+        open(&brain, bad).await.map(drop),
     ] {
         assert!(
             matches!(
@@ -629,12 +629,12 @@ async fn verifies_the_pinned_release_and_rejects_a_tampered_copy() {
 async fn passes_the_checks_of_a_driver() {
     let rig = Rig::new();
     let launch = rig.launch();
-    let runtime = rig.runtime(&launch).await;
+    let brain = rig.brain(&launch).await;
     let prompts = Prompts {
         short: "[[say hi]]",
         endless: "[[endless]]",
     };
-    check_runtime(&runtime, launch, prompts).await;
+    check_brain(&brain, launch, prompts).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1288,8 +1288,8 @@ async fn uses_the_proxy_of_the_user_but_not_for_this_machine() {
 /// What the driver does on its own, on every platform. See `stage/fake_pi.rs`.
 mod with_a_fake {
     use super::*;
+    use byok_brain::pipe::QUESTIONS;
     use byok_platform::process_tree::ProcessTrees;
-    use byok_runtime::pipe::QUESTIONS;
     use stage::HEARD;
 
     const KEY: &str = "sk-marker-7f3a-0000000000";
@@ -1546,14 +1546,14 @@ mod with_a_fake {
         std::os::unix::fs::symlink(FAKE, &worker_link).unwrap();
         let mut launch = handoff_launch(&rig);
         let workers = Workers::open(worker_link, &rig.stage.path("records")).unwrap();
-        let runtime = workers
-            .runtimes(launch.env.clone())
+        let brain = workers
+            .brains(launch.env.clone())
             .await
             .unwrap()
             .into_iter()
             .find(|r| r.descriptor().id.as_str() == "pi")
             .unwrap();
-        let mut session = timeout(LONG, open(&runtime, launch.clone()))
+        let mut session = timeout(LONG, open(&brain, launch.clone()))
             .await
             .unwrap()
             .unwrap();
@@ -1579,10 +1579,7 @@ mod with_a_fake {
         launch.resume = Some(session_ref);
         launch.scratch = rig.stage.path("resumed");
         fs::create_dir(&launch.scratch).unwrap();
-        let mut resumed = timeout(LONG, open(&runtime, launch))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut resumed = timeout(LONG, open(&brain, launch)).await.unwrap().unwrap();
         let (events, end) = ask(&mut resumed, "say new work").await;
         assert_eq!(end, TurnEnd::Completed);
         assert_eq!(text(&events), "new work");
@@ -2030,7 +2027,7 @@ mod with_a_fake {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn todo_passes_the_gate_isolates_state_and_emits_progress() {
-        use byok_wire::v9::event::{AgentEvent, TodoProgress, todo_progress};
+        use byok_wire::v10::event::{AgentEvent, TodoProgress, todo_progress};
 
         let rig = Rig::new();
         let host = Host::start(&rig, plain(), None);
@@ -2210,11 +2207,8 @@ mod with_a_fake {
         launch.env.insert("COPY".into(), KEY.into());
         let driver = byok_worker::unpinned_pi_driver();
         let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
-        let runtime = (driver.runtime)(Arc::new(trees));
-        let mut session = timeout(LONG, open(&*runtime, launch))
-            .await
-            .unwrap()
-            .unwrap();
+        let brain = (driver.brain)(Arc::new(trees));
+        let mut session = timeout(LONG, open(&*brain, launch)).await.unwrap().unwrap();
         let assert_dead = |actors: &[&str]| {
             let dead = || actors.iter().all(|actor| rig.stage.is_dead(actor));
             // Only Windows releases a lock later.
@@ -2308,8 +2302,8 @@ mod with_a_fake {
         launch.search = Some(policy.clone());
         launch.search_keys = search_keys;
 
-        let runtime = rig.runtime(&launch).await;
-        probe(&runtime, launch.clone()).await.unwrap();
+        let brain = rig.brain(&launch).await;
+        probe(&brain, launch.clone()).await.unwrap();
         let mut session = rig.open(launch.clone()).await.unwrap();
         let pi_json = fs::read_to_string(rig.stage.path("scratch/pi.json")).unwrap();
         assert!(pi_json.contains("\"search\""), "{pi_json}");
@@ -2505,9 +2499,9 @@ mod with_a_fake {
         launches[6].effort = Some("high".into());
         launches[0].resume = Some(SessionRef("0198c0de-0000-7000-8000-000000000000".into()));
         // Known before anybody claims the task.
-        let runtime = rig.runtime(&launch).await;
-        assert!(runtime.probe(launch.clone()).await.is_ok());
-        let gone = runtime.probe(launches[0].clone()).await.unwrap_err();
+        let brain = rig.brain(&launch).await;
+        assert!(brain.probe(launch.clone()).await.is_ok());
+        let gone = brain.probe(launches[0].clone()).await.unwrap_err();
         assert!(matches!(gone, OpenError::NotResumable(_)), "{gone}");
         let other = json!({"type": "object", "properties": {"new": {"type": "string"}}});
         launches[1].mcp_servers = vec![Host::start(&rig, other, None).server];
@@ -2657,7 +2651,7 @@ mod with_a_fake {
             mixed_res[2]["text"]
                 .as_str()
                 .unwrap()
-                .contains("class=runtime_exited"),
+                .contains("class=brain_exited"),
             "{}",
             mixed_res[2]
         );
@@ -3218,11 +3212,8 @@ mod with_a_fake {
         // test proves `byok-worker` itself reaps every subagent and bash grandchild (I8).
         let driver = byok_worker::unpinned_pi_driver();
         let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
-        let runtime = (driver.runtime)(Arc::new(trees));
-        let mut session = timeout(LONG, open(&*runtime, launch))
-            .await
-            .unwrap()
-            .unwrap();
+        let brain = (driver.brain)(Arc::new(trees));
+        let mut session = timeout(LONG, open(&*brain, launch)).await.unwrap().unwrap();
 
         let assert_dead = |actors: &[&str]| {
             let dead = || actors.iter().all(|actor| rig.stage.is_dead(actor));
@@ -3317,11 +3308,8 @@ mod with_a_fake {
         launch.without_asking = true;
         let driver = byok_worker::unpinned_pi_driver();
         let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
-        let runtime = (driver.runtime)(Arc::new(trees));
-        let mut session = timeout(LONG, open(&*runtime, launch))
-            .await
-            .unwrap()
-            .unwrap();
+        let brain = (driver.brain)(Arc::new(trees));
+        let mut session = timeout(LONG, open(&*brain, launch)).await.unwrap().unwrap();
 
         let call = json!([
             {"tool": "subagent", "args": {"task": format!("bash_then_exit {}", json!({
@@ -3335,7 +3323,7 @@ mod with_a_fake {
             res[0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("class=runtime_exited"),
+                .contains("class=brain_exited"),
             "{}",
             res[0]
         );
@@ -3406,14 +3394,14 @@ mod with_a_fake {
         let mut launch_cfg = subagent_launch(&rig);
         launch_cfg.without_asking = true;
         let workers = Workers::open(worker_link.clone(), &rig.stage.path("records")).unwrap();
-        let runtime = workers
-            .runtimes(launch_cfg.env.clone())
+        let brain = workers
+            .brains(launch_cfg.env.clone())
             .await
             .unwrap()
             .into_iter()
             .find(|r| r.descriptor().id.as_str() == "pi")
             .unwrap();
-        let mut session = timeout(LONG, open(&runtime, launch_cfg.clone()))
+        let mut session = timeout(LONG, open(&brain, launch_cfg.clone()))
             .await
             .unwrap()
             .unwrap();
@@ -3483,7 +3471,7 @@ mod with_a_fake {
         .unwrap();
         let mut resumed_launch = launch_cfg;
         resumed_launch.resume = Some(session_ref);
-        let mut resumed = timeout(LONG, open(&runtime, resumed_launch))
+        let mut resumed = timeout(LONG, open(&brain, resumed_launch))
             .await
             .unwrap()
             .unwrap();
@@ -3801,7 +3789,7 @@ mod on_unix {
         let died = TurnEnd::Failed {
             message: "pi exited".into(),
             evidence: Evidence::Structured,
-            class: FailureClass::RuntimeExited,
+            class: FailureClass::BrainExited,
         };
         assert_eq!(end, died);
         assert_eq!(next(&mut session.events).await, None);
@@ -4200,7 +4188,7 @@ async fn delivers_pinned_skills_to_pi_without_touching_home() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the path of a real pi-runtime in BYOK_TEST_PI"]
 async fn real_pi_todo_tool_passes_gate_and_emits_wire_progress() {
-    use byok_wire::v9::event::{TodoProgress, todo_progress};
+    use byok_wire::v10::event::{TodoProgress, todo_progress};
 
     let rig = Rig::new();
     let (gate, questions) = gate();
@@ -5443,11 +5431,11 @@ mod real_pi_subagents {
 
 mod track_2a {
     use super::*;
-    use byok_platform::process_tree::ProcessTrees;
-    use byok_runtime::{
+    use byok_brain::{
         PrepareInput, PreparedHistoryMessage, PreparedLaunch, PreparedRole, RateLimitWindow,
         RateLimits,
     };
+    use byok_platform::process_tree::ProcessTrees;
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
     use std::process::Stdio;
@@ -5507,17 +5495,17 @@ mod track_2a {
         let driver = byok_worker::unpinned_pi_driver();
         assert!(driver.descriptor.prepare_input);
         let trees = ProcessTrees::open(&rig.stage.path("records")).unwrap();
-        let runtime = (driver.runtime)(Arc::new(trees));
+        let brain = (driver.brain)(Arc::new(trees));
 
         let mut bad_input = fake_prepare_input(&rig, session_id, "inspect");
         bad_input.scratch = PathBuf::from("relative-scratch");
-        assert!(runtime.prepare(bad_input).await.is_err());
+        assert!(brain.prepare(bad_input).await.is_err());
 
         let input = fake_prepare_input(&rig, session_id, "inspect");
-        let prepared = runtime.prepare(input.clone()).await.unwrap();
-        assert_eq!(prepared.runtime_name, "pi-runtime");
-        assert_eq!(prepared.runtime_version, "0.0.0");
-        assert_eq!(prepared.runtime_commit, "0".repeat(40));
+        let prepared = brain.prepare(input.clone()).await.unwrap();
+        assert_eq!(prepared.brain_name, "pi-runtime");
+        assert_eq!(prepared.brain_version, "0.0.0");
+        assert_eq!(prepared.brain_commit, "0".repeat(40));
         assert!(prepared.tool_names.is_empty());
         assert!(!rig.stage.path("state").join(session_id).exists());
 
@@ -5532,7 +5520,7 @@ mod track_2a {
             expected_request_body_sha256: prepared.body_sha256.clone(),
             hide_built_in_tools: true,
         });
-        let mut session = open(&*runtime, launch.clone()).await.unwrap();
+        let mut session = open(&*brain, launch.clone()).await.unwrap();
         let (events, end) = ask(&mut session, "inspect").await;
         assert_eq!(end, TurnEnd::Completed);
         let info: Value = serde_json::from_str(&text(&events)).unwrap();
@@ -5541,12 +5529,12 @@ mod track_2a {
         session.control.close().await.unwrap();
 
         // Pre-existing session directory is rejected.
-        assert!(open(&*runtime, launch.clone()).await.is_err());
+        assert!(open(&*brain, launch.clone()).await.is_err());
 
         // What the device starts, so the refusals pass the pipe.
         let mut device_launch = rig.launch_of(FAKE.into());
         device_launch.env.insert(stage::FAKE_PI.into(), "1".into());
-        let device = rig.runtime(&device_launch).await;
+        let device = rig.brain(&device_launch).await;
         let mut refused = input.clone();
         refused.provider.temperature = Some(f64::NAN);
         assert_eq!(
@@ -5565,7 +5553,7 @@ mod track_2a {
         // Resume combined with prepared launch is rejected.
         let mut resume_launch = launch;
         resume_launch.resume = Some(SessionRef(session_id.into()));
-        assert!(open(&*runtime, resume_launch).await.is_err());
+        assert!(open(&*brain, resume_launch).await.is_err());
 
         // Digest mismatch fails with FailureClass::InvalidRequest and preserves code text.
         let mismatch_id = "22222222-2222-4222-8222-222222222222";
@@ -5581,7 +5569,7 @@ mod track_2a {
             expected_request_body_sha256: "f".repeat(64),
             hide_built_in_tools: true,
         });
-        let mut mismatch_session = open(&*runtime, mismatch_launch).await.unwrap();
+        let mut mismatch_session = open(&*brain, mismatch_launch).await.unwrap();
         let (_, end) = ask(&mut mismatch_session, "inspect").await;
         match end {
             TurnEnd::Failed {
@@ -5602,7 +5590,7 @@ mod track_2a {
         // Non-empty rateLimits emits Event::RateLimits; empty omits it.
         let mut rl_launch = rig.launch_of(FAKE.into());
         rl_launch.env.insert(stage::FAKE_PI.into(), "1".into());
-        let mut rl_session = open(&*runtime, rl_launch).await.unwrap();
+        let mut rl_session = open(&*brain, rl_launch).await.unwrap();
         let sample = json!({
             "requests": {"limit": 100, "remaining": 42, "resetAfterSeconds": 12.5},
             "retryAfterSeconds": 3.0
@@ -5689,9 +5677,9 @@ mod track_2a {
     async fn real_pi_prepare_rate_limits_and_host_search() {
         let rig = Rig::new();
         let mut launch = rig.launch();
-        let runtime = rig.runtime(&launch).await;
+        let brain = rig.brain(&launch).await;
         // The raw RPC leg must use the same verified executable as the worker.
-        let found = probe(&runtime, launch.clone()).await.unwrap();
+        let found = probe(&brain, launch.clone()).await.unwrap();
         let executable = found.executable;
 
         // 1. Mode::Host web_search filters + structuredContent -> hostReceipt.
@@ -5847,7 +5835,7 @@ mod track_2a {
         let session_id = "33333333-3333-4333-8333-333333333333";
 
         let prep_input = PrepareInput {
-            reasoning: Some(byok_runtime::PreparedReasoning {
+            reasoning: Some(byok_brain::PreparedReasoning {
                 mapped_effort: Some("vendor-medium".into()),
                 thinking_format: Some("openai".into()),
                 supports_reasoning_effort: Some(true),
@@ -5889,24 +5877,24 @@ mod track_2a {
             prompt: "final question".into(),
             hide_built_in_tools: true,
         };
-        let prepared = runtime.prepare(prep_input.clone()).await.unwrap();
-        assert_eq!(runtime.prepare(prep_input.clone()).await.unwrap(), prepared);
+        let prepared = brain.prepare(prep_input.clone()).await.unwrap();
+        assert_eq!(brain.prepare(prep_input.clone()).await.unwrap(), prepared);
         let mut refused = prep_input.clone();
         refused.provider.temperature = Some(2.5);
-        let error = runtime.prepare(refused).await.unwrap_err();
+        let error = brain.prepare(refused).await.unwrap_err();
         assert!(
             matches!(&error, OpenError::Unsupported(why) if why.contains("temperature must be between 0 and 2")),
             "{error}"
         );
-        assert_eq!(prepared.runtime_name, "pi-runtime");
+        assert_eq!(prepared.brain_name, "pi-runtime");
         let manifest: Value =
             serde_json::from_str(include_str!("../src/pi/manifest.json")).unwrap();
-        assert_eq!(prepared.runtime_version, manifest["version"]);
-        assert_eq!(prepared.runtime_commit, manifest["commit"]);
-        assert_eq!(prepared.runtime_commit.len(), 40);
+        assert_eq!(prepared.brain_version, manifest["version"]);
+        assert_eq!(prepared.brain_commit, manifest["commit"]);
+        assert_eq!(prepared.brain_commit.len(), 40);
         assert!(
             prepared
-                .runtime_commit
+                .brain_commit
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         );
@@ -5935,7 +5923,7 @@ mod track_2a {
             expected_request_body_sha256: prepared.body_sha256.clone(),
             hide_built_in_tools: true,
         });
-        let mut session = open(&runtime, launch).await.unwrap();
+        let mut session = open(&brain, launch).await.unwrap();
         let (events, end) = ask(&mut session, "final question").await;
         assert_eq!(end, TurnEnd::Completed);
         let posted = server.await.unwrap();
@@ -5968,7 +5956,7 @@ mod track_2a {
             expected_request_body_sha256: "0".repeat(64),
             hide_built_in_tools: true,
         });
-        let mut tamper_session = open(&runtime, tamper_launch).await.unwrap();
+        let mut tamper_session = open(&brain, tamper_launch).await.unwrap();
         let (_, end) = ask(&mut tamper_session, "final question").await;
         match end {
             TurnEnd::Failed {
@@ -6003,7 +5991,7 @@ fn actor() {
 /// interface here. The token is worth nothing, and Codex is a script.
 mod host_search {
     use super::*;
-    use byok_runtime::SearchFallback;
+    use byok_brain::SearchFallback;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex as StdMutex, PoisonError};
@@ -6159,7 +6147,7 @@ mod host_search {
             .iter()
             .filter_map(|event| {
                 let Event::ToolEnded {
-                    output: Some(byok_runtime::ToolText::Whole(raw)),
+                    output: Some(byok_brain::ToolText::Whole(raw)),
                     ..
                 } = event
                 else {

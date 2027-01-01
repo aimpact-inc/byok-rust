@@ -12,8 +12,8 @@ use crate::base64url::{Base64, decode_secret, encode};
 use crate::hpke::{P256PrivateKey, P256PublicKey};
 use crate::object;
 use crate::typed::{Version, next, optional_text, positive, public_jwk, text};
-use crate::v9::Positive;
-use crate::v9::common::NonEmpty;
+use crate::v10::Positive;
+use crate::v10::common::NonEmpty;
 
 /// Room for a record with three keys and ordinary ids, so its text is written without a copy.
 const RECORD_CAPACITY: usize = 4096;

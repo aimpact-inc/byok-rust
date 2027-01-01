@@ -339,7 +339,7 @@ impl World {
                     run: RunId::new(next.turn.as_str()).unwrap(),
                     setup: Setup {
                         provider: thread.provider().unwrap_or("fast").into(),
-                        runtime: "runtime".into(),
+                        brain: "brain".into(),
                         account: Account::Default,
                         opening: "1".into(),
                         can_resume: true,

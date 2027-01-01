@@ -9,8 +9,8 @@ use super::{MemberBundle, MemberError};
 use crate::base64url::Base64;
 use crate::canonical::canonical_bytes;
 use crate::crypto::{Secret, mac, mac_matches};
-use crate::v9::common::NonEmpty;
-use crate::v9::sealed::SealedChainHead;
+use crate::v10::common::NonEmpty;
+use crate::v10::sealed::SealedChainHead;
 
 const DEVICE_DOMAIN: &[u8] = b"byok-pairing-device-mac-v1\n";
 const CLIENT_DOMAIN: &[u8] = b"byok-pairing-client-mac-v1\n";

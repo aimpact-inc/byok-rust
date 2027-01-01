@@ -17,7 +17,7 @@ use byok_kernel::{InstallationId, TenantId};
 use byok_store::blob_rows;
 use byok_store::blobs::{BlobError, BlobId, Reader, Upload};
 use byok_store::devices::Device;
-use byok_wire::v9::http::{
+use byok_wire::v10::http::{
     BlobDownloadUrlResponse, Body, CreateBlobRequest, CreateBlobResponse, SecretText,
 };
 use bytes::Buf as _;

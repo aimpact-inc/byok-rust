@@ -7,10 +7,10 @@
 //! [`AccountCapacitySnapshot`]. Missing usage telemetry never grants permission for extra fees.
 
 use crate::timestamp::parse_rfc3339_ms;
-use byok_platform::directory::{Directory, FileVersion, ReplaceError};
-use byok_runtime::{
+use byok_brain::{
     AccountUsage, AccountUsageScope, AccountUsageWindow, RateLimitWindow, RateLimits,
 };
+use byok_platform::directory::{Directory, FileVersion, ReplaceError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -32,18 +32,18 @@ pub enum PaceClass {
     Required,
 }
 
-/// Identifies one runtime/account slot managed by a device.
+/// Identifies one brain/account slot managed by a device.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountKey {
-    pub runtime: String,
+    pub brain: String,
     pub account_id: String,
 }
 
 impl AccountKey {
-    pub fn new(runtime: impl Into<String>, account_id: impl Into<String>) -> Self {
+    pub fn new(brain: impl Into<String>, account_id: impl Into<String>) -> Self {
         Self {
-            runtime: runtime.into(),
+            brain: brain.into(),
             account_id: account_id.into(),
         }
     }
@@ -194,13 +194,13 @@ pub enum PaceConfigError {
 impl PaceConfig {
     pub fn account(&self, key: &AccountKey) -> Option<&AccountPaceConfig> {
         self.accounts
-            .get(&key.runtime)
-            .and_then(|runtime| runtime.get(&key.account_id))
+            .get(&key.brain)
+            .and_then(|brain| brain.get(&key.account_id))
     }
 
     pub fn set_account(&mut self, key: AccountKey, config: AccountPaceConfig) {
         self.accounts
-            .entry(key.runtime)
+            .entry(key.brain)
             .or_default()
             .insert(key.account_id, config);
     }
@@ -285,7 +285,7 @@ impl AccountCapacitySnapshot {
         }
     }
 
-    /// Projects a runtime [`AccountUsage`] probe using only declarative [`AccountPaceConfig`].
+    /// Projects a brain [`AccountUsage`] probe using only declarative [`AccountPaceConfig`].
     ///
     /// Missing config, missing window duration match, or unparseable timestamps fall back to
     /// `Unknown`. `AccountUsage` carries no authoritative overage-billing proof, so

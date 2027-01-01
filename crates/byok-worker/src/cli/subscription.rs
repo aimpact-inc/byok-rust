@@ -4,7 +4,7 @@
 //! first. None of these paths ever read, return, or copy raw OAuth token bytes.
 
 use super::app_server;
-use byok_runtime::{
+use byok_brain::{
     AccountCredits, AccountIdentity, AccountStatus, AccountUsage, AccountUsageScope,
     AccountUsageWindow, Launch, OpenError,
 };
@@ -50,18 +50,17 @@ impl Account {
     /// Reads the non-secret quota snapshot through `oar` using `launch.env` verbatim.
     pub(super) async fn usage(
         self,
-        runtime_id: &str,
+        brain_id: &str,
         installation: &Installation,
         launch: &Launch,
         timeout: Duration,
     ) -> Result<AccountUsage, OpenError> {
-        let runtime =
-            oar::runtime(runtime_id).map_err(|error| OpenError::Failed(error.to_string()))?;
+        let brain = oar::runtime(brain_id).map_err(|error| OpenError::Failed(error.to_string()))?;
         let options = AccountUsageReadOptions {
             query: query_options(launch, timeout),
             limit_reset_details: false,
         };
-        let snapshot = runtime
+        let snapshot = brain
             .account_usage(installation, &options)
             .await
             .map_err(|error| OpenError::Failed(error.to_string()))?;
@@ -77,9 +76,9 @@ pub(super) async fn login_status(
     timeout: Duration,
 ) -> Result<AccountStatus, OpenError> {
     use oar::account::AuthStatus;
-    let runtime = oar::runtime(id).map_err(super::failed)?;
+    let brain = oar::runtime(id).map_err(super::failed)?;
     let query = query_options(launch, timeout);
-    let status = runtime
+    let status = brain
         .auth_status(installation, &query)
         .await
         .map_err(super::failed)?;
@@ -291,7 +290,7 @@ mod tests {
             images: false,
             skills: Vec::new(),
             search: None,
-            search_keys: byok_runtime::SearchKeys::default(),
+            search_keys: byok_brain::SearchKeys::default(),
             prepared: None,
         }
     }

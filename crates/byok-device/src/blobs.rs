@@ -7,9 +7,9 @@ use crate::connection::Session;
 use crate::http::{Answer, Ask, HttpError, Request};
 use crate::mailbox::Lost;
 use async_trait::async_trait;
-use byok_wire::v9::Count;
-use byok_wire::v9::common::{BlobRef, ContentHash};
-use byok_wire::v9::http::{
+use byok_wire::v10::Count;
+use byok_wire::v10::common::{BlobRef, ContentHash};
+use byok_wire::v10::http::{
     BlobDownloadUrlResponse, Body as _, CreateBlobRequest, CreateBlobResponse,
 };
 use std::fmt::{self, Write as _};

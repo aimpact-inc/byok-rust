@@ -3,7 +3,7 @@
 
 use super::Listed;
 use crate::memory::{term_counts, tokenize_query};
-use byok_runtime::OpenError;
+use byok_brain::OpenError;
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;

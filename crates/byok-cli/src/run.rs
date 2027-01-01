@@ -4,6 +4,7 @@ use crate::config::{Agent, Config};
 use crate::failure::{Exit, Failure};
 use crate::{pairing, runtime, say, service};
 use byok_device::admission::TaskAdmission;
+use byok_device::brains::{Brains, Candidate, Consent};
 use byok_device::connection::{HttpTransport, Introduction};
 use byok_device::environment;
 use byok_device::executions::Executions;
@@ -12,11 +13,10 @@ use byok_device::identity::{Identity, IdentityError, Secrets, StoredPairing, sto
 use byok_device::mailbox::{Connection, Halt};
 use byok_device::providers::Providers;
 use byok_device::restart::RestartNeeded;
-use byok_device::runtimes::{Candidate, Consent, Runtimes};
 use byok_device::sealed::{MemberError, Membership};
 use byok_device::search::Search;
 use byok_device::tasks::{TaskOutbox, Tasks};
-use byok_device::worker::WorkerRuntime;
+use byok_device::worker::WorkerBrain;
 use byok_device::workspaces::AgentWorkspaces;
 #[cfg(unix)]
 use byok_platform::machine::ignores_hangup;
@@ -277,15 +277,15 @@ async fn begin(
     let restart = homes.restart_needed();
     let env = environment::of_agents(std::env::vars_os());
     let workers = homes.workers(worker);
-    let known = workers.runtimes(env.clone()).await.map_err(failed)?;
+    let known = workers.brains(env.clone()).await.map_err(failed)?;
     let candidates = candidates(known, allowed.agents, allowed.without_asking)?;
     let names: Vec<_> = candidates.iter().map(|one| id(one).to_owned()).collect();
-    let runtimes = Runtimes::new(candidates, providers)
+    let brains = Brains::new(candidates, providers)
         .with_search(search)
         .with_consent(consent(allowed.without_asking))
         .with_device_accounts(&homes)
         .map_err(failed)?;
-    let scan = runtimes
+    let scan = brains
         .scan(&homes, env.clone(), HOST_APPROVES)
         .await
         .map_err(failed)?;
@@ -328,7 +328,7 @@ async fn begin(
     if allowed.without_asking {
         say("the agents work without asking you, as the config file says");
     }
-    let admission = TaskAdmission::new(runtimes, env, HOST_APPROVES, blobs, outbox.clone());
+    let admission = TaskAdmission::new(brains, env, HOST_APPROVES, blobs, outbox.clone());
     let workspaces = Arc::new(AgentWorkspaces::new(&homes, Arc::new(admission)));
     let executions = Executions::open(homes, Arc::new(journal), workspaces, outbox.clone());
     let executions = executions.await.map_err(failed)?;
@@ -384,7 +384,7 @@ async fn end(running: &Running, delivers: bool) -> Result<(), Failure> {
 }
 
 fn id(candidate: &Candidate) -> &str {
-    candidate.runtime.descriptor().id.as_str()
+    candidate.brain.descriptor().id.as_str()
 }
 
 pub(crate) fn consent(without_asking: bool) -> watch::Receiver<Consent> {
@@ -396,20 +396,19 @@ pub(crate) fn consent(without_asking: bool) -> watch::Receiver<Consent> {
     watch::channel(consent).1
 }
 
-/// The `known` runtimes, or those that `named` says, in its order. One that cannot ask is left out
+/// The `known` brains, or those that `named` says, in its order. One that cannot ask is left out
 /// when the user has not let the agents work without asking.
 pub(crate) fn candidates(
-    known: Vec<WorkerRuntime>,
+    known: Vec<WorkerBrain>,
     named: &[Agent],
     without_asking: bool,
 ) -> Result<Vec<Candidate>, Failure> {
-    let known = known.into_iter().map(|runtime| Candidate {
-        runtime: Arc::new(runtime),
+    let known = known.into_iter().map(|brain| Candidate {
+        brain: Arc::new(brain),
         executable: None,
     });
-    let may_run = |candidate: &Candidate| {
-        without_asking || !candidate.runtime.descriptor().only_without_asking
-    };
+    let may_run =
+        |candidate: &Candidate| without_asking || !candidate.brain.descriptor().only_without_asking;
     let (known, held): (Vec<_>, Vec<_>) = known.partition(may_run);
     if named.is_empty() {
         return Ok(known);

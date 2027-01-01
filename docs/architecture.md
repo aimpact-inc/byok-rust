@@ -19,7 +19,7 @@ flowchart TB
   end
   subgraph ports[合约与适配]
     store[byok-store]
-    runtime[byok-runtime]
+    brain[byok-brain]
     platform[byok-platform<br/>唯一允许 unsafe]
   end
   subgraph pure[纯规则]
@@ -31,15 +31,15 @@ flowchart TB
   channels --> bots & host & store
   bots --> host & store
   host --> store & wire
-  device --> store & wire & runtime & platform
-  worker --> runtime & platform
+  device --> store & wire & brain & platform
+  worker --> brain & platform
   remote --> wire & relay & platform
   store --> kernel
-  runtime --> kernel
+  brain --> kernel
   device -. 启动进程 .-> worker
 ```
 
-`byok-device` 和 `byok-worker` 之间没有编译依赖，只有进程边界。两边说的帧和编解码在 `byok_runtime::pipe`，因为它就是合约跨进程的形式。对设备来说，worker 只是一个普通的 `Runtime`。daemon 里不链接任何 agent 库，agent 崩溃或升级不影响 daemon 的账本。
+`byok-device` 和 `byok-worker` 之间没有编译依赖，只有进程边界。两边说的帧和编解码在 `byok_brain::pipe`，因为它就是合约跨进程的形式。对设备来说，worker 只是一个普通的 `Brain`。daemon 里不链接任何 agent 库，agent 崩溃或升级不影响 daemon 的账本。
 
 worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过 `ProcessTrees`，工具脱离出去的进程 `oar` 也看不全。所以这类 driver 的 `close()` 只负责好好收尾，从不声称进程已经结束；证明由设备给出，靠它手里 worker 的那棵进程树。
 
@@ -51,9 +51,9 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 - Claude Code 用 `acceptEdits`，另外放行 `WebFetch` 和 `WebSearch`。它只读用户自己的设置（`--setting-sources=user`），不读工作目录里的 `.claude`、`.mcp.json` 和 `CLAUDE.md`。用户的 `allow`、`ask` 和 `deny` 规则仍然有效，`defaultMode` 不生效，要等 `oar` 支持沿用才能补上。它读不了工作目录以外的文件，所以在自己目录里跑的读者看不到 home 里的其他文件，记忆要用 `memory_recall` 读。
 - 内置 Pi 没有自己的配置，也没有沙箱，所以由 worker 拒绝：命令一条都不跑，`write` 和 `edit` 只写工作目录，也不写里面的 `.git` 和 `.agents`，见[内置 agent 的工具](#内置-agent-的工具)。已知的不同：它能写工作目录里的 `.codex`，Codex 把它设成只读；理由见 [ADR-0004](adr/0004-runtime-contract-and-worker.md)。
 
-用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`Runtimes::with_consent` 收下这个开关，可以只对指定的 agent 打开，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
+用户可以在设备上打开“不问直接执行”，见 [ADR-0004](adr/0004-runtime-contract-and-worker.md) 第 7 条。`Brains::with_consent` 收下这个开关，可以只对指定的 agent 打开，每个 offer 重新看一次，所以收回以后，下一个任务就按原来的规则跑；正在跑的任务做完为止，要立刻停下就取消它。`byok` 的开关是配置文件里的 `run-without-asking = true`，下次启动生效，启动和 `byok doctor` 都会说出来。
 
-**只读的 agent。** Bot 的主对话只协调、不动手；只有别人的话的回合（`Authority::Outside`）在哪个线程都一样。offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 runtime 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行；远端 MCP server 的 `readOnlyHint` 不可信（`Tools::trusts_read_only_hint` 返回 `false`），只读会话拿不到任何远端工具（[ADR-0013](adr/0013-plugin-package.md)）：
+**只读的 agent。** Bot 的主对话只协调、不动手；只有别人的话的回合（`Authority::Outside`）在哪个线程都一样。offer 里写 `coordinator: true`，设备把它变成 `Launch::read_only`。做不到的 brain 在认领前拒绝，代码是 `coordinator_unsupported`。用户平时允许 agent 做的事在这里不算数，用户自己的 MCP 服务也不给。设备的工具只给不改东西的，由 `Gateway::serve` 一处决定，driver 不用再筛；`submit_result` 只影响这次任务，所以由 `Tools::is_for_read_only` 放行；远端 MCP server 的 `readOnlyHint` 不可信（`Tools::trusts_read_only_hint` 返回 `false`），只读会话拿不到任何远端工具（[ADR-0013](adr/0013-plugin-package.md)）：
 
 - 内置 Pi 只留 `read`、`web_fetch`、`todo` 和 `subagent`（`todo` 仅改写本会话内存中的待办清单，不触及外部状态，非并行；`subagent` 继承只读限制，传 `readOnly: false` 一律拒绝，且不向下嵌套）。
 - Claude Code 只留读文件和查网页的工具（`--tools`），查网页不用问。列出留下的，不列禁掉的，这样以后新增的命令工具也不会漏过去。
@@ -64,13 +64,13 @@ worker 直接链接 `oar` 来驱动外部 CLI。CLI 由 `oar` 启动，不经过
 - 先比 `profileRevision`，再比 `hostRevision`：更新的收下（`applied`），一样的不动（`idempotent`），更旧的不收（`stale`），同一版本内容却不同也不收（`conflict`）。回复走 `PUT /byok/agent-home-projections/{requestId}/completion`，Host 存好之后设备才确认消息。同一个请求再来，回复不变。
 - 设备只认 `bot-profile.v1`。别的内容，或者和哈希对不上的，就不确认，游标停在那里，直到设备升级；新的内容格式要先有新的 capability，Host 才能发。
 - offer 写的版本和设备存的不一样，认领前就拒绝，没有代码；设备的版本更旧时可以重试，因为新的可能还在路上。从来没收到过指令的 agent 照常运行。
-- 会话记得自己开始时的 runtime、指令，和用户有没有让它不问直接执行。恢复时有一样不同，或者设备不认识这个会话，就拒绝，代码是 `reader_session_unavailable`，不可重试，Host 随即换新会话。Codex 和 Claude Code 自己发现不了指令换过。设备升级到有这份记录的版本之前开始的会话，也算不认识，会这样被拒绝一次。
+- 会话记得自己开始时的 brain、指令，和用户有没有让它不问直接执行。恢复时有一样不同，或者设备不认识这个会话，就拒绝，代码是 `reader_session_unavailable`，不可重试，Host 随即换新会话。Codex 和 Claude Code 自己发现不了指令换过。设备升级到有这份记录的版本之前开始的会话，也算不认识，会这样被拒绝一次。
 
 内置 Pi 是另一个可执行文件 pi-runtime，worker 经标准输入输出驱动它，并替它执行工具。
 
-**本机技能库。** `byok_device::skills::Skills` 从本机目录读取并校验符合 `agentskills.io` 格式的技能文件夹（拒绝符号链接、硬链接和非法前置字段，剥离 `allowed-tools`/`compatibility`/`metadata`），对每个文件算 SHA-256 锁定。带 `requiredSkills` 的 offer 在认领前校验并投影到本次执行的 `scratch`：设备没有的技能以 `offer_capability_missing` 拒绝，锁定后文件被改动、增删或替换为链接的以 `context_hash_mismatch` 拒绝。worker 按各 runtime 的方式交付且不改用户自己的 agent 配置：内置 Pi 写进 `pi.json` 的 `skills` 数组并在恢复会话时校验一致；Claude Code 写进 `scratch` 下的 `--plugin-dir`；Codex 临时复制到 `<cwd>/.agents/skills/byok-*` 并在会话结束时清理。
+**本机技能库。** `byok_device::skills::Skills` 从本机目录读取并校验符合 `agentskills.io` 格式的技能文件夹（拒绝符号链接、硬链接和非法前置字段，剥离 `allowed-tools`/`compatibility`/`metadata`），对每个文件算 SHA-256 锁定。带 `requiredSkills` 的 offer 在认领前校验并投影到本次执行的 `scratch`：设备没有的技能以 `offer_capability_missing` 拒绝，锁定后文件被改动、增删或替换为链接的以 `context_hash_mismatch` 拒绝。worker 按各 brain 的方式交付且不改用户自己的 agent 配置：内置 Pi 写进 `pi.json` 的 `skills` 数组并在恢复会话时校验一致；Claude Code 写进 `scratch` 下的 `--plugin-dir`；Codex 临时复制到 `<cwd>/.agents/skills/byok-*` 并在会话结束时清理。
 
-**插件包。** `byok_device::plugins::Plugins` 按公开的 Agent Plugins 1.1.0 布局读取与管理插件文件夹（`plugin.json`、可选 `skills/<name>/SKILL.md`、可选 `mcp.json`，不接受自定义 `byok.plugin.json` 或专用字段，见 [ADR-0013](adr/0013-plugin-package.md)）。全包拒绝符号链接与非法 `plugin.json`；`hooks.json`、`stdio`/`sse` server、带固定 `headers` 的远端 server 以及单个非法或与现有插件/用户/产品重名的技能或 server 按项跳过并报告诊断，其余有效项照常安装。采用预览—复制—摘要核对流程：`preview` 对待装内容算规范 SHA-256 摘要，`install` 先复制到设备独占目录 `<root>/plugins/installed/<name>/<gen>/` 再对副本重算摘要并比对，源目录在预览与安装之间被改动则拒绝，安装后改动或删除源目录不影响已装副本。技能不加前缀交给 `Skills`，远端 `streamable-http` MCP server 不加前缀注册进 `RemoteMcpStore`（初始 0 条允许名单，经 `Toolsets::plugins` / `Toolsets::with_plugins` 接入任务与 `conn.hello`，wire v9 不变，只读主对话拿不到插件工具）；升级原子切换至新世代目录（运行中任务用旧副本做完，工具集摘要变更的会话按 I12 重新开启，URL 不变时保留用户凭据与允许名单，URL 变更或删除插件时同步清掉技能副本、远端注册、允许名单与 `KeyStore` 密钥）。
+**插件包。** `byok_device::plugins::Plugins` 按公开的 Agent Plugins 1.1.0 布局读取与管理插件文件夹（`plugin.json`、可选 `skills/<name>/SKILL.md`、可选 `mcp.json`，不接受自定义 `byok.plugin.json` 或专用字段，见 [ADR-0013](adr/0013-plugin-package.md)）。全包拒绝符号链接与非法 `plugin.json`；`hooks.json`、`stdio`/`sse` server、带固定 `headers` 的远端 server 以及单个非法或与现有插件/用户/产品重名的技能或 server 按项跳过并报告诊断，其余有效项照常安装。采用预览—复制—摘要核对流程：`preview` 对待装内容算规范 SHA-256 摘要，`install` 先复制到设备独占目录 `<root>/plugins/installed/<name>/<gen>/` 再对副本重算摘要并比对，源目录在预览与安装之间被改动则拒绝，安装后改动或删除源目录不影响已装副本。技能不加前缀交给 `Skills`，远端 `streamable-http` MCP server 不加前缀注册进 `RemoteMcpStore`（初始 0 条允许名单，经 `Toolsets::plugins` / `Toolsets::with_plugins` 接入任务与 `conn.hello`，wire v10 不变，只读主对话拿不到插件工具）；升级原子切换至新世代目录（运行中任务用旧副本做完，工具集摘要变更的会话按 I12 重新开启，URL 不变时保留用户凭据与允许名单，URL 变更或删除插件时同步清掉技能副本、远端注册、允许名单与 `KeyStore` 密钥）。
 
 `byok-host` 和 `byok-device` 互不依赖。Personal Host 由 `byok-cli` 或产品把两者装在一起。
 
@@ -159,16 +159,16 @@ sequenceDiagram
 
 身份属于别的 Host、还没配对完或者已经重新配对时，也会停下，但 Host 没说过任务要结束，所以本地的任务不动。收发文件按 Host、租户和设备 id 命名：重新配对后 Host 从头编号，旧游标会一直得到 409。账本也按同样的办法命名，别的 Host 不能收到旧任务的结果。存指令的文件也一样，因为别的 Host 从头数版本。新的配对完成后，`HttpTransport::remove_old_files` 删掉别的登记留下的这些文件。
 
-换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v9。
+换令牌、排队和收发都不看任务内容。读任务内容的是 `byok_device::tasks`：`Tasks` 把 Host 的消息交给 `Executions`，`TaskOutbox` 把执行的话写成 wire v10。
 
 - 设备做不到的要求在 claim 之前用固定的 code 拒绝，都不可重试。`Assignment::plain` 写出 offer 的每个字段，wire 加字段时编译不过，要先有人决定怎么办。
-- wire v9 没有给输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
+- wire v10 没有给输入准备、provider 配置和 memory intent 留拒绝的回复。设备不确认它们，游标停在那里，后面的任务照常进行。
 - Host 用 `not_permitted` 拒绝终态时，claim 可能还没到。claim 和终态隔 2 秒再发，间隔逐次加倍，最多 8 次，之后等下次启动。
 - Host 永远不会收的终态（`payload_invalid`、`limit_exceeded` 等）换成一条不带内容的终态，只换一次。账本留着原来那条，所以重启后会再走一遍。
-- 指令可以放在 Host 的 blob 里。`TaskAdmission` 选好 runtime 之后、claim 之前下载，核对长度和 SHA-256。暂时下不到就以可重试的原因拒绝；内容不符、Host 没有、超过 8 MiB 都不可重试。
+- 指令可以放在 Host 的 blob 里。`TaskAdmission` 选好 brain 之后、claim 之前下载，核对长度和 SHA-256。暂时下不到就以可重试的原因拒绝；内容不符、Host 没有、超过 8 MiB 都不可重试。
 - 一个任务的事件超过 64 MiB 就失败，不可重试（`executions::MOST_OUTPUT_BYTES`）。工具的值最多按 64 KiB 算，因为 Host 只看到这么多。
-- claim 带上选中的 runtime 会什么，以及准入用了多久。Host 只对说了会 steer 的任务发 `task.steer`。
-- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。加密的任务不传，只有密封的开头和结尾。Codex 启动时带 `-c tools.update_plan.enabled=true`，driver 将其根线程的 `turn/plan/updated` 投影为 `update_plan` 工具调用对；Claude Code 放行并透传 `TodoWrite`；内置 Pi 的 `todo` 工具把每次成功调用的完整任务列表放进 `details.tasks`，经 `pi/session.rs` 投影为 `output.result.details.tasks`；三者共用 `byok_wire::v9::event::todo_progress` 折叠成 `{ done, total }`。
+- claim 带上选中的 brain 会什么，以及准入用了多久。Host 只对说了会 steer 的任务发 `task.steer`。
+- `task.progress` 只供观看，不影响任务。工具的输入输出太长或者嵌套超过 127 层时，只发开头和结尾，完整的值存到 Host 的 blob 里。上传时后面的事件排队，终态不等它；传不上去就在事件里写明原因。加密的任务不传，只有密封的开头和结尾。Codex 启动时带 `-c tools.update_plan.enabled=true`，driver 将其根线程的 `turn/plan/updated` 投影为 `update_plan` 工具调用对；Claude Code 放行并透传 `TodoWrite`；内置 Pi 的 `todo` 工具把每次成功调用的完整任务列表放进 `details.tasks`，经 `pi/session.rs` 投影为 `output.result.details.tasks`；三者共用 `byok_wire::v10::event::todo_progress` 折叠成 `{ done, total }`。
 
 加密的部分有固定位置：`TaskOutbox::assignment` 打开 offer，`Tasks` 打开 steer，报告、进度和审批问题出去时都经过 `tasks.rs` 的 `protect`。密钥在 `byok_device::sealed` 的 `Keyring`，设备现在是不是成员由 `Membership` 回答。没有密钥的设备一律用 `sealed_key_unavailable` 拒绝要求加密的任务。
 
@@ -186,13 +186,13 @@ sequenceDiagram
 
 ## 准入
 
-`byok_device::runtimes` 在认领之前选好 runtime，填好 `Launch`。做不到的在这里拒绝，任务还能去别的设备。
+`byok_device::brains` 在认领之前选好 brain，填好 `Launch`。做不到的在这里拒绝，任务还能去别的设备。
 
-- Host 点名了 runtime，就用那一个。让设备自己选时，按产品给的顺序取第一个能跑的。
-- 用 agent 自己的登录：`device-default` 什么都不改，`subscription` 指定模型，并要求登录的确是订阅，免得改走按量付费的 key。说不出登录是不是订阅的 agent 用 `adapter-model` 指定模型。能选的模型由 `Runtime::models` 向 agent 查询。
-- 用 byok 的服务：`byok-profile` 从本机的档案里取地址、模型和 key。没有 runtime 支持 `byok`，所以拒绝。
+- Host 点名了 brain，就用那一个。让设备自己选时，按产品给的顺序取第一个能跑的。
+- 用 agent 自己的登录：`device-default` 什么都不改，`subscription` 指定模型，并要求登录的确是订阅，免得改走按量付费的 key。说不出登录是不是订阅的 agent 用 `adapter-model` 指定模型。能选的模型由 `Brain::models` 向 agent 查询。
+- 用 byok 的服务：`byok-profile` 从本机的档案里取地址、模型和 key。没有 brain 支持 `byok`，所以拒绝。
 - 选好后 `probe` 一次：选项按 `Descriptor` 核对，和 `open` 用同一个函数；再确认程序在哪、能不能启动、版本够不够。CLI 按用户的 `PATH` 和常见安装位置找，内置 Pi 的位置由产品给。
-- 拒绝带 wire v9 的代码和能不能重试。原因里不写本机路径，也不引用 agent 的原话。
+- 拒绝带 wire v10 的代码和能不能重试。原因里不写本机路径，也不引用 agent 的原话。
 
 Codex 要先问过自己的服务，才说得出登录是不是订阅，所以断网时答案是“没查到”，可以重试。
 
@@ -283,13 +283,13 @@ sequenceDiagram
 
 运行时只有在能确认整个成功回合由同一模型作答时，才在 `TurnEnded(Completed)` 前发出一次 `Event::ResponseModel`。配置名、请求的 model、服务 URL、Agent 对话和输出里的自述都不能证明实际使用了哪个模型。这里的证据限于服务通过结构化响应报告的 ID，不能验证网关背后运行的权重。
 
-Pi 驱动只读当前 turn 的 assistant `message_end.message.responseModel`。普通工具往返要求每个请求都有对应的答复、同一个非空模型 ID，且请求记录完整。缺失、重试造成的歧义、多模型、压缩、子代理、请求或用量记录超限和中断都不认定单一模型。事件队列没有余量时保留正常完成通知，省略身份。此前的模型名不会带到下一个回合。设备只将完整回合的身份写进 wire v9 已有的 `task.complete.usage.model`。逐步用量与实时进度没有独立的模型证据，不能倒填。
+Pi 驱动只读当前 turn 的 assistant `message_end.message.responseModel`。普通工具往返要求每个请求都有对应的答复、同一个非空模型 ID，且请求记录完整。缺失、重试造成的歧义、多模型、压缩、子代理、请求或用量记录超限和中断都不认定单一模型。事件队列没有余量时保留正常完成通知，省略身份。此前的模型名不会带到下一个回合。设备只将完整回合的身份写进 wire v10 已有的 `task.complete.usage.model`。逐步用量与实时进度没有独立的模型证据，不能倒填。
 
 使用方应在 Host 确认任务成功后，以 tenant、AttemptId 和提交的结果摘要关联模型证据。单独收到内容或看到实时事件，不能证明相应执行已提交。直接消费运行时的调用者也必须等到回合成功结束。没有可靠的模型身份时，需要不同模型的业务规则应保持未满足。
 
 ## 内置 agent 的工具
 
-内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write`、`web_fetch` 和 `todo`，并由 `byok_worker::pi` 在父会话额外提供 `subagent`（见 [ADR-0016](adr/0016-pi-subagents.md)）。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。`todo` 为每个会话维护独立的内存待办清单（支持 `create`、`update`、`list`、`get`、`delete`、`clear` 及状态机与依赖环校验），失败时不改状态；成功时把完整清单放在 `Answer.details` 里，经 pi-runtime 的 `externalToolResult` 透传而不发给模型，再由 driver 投影为 wire v9 的 `output.result.details.tasks`。`subagent` 经共享的 `ProcessTrees` 派生独立的一次性 `pi-runtime` 子进程并行执行子任务（同时最多 4 个、在途排队最多 16 个、嵌套深度固定为 1，子进程配置显式关闭内置搜索 `"search": false` 且不继承父会话 `instructions`/`skills`，不暴露 `subagent`/`todo`/`mcp__byokagentresult__*`/`mcp__byokagentmessage__*`，并将逐次请求的 `request_usage` 实时并入父任务 `Event::Usage`）。
+内置 agent pi-runtime 自己不带文件和命令工具，由 `byok_worker::tools` 提供 `read`、`bash`、`edit`、`write`、`web_fetch` 和 `todo`，并由 `byok_worker::pi` 在父会话额外提供 `subagent`（见 [ADR-0016](adr/0016-pi-subagents.md)）。前四个移植自 TS 版 Pi 1.9.1，模型看到的名字、参数、说明、结果文本和截断都一样；`tests/pi_golden` 用同一组输入跑过 TS 版 Pi，测试逐条比较。`web_fetch` 直接从 worker 经 HTTP(S) 读取公开网页正文（不执行脚本，拒绝本机和内网地址及重定向，长正文截断至 2000 行或 50 KB，避开 pi-runtime 保留的 `web_read` / `web_search`）。`todo` 为每个会话维护独立的内存待办清单（支持 `create`、`update`、`list`、`get`、`delete`、`clear` 及状态机与依赖环校验），失败时不改状态；成功时把完整清单放在 `Answer.details` 里，经 pi-runtime 的 `externalToolResult` 透传而不发给模型，再由 driver 投影为 wire v10 的 `output.result.details.tasks`。`subagent` 经共享的 `ProcessTrees` 派生独立的一次性 `pi-runtime` 子进程并行执行子任务（同时最多 4 个、在途排队最多 16 个、嵌套深度固定为 1，子进程配置显式关闭内置搜索 `"search": false` 且不继承父会话 `instructions`/`skills`，不暴露 `subagent`/`todo`/`mcp__byokagentresult__*`/`mcp__byokagentmessage__*`，并将逐次请求的 `request_usage` 实时并入父任务 `Event::Usage`）。
 
 只有 `read` 和 `web_fetch` 标为只读，可以并行，也可以重跑；`subagent` 声明 `parallel: true` 以支持并行派发，但并非只读且不可重跑（崩溃恢复时直接丢弃未完成轮次，不重放）；`todo` 改写本会话状态所以非并行。只读模式（`Launch::read_only`）下 `todo` 和 `subagent` 均予放行，`subagent` 强制继承只读并拒绝 `readOnly: false`；可写父任务若为某次子 Agent 传 `readOnly: true`，该子 Agent 只拿到 `read` 和 `web_fetch` 且不给任何 MCP 工具（[ADR-0013](adr/0013-plugin-package.md)）。driver 把内置工具排在 Host 的 MCP 工具前面，合成一份清单（最多 128 个，含 `subagent`；预先准备输入隐藏内置工具时不含内置工具）；两种工具走同一条路，先问 `ToolGate` 再执行。pi-runtime 发请求时按名字重排。driver 不声明 `variesBySession`：它把 Host 的 MCP 工具移到清单最后，换角色时能多共用一段缓存，但实测的 4B 模型在有答案时仍继续调用这些工具，停在等用户批准。这组定义对所有 session、目录和系统都相同：厂商按字节缓存对话的开头，定义一变，用户就要为整段历史重新付费。
 
@@ -303,7 +303,7 @@ Pi 驱动只读当前 turn 的 assistant `message_end.message.responseModel`。�
 
 **范围。** 任务点名了范围（`Launch::file_scope`），`read`、`edit` 和 `write` 就只能用范围里的目录，每个目录可以设成只读。路径上有符号链接或 junction 就拒绝，调用中途换上的也一样，因为每一级都从上一级的句柄打开。硬链接可以用：pnpm、uv 装的依赖就是硬链接，而写入会换成新文件，不动其他名字下的内容。
 
-**`bash` 不是沙箱，有范围时也不是。** 命令能读写用户的每个文件，也能联网，检查路径管不住它。所以没有 `ToolGate` 时，`byok_runtime::open` 拒绝范围，让每条命令都由 Host 决定。TS 版同样只在 Host 接管审批时接受范围。
+**`bash` 不是沙箱，有范围时也不是。** 命令能读写用户的每个文件，也能联网，检查路径管不住它。所以没有 `ToolGate` 时，`byok_brain::open` 拒绝范围，让每条命令都由 Host 决定。TS 版同样只在 Host 接管审批时接受范围。
 
 **进程。** 命令被取消、超时，或者调用方不再等它，会先结束整棵进程树再返回。命令正常结束后，它留在后台的进程（`npm run dev &`）继续运行，下一条命令可以访问。shell 退出后，输出停顿 100 毫秒，调用就返回，即使后台进程还占着管道。返回时关闭管道，后台进程之后再写 stdout 或 stderr 会失败，写日志的服务要先重定向到文件，这些都和 Pi 一样。
 
@@ -360,7 +360,7 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 - **启动时定下的租户不变。** 运行中换了租户，正在跑的任务做完为止，新的请求得到 `HomeError::OtherTenant`，重启设备以后才用新租户的 home。
 - **说不清就停下。** 记号读不懂，或者同一个租户的目录在两处都有，就不给 home，也不移动，任务的拒绝理由里写明是哪个文件。
 
-**不是每个 runtime 都能挡住读者写记忆。** 设备在开始时和 agent 的进程都结束后比较 `MEMORY.md` 和 `notes/`，把改动写进报告的 `agentHomeMemoryChange`。取消和超时的报告不等进程结束，写 `unmeasured`。产品让 Host 批准工具时，Pi 的文件工具写不了 home，但 `bash` 照样能写。没有人批准、用户也没有打开“不问直接执行”时，Pi 不跑命令，只能写 `runs/<任务 id>/`。读者看到的是正在用的文件，没有快照。
+**不是每个 brain 都能挡住读者写记忆。** 设备在开始时和 agent 的进程都结束后比较 `MEMORY.md` 和 `notes/`，把改动写进报告的 `agentHomeMemoryChange`。取消和超时的报告不等进程结束，写 `unmeasured`。产品让 Host 批准工具时，Pi 的文件工具写不了 home，但 `bash` 照样能写。没有人批准、用户也没有打开“不问直接执行”时，Pi 不跑命令，只能写 `runs/<任务 id>/`。读者看到的是正在用的文件，没有快照。
 
 有些事当前进程再也证明不了：没有释放就丢掉的 `HomeLease`、丢掉后结束不了的 worker、panic 的执行。它们列在 `Homes::restart_needed` 里，用户重启设备程序即可。只有涉及的那个 agent 受影响。
 
@@ -387,7 +387,7 @@ Agent home 由 `AgentWorkspaces` 按执行保存，确认 worker 结束后才放
 
 远端 `streamable-http` MCP server 由网关连接与托管（`gateway::RemoteServer`、`gateway::RemoteMcpStore`、`gateway::RemotePermission`、`gateway::RemoteApprover`、`gateway::OAuthOpener` 与 `toolsets::RemoteToolset`）：支持无认证、API Key / Bearer Token 以及交互式浏览器 OAuth 2.1（`RemoteAuth::OAuth` + `RemoteMcpStore::login_oauth`，按 RFC 9728 / RFC 8414 发现元数据、可选 RFC 7591 动态注册、强制 PKCE `S256` + RFC 8707 `resource` 绑定与 `127.0.0.1` 回环回调，到期或收到 HTTP 401 时按 server 串行单飞刷新并轮换持久化，所有凭据与 OAuth 令牌均只保存在系统密钥库 `KeyStore` 并绑定规范化 URL 的 SHA-256，不落明文文件、日志或 `Debug`，且拒绝规范里携带固定 `headers` 与 HTTP 重定向，见 [ADR-0013](adr/0013-plugin-package.md)）；`POST` 同时支持 `application/json` 和 `text/event-stream` 应答，传播 `MCP-Protocol-Version` 与 `Mcp-Session-Id`，并执行 `Limits.answer_bytes` 和 `Limits.time`；允许名单按 `(canonical_server_url, tool_name)` 原子持久化在设备根目录（Host 不能经 wire 修改），命中则直接执行，未命中则经审批回调决定 `AllowOnce`、`AlwaysAllow` 或 `Deny`，URL 变更后旧项失效并清除旧 OAuth 令牌与密钥，删掉 server 时同步清除其允许名单与密钥库条目；断开时中止在途调用与刷新、尽力发送 `DELETE` 并确定性拒绝后续调用；工具列表在会话开启时经 `Listed::from_mcp_tools` 固化并在续接时校验摘要（I12）；只读会话拿不到任何远端工具（即便远端自报 `readOnlyHint: true`）。
 
-runtime 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问两处。组合的一方要让同一次调用只打扰用户一次。
+brain 自己有 `ToolGate` 时（内置 Pi），网关里的工具会先后问两处。组合的一方要让同一次调用只打扰用户一次。
 
 ### 任务的结果文档
 
@@ -439,7 +439,7 @@ offer 用 `requiredToolsets` 点名工具集，只有名字，没有定义。定
 
 程序启动时检查静态数据：名字不重复，server 名字不能只差 `-`、`_` 或大小写，audience 要在断言的列表里。有工具集的设备在 hello 里报出名字（`configuredToolsets`）。能力 `host-mcp-task-context` 要两边都有才报：设备每次连接先读一次 Host 的 `GET /byok/capabilities`，Host 没有声明它、五秒内没有回答，或者回答读不懂，这次连接就不报，别的照常。offer 点了设备没有的工具集，设备在认领之前拒绝，不带代码，可以重试，和 TS 一样；不支持 MCP 的 agent 也在认领之前拒绝。
 
-**设备和服务之间的合约。** 它属于产品，不是 wire v9 的一部分。设备发 `POST <路径>`，正文是 JSON：
+**设备和服务之间的合约。** 它属于产品，不是 wire v10 的一部分。设备发 `POST <路径>`，正文是 JSON：
 
 | 字段 | 内容 |
 | --- | --- |
@@ -572,7 +572,7 @@ sequenceDiagram
 
 ### 渠道
 
-`byok_bot_collaboration::messaging` 让主人在聊天平台上和 Bot 说话。平台实现 `Platform`，它只验证和翻译，Host 作决定，规则在 `rules/messaging.rs`。Telegram 和 Discord 由 `byok-channels` 实现，别的平台由产品实现。
+`byok_bot_collaboration::messaging` 让主人在聊天平台上和 Bot 说话。平台实现 `Platform`，它只验证和翻译，Host 作决定，规则在 `rules/messaging.rs`。`byok-channels` 提供[十种聊天连接及 onboarding](../crates/byok-channels/bridge/README.md)，产品也可以自行实现 Platform。
 
 ```mermaid
 stateDiagram-v2
@@ -589,12 +589,12 @@ stateDiagram-v2
 - **路。** 先用主人那条消息的回复凭据；过期了，走主人允许过的地址；都没有就不发，主人在应用里看。回合结束时回复凭据已经过期，也留下一条“太晚了”的记录，主人允许地址以后可以再发。撤回允许，等着的消息立刻作废。
 - **凭据。** 回复凭据只在收到的那条消息的行里，发送时才读出来；过期或没有东西再需要它，就删掉。动作的记录和 `Messaging::received` 的列表里都没有它。
 - **发什么。** 主线程的答案、提问和卡片。别的线程只发一条“需要你”，内容在应用里看。
-- **谁能说话。** 只有适配器验证过、并且是 Bot 主人的人能开始回合。别人、别的 Bot、群里的消息什么都不会开始。没验证的人和不是主人的人，每个对话只留最近 50 条记录，最多 30 天，和主人的消息不在同一行。
-- **转发和引用。** 主人转发或引用的别人的话，适配器放进 `Incoming::quoted`，不能放进 `text`。Bot 收到的是标明“别人的话”的数据。主人只转发、自己一个字没写，这个回合的权限是 `Outside`：可以回答和提问，不能要求动作和规则，在哪个线程都没有能改东西的工具。做不到只读的 runtime 不接这样的回合。
+- **谁能说话。** 只有适配器验证过、并且是 Bot 主人的人能开始回合。群和话题需要独立的授权和明确的点名或回复，见 [ADR-0029](adr/0029-brain-and-chat.md)。没验证的人和不是主人的人，每个对话只留最近 50 条记录，最多 30 天，和主人的消息不在同一行。
+- **转发和引用。** 主人转发或引用的别人的话，适配器放进 `Incoming::quoted`，不能放进 `text`。Bot 收到的是标明“别人的话”的数据。主人只转发、自己一个字没写，这个回合的权限是 `Outside`：可以回答和提问，不能要求动作和规则，在哪个线程都没有能改东西的工具。做不到只读的 brain 不接这样的回合。
 
 `Messaging::due` 列出该发的，产品给每条开一个任务去调用 `Messaging::send`，因为它要等平台。
 
-**Telegram 和 Discord。** 产品用 token 换来一个 `Bot`，按租户加进 `Channels`，再给 `Bot::listen` 开一个任务。产品另外实现两个接口：`Desk` 说一个平台账号是谁、和哪个 Bot 说话，`Words` 写发出去的文案。
+**原生 Telegram 和 Discord 私聊。** 产品用 token 换来一个 `Bot`，按租户加进 `Channels`，再给 `Bot::listen` 开一个任务。产品另外实现两个接口：`Desk` 说一个平台账号是谁、和哪个 Bot 说话，`Words` 写发出去的文案。
 
 - **收。** 只收真人的私聊文字，没绑定的账号由产品决定要不要配对。Telegram 的更新等 Host 存好才确认，进程中途退出不丢。Discord 短暂断线会补上，进程重启或离线几分钟以上的那段收不到。
 - **发。** 平台明确说没收才算没收，超时、断线和 5xx 都算不知道。长文分段发；只要到了一段，后面失败就算不知道，这样 Host 不会整篇重发。两个平台都不能按投递 id 查，所以 `find` 总是答不知道。
@@ -673,7 +673,7 @@ agent 每次开工前都要有的说明不放进 offer。`Runs::give_home` 把�
 
 产品用 `App::watch`，或者同样内容的 server-sent events 地址，看一个 Run 正在做什么：
 
-- 先给出库里的状态，之后每次变化再给一次；中间是 `task.progress` 的内容（文字、工具的输入输出、用量）。结束状态排在所有进度后面，也是最后一条。wire v9 的进度里没有思考过程的文字，只有它的 token 数。
+- 先给出库里的状态，之后每次变化再给一次；中间是 `task.progress` 的内容（文字、工具的输入输出、用量）。结束状态排在所有进度后面，也是最后一条。wire v10 的进度里没有思考过程的文字，只有它的 token 数。
 - 进度不落库，只给此刻在看的人。每个读者最多积压 1 MiB，读得慢就丢最早的，并告诉它丢了几条。断开后重新连接，从库里的状态接着看，中间的进度不补。
 - 只有认领了任务的设备能发进度，从认领到结束为止；取消之后、设备确认停下之前仍然收。
 - 有几个 Host 进程时，进度只到设备连着的那一个。连到别的进程的产品照样看到状态，最多晚 5 秒，但看不到进度。需要进度的部署把同一个租户的设备和产品送到同一个进程。
@@ -699,11 +699,11 @@ agent 每次开工前都要有的说明不放进 offer。`Runs::give_home` 把�
 **工具**（`Tool`）什么都不改，agent 不用问人就能调用，也可以并行调用或重跑。会改变东西的不能登记成工具。
 
 - 一个工具集对 agent 来说是一个 MCP server，定义就是 `tools/list` 答复里的那段 JSON。这段字节由登记表在登记时生成一次，`Tools::definitions` 连同摘要一起给出（`ListedToolset`），agent 读到的必须和它一字不差。工具按名字排序，和登记的先后无关。
-- wire v9 的 offer 只带工具集的名字（`requiredToolsets`），不带定义。设备一侧见[产品自己的工具](#产品自己的工具)。Host 一侧由 `byok_host::http::ToolCalls` 收这些调用，交给登记表里的工具。Host 和设备在同一个进程里的产品也可以把登记表直接接到网关。
+- wire v10 的 offer 只带工具集的名字（`requiredToolsets`），不带定义。设备一侧见[产品自己的工具](#产品自己的工具)。Host 一侧由 `byok_host::http::ToolCalls` 收这些调用，交给登记表里的工具。Host 和设备在同一个进程里的产品也可以把登记表直接接到网关。
 - `Tools::digest` 是这个会话全部定义的摘要。会话要存下它。产品升级后摘要变了，就得开新会话，因为厂商只对没变过的开头按缓存价计费（I12）。
 - 工具从 `Caller` 知道谁在调用：租户、Agent、Run 和 Attempt。这些来自会话，不来自模型写的参数。Run 的 id 是产品自己起的，Bot 协作用它找到自己的回合和线程。
 - 工具出错时，模型只看到“the tool failed”，原因留给日志。
-- 工具集的名字是小写字母和数字，中间用 `-` 或 `_` 隔开。wire v9 还允许点，这里不允许，因为厂商不接受名字里有点的工具。只差 `-` 和 `_` 的两个名字算重名，因为 Codex 会把它们写成一样。
+- 工具集的名字是小写字母和数字，中间用 `-` 或 `_` 隔开。wire v10 还允许点，这里不允许，因为厂商不接受名字里有点的工具。只差 `-` 和 `_` 的两个名字算重名，因为 Codex 会把它们写成一样。
 - 名字不合要求、schema 不是 object 或者重名，登记时就报错，不等到第一次请求被厂商整个拒绝。
 
 **动作**（`Action`）会改变外面的东西，例如发消息、建文档。agent 不能调用，只能提出；人或免确认规则同意之后，由 `Actions::start` 执行。

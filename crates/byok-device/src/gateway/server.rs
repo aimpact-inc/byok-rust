@@ -3,7 +3,7 @@
 
 use super::discovery::{self, Discovery};
 use super::{Grant, Limits, Listed, Permission, Recorder, ToolAnswer, Tools};
-use byok_runtime::{OpenError, ToolCall};
+use byok_brain::{OpenError, ToolCall};
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{ALLOW, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN};

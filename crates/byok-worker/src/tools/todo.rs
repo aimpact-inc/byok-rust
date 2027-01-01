@@ -3,8 +3,8 @@
 //! Keeps an in-memory task list isolated to each [`Session`](super::Session) and returns a
 //! structured `details` snapshot (`{ action, tasks, nextId }`) alongside human-readable text.
 //! `pi-runtime` preserves the raw response in `tool_execution_end.result.details.externalToolResult`
-//! without sending `details` to the model, and `byok-worker` projects it onto the wire `v9`
-//! `output.result.details.tasks` shape that `byok_wire::v9::event::todo_progress` folds.
+//! without sending `details` to the model, and `byok-worker` projects it onto the wire `v10`
+//! `output.result.details.tasks` shape that `byok_wire::v10::event::todo_progress` folds.
 
 use super::{Answer, Call, Definition, Session, Stop, lock};
 use serde::{Deserialize, Serialize};

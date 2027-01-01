@@ -11,9 +11,9 @@ use byok_store::blob_rows::{self, Namer, names};
 use byok_store::blobs::BlobId;
 use byok_store::runs::{JoinError, Place, RowChange, RowCheck, write_rows};
 use byok_store::{Applied, StoreError};
-use byok_wire::v9::lifecycle::Artifact;
-use byok_wire::v9::sealed::Ciphertext;
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v10::lifecycle::Artifact;
+use byok_wire::v10::sealed::Ciphertext;
+use byok_wire::v10::{MessageType, Payload};
 
 const AREA: &str = "artifacts";
 const COUNTS: &str = "artifact-counts";

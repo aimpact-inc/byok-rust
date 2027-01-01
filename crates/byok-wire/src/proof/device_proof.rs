@@ -9,7 +9,7 @@ use super::envelope::{DecodeError, DeviceKeyRow, Envelope, VerifyError};
 use crate::scalar::{
     MAX_SAFE_INTEGER, content_hash, is_base64url, is_digest, present, unix_ms, unsigned,
 };
-use crate::v9::http::TenantId;
+use crate::v10::http::TenantId;
 
 /// The HTTP header that carries the base64url envelope.
 pub const DEVICE_PROOF_HEADER: &str = "x-byok-device-proof";

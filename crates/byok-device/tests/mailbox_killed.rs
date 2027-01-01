@@ -2,7 +2,7 @@
 //! every write and at every request, before and after them.
 //!
 //! The Host lives in the process of the device, but its state does not. It decides with the rules
-//! of the coordinator and stores with `SqliteStore`. The messages are v9 envelopes. Only their
+//! of the coordinator and stores with `SqliteStore`. The messages are v10 envelopes. Only their
 //! frames are complete: the payloads carry what the kernel says.
 
 #![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
@@ -11,6 +11,8 @@
 mod coordinator;
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{Brain, Descriptor, Launch, SessionRef, ToolCall};
 use byok_device::executions::{
     self, Declined, Executions, Outbox, Outgoing, Steer, Turn, Unacknowledged, Unsealable, Work,
     Workspaces,
@@ -22,16 +24,14 @@ use byok_kernel::device::{Execution, Message, Offer, Phase, Report};
 use byok_kernel::{
     AgentId, ApprovalId, AttemptId, Digest, Executor, InstallationId, MessageId, TenantId,
 };
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Launch, Runtime, SessionRef, ToolCall};
 use byok_store::{
     AttemptStore, Entry, ExecuteError, Journal, Letter, Mail, Mailbox, SqliteJournal,
     SqliteMailbox, SqliteStore, StoreError, Waiting, execute, offer,
 };
-use byok_wire::v9::http::{
+use byok_wire::v10::http::{
     Body, EventsPollQuery, EventsPollResponse, MessagesSendRequest, MessagesSendResponse,
 };
-use byok_wire::v9::{Count, Envelope, MessageType, Payload};
+use byok_wire::v10::{Count, Envelope, MessageType, Payload};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -117,7 +117,7 @@ fn frame(name: &str, seq: Option<u64>, payload: &str) -> String {
     let process = std::process::id();
     let seq = seq.map_or(String::new(), |seq| format!(r#""seq":{seq},"#));
     format!(
-        r#"{{"v":9,"id":"{process:08x}-0000-4000-8000-{next:012x}","ts":"2026-01-01T00:00:00Z","type":"{name}","task_id":"{}",{seq}"payload":{payload}}}"#,
+        r#"{{"v":10,"id":"{process:08x}-0000-4000-8000-{next:012x}","ts":"2026-01-01T00:00:00Z","type":"{name}","task_id":"{}",{seq}"payload":{payload}}}"#,
         attempt().as_str()
     )
 }
@@ -273,7 +273,7 @@ impl Host {
         let mut mail = BTreeMap::new();
         for delivery in deliveries.await.unwrap() {
             let (seq, name) = match delivery.mail {
-                // An offer that is as small as this is no v9 offer. See `Device::take`.
+                // An offer that is as small as this is no v10 offer. See `Device::take`.
                 Mail::Attempt(attempt::Message::Offer { .. }) => (1, "task.offer"),
                 Mail::Attempt(attempt::Message::Cancel { .. }) => (3, "task.cancel"),
                 Mail::Row { .. } => unreachable!(),
@@ -434,10 +434,10 @@ impl Workspaces for World {
     async fn admit(&self, _offer: &Offer, prompt: &str) -> Result<Work, Declined> {
         Ok(Work {
             images: None,
-            runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+            brain: Arc::new(ScriptedBrain::new(Descriptor {
                 tool_gate: true,
                 mcp_servers: true,
-                ..ScriptedRuntime::plain().descriptor().clone()
+                ..ScriptedBrain::plain().descriptor().clone()
             })),
             launch: Launch {
                 cwd: self.stage.0.clone(),
@@ -460,7 +460,7 @@ impl Workspaces for World {
                 images: false,
                 skills: Vec::new(),
                 search: None,
-                search_keys: byok_runtime::SearchKeys::default(),
+                search_keys: byok_brain::SearchKeys::default(),
                 prepared: None,
             },
             prompt: prompt.into(),

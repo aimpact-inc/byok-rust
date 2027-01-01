@@ -11,3 +11,51 @@ mod stage;
 mod support;
 mod telegram;
 mod world;
+
+#[tokio::test]
+#[ignore = "requires Node 24 and the installed channel adapters"]
+async fn local_chat_round_trip() {
+    use byok_bot_collaboration::{messaging::Heard, rules::Coalesce};
+    use byok_channels::{
+        Channels, Inbox,
+        chat::{App, Event},
+    };
+    use fake::{Plain, Product, soon};
+    use std::{path::Path, sync::Arc};
+    let channels = Arc::new(Channels::new(Arc::new(Plain)));
+    let mut stage = stage::Stage::with(channels.clone(), world::NOW).await;
+    let (desk, mut heard) = Product::new();
+    let inbox = Inbox {
+        messaging: stage.messaging(),
+        turns: stage.host(),
+        coalesce: Coalesce::new(10_000, 8, 1024, 32_768).unwrap(),
+        desk,
+        environment: Arc::new(stage.clock.clone()),
+    };
+    let mut chat = channels
+        .open(
+            Path::new("node"),
+            Path::new("bridge/main.mjs"),
+            App::Local,
+            stage::tenant(),
+            inbox,
+        )
+        .unwrap();
+    assert!(matches!(soon(chat.next()).await, Some(Event::Guide(_))));
+    chat.start("bot/甲", None).await.unwrap();
+    assert!(matches!(soon(chat.next()).await, Some(Event::Ready(_))));
+    assert!(matches!(soon(chat.next()).await,Some(Event::Owner(id)) if id=="owner"));
+    chat.post("hello").await.unwrap();
+    assert!(matches!(soon(heard.recv()).await, Some(Ok(Heard::Turn(_)))));
+    let work = stage.work().await.remove(0);
+    assert!(work.text.ends_with("# Message of the owner\nhello"));
+    stage.claim(&work).await;
+    stage.complete(&work, "world").await;
+    let messaging = stage.messaging();
+    for due in messaging.due().await.unwrap() {
+        soon(messaging.send(&due)).await.unwrap();
+    }
+    assert!(
+        matches!(soon(chat.next()).await,Some(Event::Answer(message)) if message["text"]=="world" && message["chat"]["platformId"]=="owner")
+    );
+}

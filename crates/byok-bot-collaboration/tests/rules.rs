@@ -62,7 +62,7 @@ fn turn(id: &str) -> TurnId {
 fn setup(opening: &str) -> Setup {
     Setup {
         provider: "provider".into(),
-        runtime: "runtime".into(),
+        brain: "brain".into(),
         account: Account::Default,
         opening: opening.into(),
         can_resume: opening != "no session",
@@ -864,13 +864,23 @@ fn the_main_thread_starts_anew_after_a_clear() {
 }
 
 #[test]
-fn only_the_verified_owner_is_heard_and_not_in_a_group() {
+fn only_the_verified_owner_is_heard_directly_or_by_admitted_mention() {
     let person = |id: &str| Sender::Person(PersonId::new(id).unwrap());
     let ours = Sender::Ourselves {
         delivery: "d".into(),
     };
     for (sender, alone, in_group) in [
         (person("owner"), Ok(()), Err(Unheard::InGroup)),
+        (
+            Sender::Addressed(owner()),
+            Err(Unheard::NotTheOwner),
+            Ok(()),
+        ),
+        (
+            Sender::Addressed(PersonId::new("other").unwrap()),
+            Err(Unheard::NotTheOwner),
+            Err(Unheard::NotTheOwner),
+        ),
         (
             person("other"),
             Err(Unheard::NotTheOwner),
@@ -1254,17 +1264,17 @@ fn a_session_continues_only_with_the_same_setup() {
     let first = setup("1");
     let mut changed = [(); 7].map(|()| first.clone());
     changed[1].provider = "other".into();
-    changed[2].runtime = "other".into();
+    changed[2].brain = "other".into();
     changed[3].account = Account::Named("other".into());
     changed[4].opening = "other".into();
     changed[5].can_resume = false;
     let reasons = [
         None,
         Some(Reset::Retarget),
-        Some(Reset::RuntimeChanged),
+        Some(Reset::BrainChanged),
         Some(Reset::AccountChanged),
         Some(Reset::OpeningChanged),
-        Some(Reset::RuntimeChanged),
+        Some(Reset::BrainChanged),
         // The same setup on the other device.
         Some(Reset::DeviceChanged),
     ];

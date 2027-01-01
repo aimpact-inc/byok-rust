@@ -52,6 +52,16 @@ pub trait Desk: Send + Sync {
         from: &Account,
     ) -> Result<Option<Seat>, Box<dyn std::error::Error + Send + Sync>>;
 
+    /// Opt in per group address. Use a dedicated Bot and main thread for this group.
+    /// Only a verified owner addressing that bot can start work there.
+    async fn group_seat(
+        &self,
+        _tenant: &TenantId,
+        _from: &Account,
+    ) -> Result<Option<Seat>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(None)
+    }
+
     /// What became of a message. After a turn the product wakes its Host. An error is final: this
     /// message is lost, and its sender does not know.
     fn heard(&self, tenant: &TenantId, from: &Account, heard: Result<&Heard, &Error>);
@@ -113,9 +123,18 @@ impl Inbox {
     /// Returns when the Host has the message or will never take it, so whoever waits for this
     /// before the platform may forget the message loses none.
     pub(crate) async fn take(&self, tenant: &TenantId, written: Written) {
+        self.deliver(tenant, written, false).await;
+    }
+
+    pub(crate) async fn deliver(&self, tenant: &TenantId, written: Written, group: bool) {
         let mut backoff = Backoff::default();
         let seat = loop {
-            match self.desk.seat(tenant, &written.from).await {
+            let assignment = if group {
+                self.desk.group_seat(tenant, &written.from).await
+            } else {
+                self.desk.seat(tenant, &written.from).await
+            };
+            match assignment {
                 Ok(Some(seat)) => break seat,
                 Ok(None) => return,
                 Err(_) => log::warn!("the product cannot say whose account wrote"),
@@ -126,8 +145,12 @@ impl Inbox {
             platform: written.from.platform.into(),
             message: written.message,
             thread: seat.thread,
-            group: None,
-            sender: Sender::Person(seat.person),
+            group: group.then(|| written.from.address.clone()),
+            sender: if group {
+                Sender::Addressed(seat.person)
+            } else {
+                Sender::Person(seat.person)
+            },
             text: written.text,
             quoted: written.quoted,
             reply: Some(Reply {

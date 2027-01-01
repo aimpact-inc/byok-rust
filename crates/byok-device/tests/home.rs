@@ -4,6 +4,8 @@
 mod pairing;
 
 use async_trait::async_trait;
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{Brain as _, Descriptor};
 use byok_device::executions::{Declined, Refusal, Work, Workspaces as _};
 use byok_device::gateway::Tools as _;
 use byok_device::home::{Access, DeviceRoot, HomeError, Homes};
@@ -13,8 +15,6 @@ use byok_device::restart::RestartNeeded;
 use byok_device::workspaces::{Admission, AgentWorkspaces, HomeUse, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId};
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Runtime as _};
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::poll_fn;
@@ -272,7 +272,7 @@ fn a_reader_goes_on_where_its_session_was() {
     let mut second = device.read("a", "second", Some("session")).unwrap();
     assert_eq!(second.run_path(), Some(runs.join("first")));
     assert!(!runs.join("second").exists());
-    // A runtime may give the session another name.
+    // A brain may give the session another name.
     second.remember("renamed").unwrap()().unwrap();
     second.release();
     let gone = |agent, session| {
@@ -331,9 +331,9 @@ impl Admission for Anybody {
         }
         Ok(Work {
             images: None,
-            runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+            brain: Arc::new(ScriptedBrain::new(Descriptor {
                 mcp_servers: true,
-                ..ScriptedRuntime::plain().descriptor().clone()
+                ..ScriptedBrain::plain().descriptor().clone()
             })),
             launch: place.launch(BTreeMap::new()),
             prompt: String::new(),
@@ -736,7 +736,7 @@ fn work(root: &Path, tenant: Option<&str>) {
     homes.acquire("agent", Access::Writer).unwrap().release();
 }
 
-/// What belongs to the home of an agent: its memory, the state of a runtime and the session of a
+/// What belongs to the home of an agent: its memory, the state of a brain and the session of a
 /// reader.
 const OF_A_HOME: [&str; 3] = [
     "agents/agent/MEMORY.md",

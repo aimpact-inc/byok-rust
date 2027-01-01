@@ -70,12 +70,12 @@ macro_rules! id {
     )+};
 }
 
-// An id that wire v9 limits has the same limit here, so that no code that got one refuses it later.
+// An id that wire v10 limits has the same limit here, so that no code that got one refuses it later.
 // A store uses several ids in one index entry, whose size can be limited too.
 id! {
     /// The isolation boundary. It comes from the authenticated principal, never from a payload.
     TenantId <= 200 utf16;
-    /// One enrollment of a product on one machine. Wire v9 calls it `deviceId`.
+    /// One enrollment of a product on one machine. Wire v10 calls it `deviceId`.
     InstallationId <= 64 utf16;
     /// The Agent that owns the home and the sessions.
     AgentId <= 160 bytes;
@@ -85,14 +85,14 @@ id! {
     /// Runs that only read the home of their Agent and must follow each other, for example those of
     /// one conversation. The caller chooses it.
     Lane <= 128 bytes;
-    /// One dispatch of work to one installation. Wire v9 calls it `taskId`, and
+    /// One dispatch of work to one installation. Wire v10 calls it `taskId`, and
     /// does not limit it.
     AttemptId;
-    /// The runtime that claimed an attempt, for example `codex`.
+    /// The brain that claimed an attempt, for example `codex`.
     Executor <= 128 bytes;
     /// Digest of content that is stored elsewhere: at most `sha256:` and 64 digits.
     Digest <= 71 bytes;
-    /// One question of a runtime to the Host, unique within its attempt. Wire v9 does not limit
+    /// One question of a brain to the Host, unique within its attempt. Wire v10 does not limit
     /// it.
     ApprovalId;
     /// What an agent said to the Host. No two messages share one.

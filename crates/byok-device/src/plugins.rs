@@ -29,7 +29,7 @@ use crate::home::DeviceRoot;
 use crate::skills::{SkillError, SkillSwapError, Skills};
 use crate::toolsets::server_name;
 use byok_platform::directory::{Directory, FileVersion};
-use byok_wire::v9::common::{SkillId, ToolsetId};
+use byok_wire::v10::common::{SkillId, ToolsetId};
 use reader::{ScannedPackage, compute_effective_digest, scan_package, validate_plugin_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -49,7 +49,7 @@ pub const PLUGIN_SCHEMA_1_1_0: &str = "https://agent-plugins.org/schemas/1.1.0/p
 pub const MCP_SCHEMA_1_1_0: &str = "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json";
 
 pub(super) const MAX_PLUGINS: usize = 64;
-/// Matches wire v9 `ConfiguredToolsets = UniqueList<ToolsetId, 0, 64>`.
+/// Matches wire v10 `ConfiguredToolsets = UniqueList<ToolsetId, 0, 64>`.
 pub(super) const MAX_CONFIGURED_TOOLSETS: usize = 64;
 
 /// Optional `author` metadata object in an Agent Plugins 1.1.0 `plugin.json`.
@@ -460,7 +460,7 @@ impl Plugins {
             return Err(PluginError::Skill(SkillError::TooManySkills));
         }
 
-        // Enforce the wire v9 `ConfiguredToolsets` 64-item ceiling across static + plugin servers.
+        // Enforce the wire v10 `ConfiguredToolsets` 64-item ceiling across static + plugin servers.
         if !self.has_toolset_capacity(&index.plugins, &plugin_name, &resolved.mcp_servers) {
             drop(stage_dir);
             let _ = fs::remove_dir_all(&stage_path);

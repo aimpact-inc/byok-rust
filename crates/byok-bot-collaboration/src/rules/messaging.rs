@@ -16,6 +16,8 @@ const MAX_PAUSE_MS: u64 = 60_000;
 pub enum Sender {
     /// The adapter knows which person of the product this account belongs to.
     Person(PersonId),
+    /// A verified person addressed this bot in a group explicitly enabled by the product.
+    Addressed(PersonId),
     /// The platform shows what this Host sent.
     Ourselves {
         delivery: String,
@@ -33,7 +35,7 @@ pub enum Unheard {
     NotTheOwner,
     /// Bots must not set each other off.
     FromBot,
-    /// Nobody can say yet who may talk with a Bot in a group.
+    /// The group or message has not been admitted.
     InGroup,
 }
 
@@ -110,10 +112,12 @@ impl Strangers {
     }
 }
 
-/// Only the owner of the Bot gives it work, and only in a conversation of the two.
+/// Only the owner of the Bot gives it work, directly or through an explicitly admitted mention.
 pub fn hear(sender: &Sender, is_in_group: bool, owner: &PersonId) -> Result<(), Unheard> {
     match sender {
         Sender::NotVerified => Err(Unheard::NotVerified),
+        Sender::Addressed(by) if is_in_group && by == owner => Ok(()),
+        Sender::Addressed(_) => Err(Unheard::NotTheOwner),
         _ if is_in_group => Err(Unheard::InGroup),
         Sender::OtherBot | Sender::Ourselves { .. } => Err(Unheard::FromBot),
         Sender::Person(by) if by == owner => Ok(()),

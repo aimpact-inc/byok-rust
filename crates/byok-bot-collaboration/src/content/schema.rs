@@ -1,13 +1,13 @@
 //! The schema of the result of a turn.
 //!
-//! A runtime can show it as the definition of a tool, which stands before the whole history. So it
+//! A brain can show it as the definition of a tool, which stands before the whole history. So it
 //! is frozen before computing the session digest. A changed catalog starts another session.
 
 use super::quoted;
 use super::{OfferError, OutcomeOffer, Proposable, Role};
 use crate::rules::Prompt;
-use byok_wire::v9::ResultSchema;
-use byok_wire::v9::json::Json;
+use byok_wire::v10::ResultSchema;
+use byok_wire::v10::json::Json;
 
 /// What a model can do for each kind in one result.
 const ITEMS: usize = 4;

@@ -1,5 +1,5 @@
 //! Nightly memory consolidation ("dreaming") end-to-end with SQLite persistence, Host restarts,
-//! and real wire v9 offers.
+//! and real wire v10 offers.
 #![allow(clippy::unwrap_used)]
 
 #[path = "../../byok-store/tests/contract/register.rs"]
@@ -18,7 +18,7 @@ use byok_bot_collaboration::{BotId, PersonId, ThreadId, TurnId};
 use byok_kernel::InstallationId;
 use byok_store::devices::{DeviceStore as _, Revocation};
 use byok_store::{SqliteStore, testing};
-use byok_wire::v9::offer::{AgentMemory, SessionSelection};
+use byok_wire::v10::offer::{AgentMemory, SessionSelection};
 use serde_json::json;
 use stage::{Stage, bot, main_thread, owner, tenant};
 use std::sync::Arc;

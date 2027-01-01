@@ -3,21 +3,21 @@
 use crate::connection::{outbox, paired, transport};
 use crate::device::{Device, Nothing};
 use crate::host::{Host, TENANT};
+use byok_brain::testing::ScriptedBrain;
+use byok_brain::{Brain as _, Descriptor, open};
 use byok_device::admission::TaskAdmission;
 use byok_device::blobs::{BlobError, Blobs, Upload as _};
+use byok_device::brains::{Brains, Candidate, Consent};
 use byok_device::executions::{Declined, Work};
 use byok_device::home::DeviceRoot;
 use byok_device::profiles::{Profiles, ProjectionError};
 use byok_device::providers::Providers;
-use byok_device::runtimes::{Candidate, Consent, Runtimes};
 use byok_device::skills::{SKILL_SELECTION_CAPABILITY, Skills};
 use byok_device::workspaces::{Admission as _, Place};
 use byok_kernel::device::Offer;
 use byok_kernel::{AgentId, AttemptId, Executor};
-use byok_runtime::testing::ScriptedRuntime;
-use byok_runtime::{Descriptor, Runtime as _, open};
 use byok_store::SqliteProfileStore;
-use byok_wire::v9::{MessageType, Payload};
+use byok_wire::v10::{MessageType, Payload};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
@@ -51,7 +51,7 @@ impl Desk {
         let root = DeviceRoot::open(&root).unwrap();
         let providers = Providers::open(&root, Box::new(Nothing)).unwrap();
         let agent = |id: &str, can: bool| Candidate {
-            runtime: Arc::new(ScriptedRuntime::new(Descriptor {
+            brain: Arc::new(ScriptedBrain::new(Descriptor {
                 id: Executor::new(id).unwrap(),
                 resume: can,
                 tool_gate: can,
@@ -59,19 +59,19 @@ impl Desk {
                 images: can,
                 instructions: can,
                 skills: can,
-                ..ScriptedRuntime::plain().descriptor().clone()
+                ..ScriptedBrain::plain().descriptor().clone()
             })),
             executable: None,
         };
         let candidates = vec![agent("plain", false), agent("able", true)];
         let (consent, consented) = watch::channel(Consent::Nobody);
-        let runtimes = Runtimes::new(candidates, Arc::new(providers)).with_consent(consented);
+        let brains = Brains::new(candidates, Arc::new(providers)).with_consent(consented);
         let blobs = transport.blobs();
         let outbox = outbox(&transport, directory.path(), profiles.clone()).await;
         let env = BTreeMap::from([("NAME".into(), "value".into())]);
         Self {
             host,
-            admission: TaskAdmission::new(runtimes, env, true, Arc::new(blobs.clone()), outbox),
+            admission: TaskAdmission::new(brains, env, true, Arc::new(blobs.clone()), outbox),
             blobs,
             profiles,
             consent,
@@ -103,7 +103,7 @@ impl Desk {
             seals_output: false,
         };
         let mut content = json!({
-            "v": 9,
+            "v": 10,
             "id": "00000000-0000-4000-8000-000000000001",
             "ts": "2026-01-01T00:00:00Z",
             "type": "task.offer",
@@ -223,7 +223,7 @@ fn blob(size: usize) -> Value {
 async fn an_admitted_task_has_everything_that_its_offer_says() {
     let desk = Desk::new().await;
     let work = desk.admit(&auto(), &json!("go")).await.unwrap();
-    assert_eq!(work.runtime.descriptor().id.as_str(), "able");
+    assert_eq!(work.brain.descriptor().id.as_str(), "able");
     assert_eq!((&*work.prompt, work.host_approves), ("go", true));
     assert_eq!(work.time_limit, Some(Duration::from_secs(5)));
     assert!(work.launch.read_only);
@@ -242,7 +242,7 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
     // The Host never said any.
     assert_eq!(work.launch.instructions, None);
 
-    let session = open(&*work.runtime, work.launch).await.unwrap();
+    let session = open(&*work.brain, work.launch).await.unwrap();
     session.control.close().await.unwrap();
     let again = json!({ "session": resume("scripted") });
     let work = desk.admit_with(&again).await.unwrap();
@@ -255,7 +255,7 @@ async fn an_admitted_task_has_everything_that_its_offer_says() {
         "lane": "harness", "harnessId": "other", "selection": { "mode": "device-default" },
     });
     let (code, _) = desk.refused(&named, &json!("go")).await;
-    assert_eq!(code.as_deref(), Some("runtime_unavailable"));
+    assert_eq!(code.as_deref(), Some("brain_unavailable"));
 }
 
 /// The user turns it on and off while the device runs.
@@ -280,7 +280,7 @@ async fn only_the_consent_of_the_user_lets_an_agent_work_without_asking() {
 
         let work = desk.admit_with(&writer(fresh())).await.unwrap();
         assert_eq!(work.launch.without_asking, is_on);
-        let session = open(&*work.runtime, work.launch).await.unwrap();
+        let session = open(&*work.brain, work.launch).await.unwrap();
         session.control.close().await.unwrap();
         // It goes on only under the choice that it began with.
         let again = writer(resume("scripted"));
@@ -389,7 +389,7 @@ async fn the_host_projects_what_an_agent_begins_with() {
 
     let work = desk.admit_with(&offer("2", fresh())).await.unwrap();
     assert_eq!(work.launch.instructions.as_deref(), Some("Be brief."));
-    let session = open(&*work.runtime, work.launch).await.unwrap();
+    let session = open(&*work.brain, work.launch).await.unwrap();
     session.control.close().await.unwrap();
     let work = desk.admit_with(&offer("2", resume("scripted"))).await;
     let work = work.unwrap();
@@ -489,9 +489,9 @@ async fn a_content_goes_to_the_host_in_three_steps() {
 
 #[tokio::test]
 async fn local_skills_are_projected_and_missing_or_tampered_skills_decline_before_claim() {
+    use byok_device::brains::Scan;
     use byok_device::connection::Introduction;
-    use byok_device::runtimes::Scan;
-    use byok_wire::v9::common::SkillId;
+    use byok_wire::v10::common::SkillId;
 
     let mut desk = Desk::new().await;
     // Without a skill library configured, requiredSkills is declined before claim.
@@ -542,7 +542,7 @@ async fn local_skills_are_projected_and_missing_or_tampered_skills_decline_befor
         (Some("offer_capability_missing".into()), false)
     );
 
-    // Known skill on capable runtime projects sanitized SKILL.md into scratch.
+    // Known skill on capable brain projects sanitized SKILL.md into scratch.
     let work = desk
         .admit_with(&json!({ "requiredSkills": ["review"] }))
         .await

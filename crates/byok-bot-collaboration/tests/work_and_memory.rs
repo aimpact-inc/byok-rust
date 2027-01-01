@@ -126,7 +126,7 @@ fn start_turn(b: &Bot, thread: &Thread, root: &Root, run: &str) -> (Thread, Slot
             run: RunId::new(run).unwrap(),
             setup: Setup {
                 provider: "fast".into(),
-                runtime: "rt".into(),
+                brain: "rt".into(),
                 account: Account::Default,
                 opening: "open-1".into(),
                 can_resume: true,
@@ -1976,7 +1976,7 @@ mod device_e2e {
     use byok_device::home::{Access, DeviceRoot};
     use byok_device::memory::{ConsolidationWrite, list_memory_files, memory_revision};
     use byok_platform::directory::Directory;
-    use byok_wire::v9::offer::AgentMemory;
+    use byok_wire::v10::offer::AgentMemory;
     use std::fs;
     use std::path::Path;
 
@@ -2073,7 +2073,7 @@ mod device_e2e {
         assert_eq!(snapshot_map(home, &home_path), initial_files);
 
         // 3. Ordinary owner main turn keeps AgentMemory::ReadWrite (manual `memory_save` itself is
-        //    verified in crates/byok-device/tests/memory.rs without adding a runtime dev-dep here).
+        //    verified in crates/byok-device/tests/memory.rs without adding a brain dev-dep here).
         stage.say("t-normal", "save this directly").await;
         let mut normal_offers = stage.work().await;
         assert_eq!(normal_offers.len(), 1);

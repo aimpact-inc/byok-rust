@@ -5,9 +5,9 @@ mod support;
 
 use byok_host::http::{Seen, Watch};
 use byok_kernel::run::{Conclusion, Retry};
-use byok_wire::v9::Payload;
-use byok_wire::v9::event::{TodoProgress, received_todo_progress};
-use byok_wire::v9::lifecycle::Progress;
+use byok_wire::v10::Payload;
+use byok_wire::v10::event::{TodoProgress, received_todo_progress};
+use byok_wire::v10::lifecycle::Progress;
 use http::{Request, Response, StatusCode, header};
 use http_body::Body as _;
 use serde_json::{Value, json};
@@ -149,7 +149,7 @@ async fn a_slow_reader_loses_the_oldest_and_hears_of_it() {
 async fn a_sealed_step_passes_unopened() {
     let (host, device) = working().await;
     let mut watch = watch(&host).await;
-    let golden = include_str!("../../byok-wire/tests/golden/v9.envelopes.ndjson");
+    let golden = include_str!("../../byok-wire/tests/golden/v10.envelopes.ndjson");
     let golden = golden.lines().find(|line| {
         line.contains(r#""type":"task.progress""#) && line.contains(r#""ciphertext":"#)
     });
@@ -269,7 +269,7 @@ fn pi_todo(number: u8, task: &str, seq: u64, tasks: Value) -> Value {
 }
 
 fn sealed_step(number: u8, task: &str, seq: u64) -> Value {
-    let golden = include_str!("../../byok-wire/tests/golden/v9.envelopes.ndjson");
+    let golden = include_str!("../../byok-wire/tests/golden/v10.envelopes.ndjson");
     let golden = golden.lines().find(|line| {
         line.contains(r#""type":"task.progress""#) && line.contains(r#""ciphertext":"#)
     });

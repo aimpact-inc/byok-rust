@@ -1,6 +1,6 @@
 //! Requests to the Host. Every one goes to the same origin.
 
-use byok_wire::v9::http::SecretText;
+use byok_wire::v10::http::SecretText;
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode, Uri, header};

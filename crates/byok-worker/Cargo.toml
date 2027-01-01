@@ -9,7 +9,7 @@ publish.workspace = true
 default-run = "byok-worker"
 
 [features]
-testing = ["byok-runtime/testing"]
+testing = ["byok-brain/testing"]
 
 # A worker for the tests of this crate. No build without the feature contains it.
 [[bin]]
@@ -34,7 +34,7 @@ async-trait.workspace = true
 base64.workspace = true
 byok-kernel.workspace = true
 byok-platform.workspace = true
-byok-runtime.workspace = true
+byok-brain.workspace = true
 dotenvy.workspace = true
 image.workspace = true
 oar.workspace = true
