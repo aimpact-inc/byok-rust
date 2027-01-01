@@ -1212,6 +1212,7 @@ fn offer_json(task_id: &str, mode: &str, instruction: &str) -> (Offer, String) {
 enum Scenario {
     Normal,
     Fault,
+    #[cfg(unix)]
     Recover,
 }
 
@@ -1344,6 +1345,7 @@ fn test_execution_with_stdio_toolset(root: PathBuf, stage: PathBuf, scenario: Sc
             ])
             .to_string();
             let (offer1, content1) = offer_json("task-1", "fresh", &prompt);
+            #[cfg(unix)]
             if matches!(scenario, Scenario::Recover) {
                 // Recovery queues WorkerStopped asynchronously, without a resident worker.
                 let entry = timeout(SOON, async {
