@@ -67,6 +67,9 @@ impl App {
 #[derive(Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Event {
+    /// A private, verified owner's request. Respond after the binding is durable.
+    #[serde(skip)]
+    Switch(SwitchRequest),
     Guide(Value),
     Setup(Value),
     Progress(Value),
@@ -82,6 +85,32 @@ pub enum Event {
 impl fmt::Debug for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Event(..)")
+    }
+}
+
+/// The product owns the eligible roster and the binding. A request is scoped to
+/// the authenticated direct chat, never a group, topic or forwarded message.
+pub struct SwitchRequest {
+    target: Option<String>,
+    result: oneshot::Sender<(String, Vec<(String, String)>)>,
+}
+
+impl fmt::Debug for SwitchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SwitchRequest(..)")
+    }
+}
+
+impl SwitchRequest {
+    /// Stable product Bot ID from the last menu. None asks for the menu only.
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
+    /// Return the actual binding and active private (id, name) pairs, Main first.
+    /// Recheck eligibility before saving. On failure retain the previous binding.
+    pub fn respond(self, current_id: &str, bots: Vec<(String, String)>) {
+        let _ = self.result.send((current_id.to_owned(), bots));
     }
 }
 
@@ -223,9 +252,22 @@ impl Links {
                 Some(id)
             }
         };
-        let text = words.content(out.content);
+        link.deliver(words, address, chat, reply, words.content(out.content))
+            .await
+    }
+}
+
+impl Link {
+    async fn deliver(
+        &self,
+        words: &dyn Words,
+        address: &str,
+        chat: Room,
+        reply: Option<String>,
+        text: String,
+    ) -> Sent {
         let mut first = None;
-        for part in split(&text, link.max) {
+        for part in split(&text, self.max) {
             let mut data = json!({"chat":chat,"text":part});
             if first.is_none()
                 && let Some(id) = &reply
@@ -236,7 +278,7 @@ impl Links {
             let unknown = || Sent::Unknown {
                 why: "chat delivery not confirmed".into(),
             };
-            if link.send.send(Delivery { data, result }).await.is_err() {
+            if self.send.send(Delivery { data, result }).await.is_err() {
                 return unknown();
             }
             let Ok(answer) = rx.await else {
@@ -266,11 +308,23 @@ impl Links {
                 _ => return unknown(),
             }
         }
-        first.map_or_else(missing, |message| Sent::Taken { message })
+        first.map_or_else(
+            || refused(words, "not_connected", Refusal::NotConnected, None),
+            |message| Sent::Taken { message },
+        )
     }
 }
 
+struct Menu {
+    user: String,
+    address: String,
+    ids: Vec<String>,
+    expires: tokio::time::Instant,
+}
+
 struct Registration {
+    menu: Option<Menu>,
+    recent: std::collections::VecDeque<String>,
     channels: Arc<Channels>,
     key: Key,
     bot: String,
@@ -309,13 +363,98 @@ impl Registration {
         };
         slot.insert(Link { send, max });
         Ok(Self {
+            menu: None,
+            recent: Default::default(),
             channels: channels.clone(),
             key,
             bot: bot.into(),
         })
     }
 
-    async fn receive(&self, inbox: &Inbox, platform: &'static str, message: Message) -> Option<()> {
+    async fn switch(
+        &mut self,
+        tx: &mpsc::Sender<Event>,
+        from: Account,
+        room: Room,
+        message: String,
+        argument: &str,
+    ) -> Option<()> {
+        if self.recent.contains(&message) {
+            return Some(());
+        }
+        if self.recent.len() >= 64 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(message.clone());
+        let menu = self.menu.take();
+        let target = menu
+            .filter(|m| {
+                m.user == from.user
+                    && m.address == from.address
+                    && m.expires > tokio::time::Instant::now()
+            })
+            .and_then(|m| {
+                let n = argument.parse::<usize>().ok()?.checked_sub(1)?;
+                m.ids.get(n).cloned()
+            });
+        let (result, response) = oneshot::channel();
+        tx.send(Event::Switch(SwitchRequest {
+            target: target.clone(),
+            result,
+        }))
+        .await
+        .ok()?;
+        let text = match response.await {
+            Err(_) => "切换失败，请检查连接后再试。".to_owned(),
+            Ok((current, bots)) => {
+                let name = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Some((_, label)) = bots
+                    .iter()
+                    .find(|(id, _)| id == &current && Some(id) == target.as_ref())
+                {
+                    format!("已切换到 {}。", name(label))
+                } else if bots.is_empty() {
+                    "暂无可用 Bot，请先在桌面创建。".to_owned()
+                } else {
+                    let mut lines = Vec::new();
+                    if !argument.is_empty() {
+                        lines.push("未切换，请按以下列表重新选择。".to_owned());
+                    }
+                    for (i, (id, label)) in bots.iter().enumerate() {
+                        let main = if i == 0 { " [Main]" } else { "" };
+                        let selected = if id == &current { " ✓" } else { "" };
+                        lines.push(format!("{}. {}{main}{selected}", i + 1, name(label)));
+                    }
+                    lines.push("发送 /switch 编号 切换，例如 /switch 1".to_owned());
+                    self.menu = Some(Menu {
+                        user: from.user,
+                        address: from.address.clone(),
+                        ids: bots.into_iter().map(|(id, _)| id).collect(),
+                        expires: tokio::time::Instant::now() + std::time::Duration::from_secs(600),
+                    });
+                    lines.join("\n")
+                }
+            }
+        };
+        // The pump must keep reading send receipts. Never look the link up again
+        // after a reconnect or retry a control reply with an unknown outcome.
+        let link = self.channels.chats.0.read().get(&self.key)?.clone();
+        let channels = self.channels.clone();
+        tokio::spawn(async move {
+            let _ = link
+                .deliver(&*channels.words, &from.address, room, Some(message), text)
+                .await;
+        });
+        Some(())
+    }
+
+    async fn receive(
+        &mut self,
+        tx: &mpsc::Sender<Event>,
+        inbox: &Inbox,
+        platform: &'static str,
+        message: Message,
+    ) -> Option<()> {
         let group = match message.chat.kind.as_str() {
             "dm" => false,
             "group" | "thread" => true,
@@ -331,6 +470,20 @@ impl Registration {
             name: message.name,
             address,
         };
+        let text = message.text.trim();
+        if let Some(rest) = text.strip_prefix("/switch")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            if group
+                || message.forwarded
+                || !matches!(inbox.desk.seat(&self.key.0, &from).await, Ok(Some(_)))
+            {
+                return Some(());
+            }
+            return self
+                .switch(tx, from, message.chat, message.id, rest.trim())
+                .await;
+        }
         let (text, quoted) = if message.forwarded {
             (String::new(), vec![message.text])
         } else {
@@ -430,13 +583,14 @@ impl Channels {
                                     let _ = result.send(frame["data"].take());
                                 }
                                 Some("message") => {
-                                    let Some(link) = &registration else { break };
+                                    let Some(link) = &mut registration else { break };
                                     let Ok(message) =
                                         serde_json::from_value::<Message>(frame["data"].take())
                                     else {
                                         break;
                                     };
-                                    if link.receive(&inbox, platform, message).await.is_none() {
+                                    if link.receive(&tx, &inbox, platform, message).await.is_none()
+                                    {
                                         break;
                                     }
                                 }

@@ -3368,6 +3368,10 @@ byok-channels	byok_channels::chat::Event::Ready	variant	Ready	pub byok_channels:
 byok-channels	byok_channels::chat::Event::Save	variant	Save	pub byok_channels::chat::Event::Save(serde_json::value::Value)	all	-
 byok-channels	byok_channels::chat::Event::Setup	variant	Setup	pub byok_channels::chat::Event::Setup(serde_json::value::Value)	all	-
 byok-channels	byok_channels::chat::Event::State	variant	State	pub byok_channels::chat::Event::State(serde_json::value::Value)	all	-
+byok-channels	byok_channels::chat::Event::Switch	variant	Switch	pub byok_channels::chat::Event::Switch(byok_channels::chat::SwitchRequest)	all	-
+byok-channels	byok_channels::chat::SwitchRequest	struct	SwitchRequest	pub struct byok_channels::chat::SwitchRequest	all	-
+byok-channels	byok_channels::chat::SwitchRequest::respond	method	respond	pub fn byok_channels::chat::SwitchRequest::respond(self, &str, alloc::vec::Vec<(alloc::string::String, alloc::string::String)>)	all	-
+byok-channels	byok_channels::chat::SwitchRequest::target	method	target	pub fn byok_channels::chat::SwitchRequest::target(&self) -> core::option::Option<&str>	all	-
 byok-cli	byok_cli	module	byok_cli	pub mod byok_cli	all	-
 byok-cli	byok_cli::OpenKeys	type_alias	OpenKeys	pub type byok_cli::OpenKeys = fn(core::option::Option<&std::path::Path>) -> core::result::Result<alloc::boxed::Box<dyn byok_device::identity::Secrets>, byok_platform::key_store::KeyStoreError>	all	-
 byok-cli	byok_cli::SealedTasks	enum	SealedTasks	pub enum byok_cli::SealedTasks	all	-

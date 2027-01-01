@@ -42,3 +42,9 @@ cargo test -p byok-channels --locked --test channels local_chat_round_trip -- --
 | Local | 已认证的应用内主人，无外部凭据 |
 
 这里只传文字。媒体、反应、流式卡片、历史补发和跨平台账号自动合并不在接口内。适配器报告的是平台能力，不代表 Rust 接口暴露了全部能力。原生 Telegram 和 Discord 私聊与子进程不可同时监听同一个机器人。
+
+## 私聊选择 Bot
+
+新连接由产品绑定 Main Bot。主人在私聊发送 `/switch`，产品收到 `Event::Switch`，按 Main 在前返回当前可用的私聊 Bot。发送 `/switch 2` 时，SDK 按这个连接最近展示的列表查出稳定 ID，产品再次核对资格、写入绑定后调用 `request.respond`，返回实际绑定和最新名单。不能持久化时保留原绑定。普通数字仍是消息。
+
+菜单只用于本次连接的同一主人和地址，十分钟过期。切换不重开平台连接，不改变已发起的任务或群授权。Local 的连接 ID 也应独立于所选 Bot。群、话题、转发和未经授权的请求不会得到名单或改变绑定。

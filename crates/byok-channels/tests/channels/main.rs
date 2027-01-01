@@ -82,10 +82,64 @@ async fn local_chat_round_trip() {
     assert!(
         matches!(soon(chat.next()).await,Some(Event::Answer(message)) if message["text"]=="world" && message["chat"]["platformId"]=="owner")
     );
+    let main = ("bot/甲".to_owned(), "Main Bot".to_owned());
+    let second = ("other".to_owned(), "Research".to_owned());
+    let third = ("third".to_owned(), "Notes".to_owned());
+    for (command, target, current, roster, expected) in [
+        (
+            "/switch",
+            None,
+            "bot/甲",
+            vec![main.clone(), second.clone()],
+            "2. Research",
+        ),
+        // A changed order cannot redirect the number the user just saw.
+        (
+            "/switch 2",
+            Some("other"),
+            "other",
+            vec![main.clone(), third.clone(), second.clone()],
+            "已切换到 Research",
+        ),
+        (
+            "/switch 0",
+            None,
+            "other",
+            vec![main.clone(), second.clone()],
+            "未切换",
+        ),
+        // The product rejected a stale binding and kept the previous Bot.
+        (
+            "/switch 1",
+            Some("bot/甲"),
+            "other",
+            vec![main.clone(), second.clone()],
+            "未切换",
+        ),
+    ] {
+        chat.post(command).await.unwrap();
+        let Some(Event::Switch(request)) = soon(chat.next()).await else {
+            panic!("the command must be handled before the model");
+        };
+        assert_eq!(request.target(), target);
+        request.respond(current, roster);
+        let Some(Event::Answer(answer)) = soon(chat.next()).await else {
+            panic!("missing reply");
+        };
+        assert!(answer["text"].as_str().unwrap().contains(expected));
+    }
+    assert!(heard.try_recv().is_err());
     soon(chat.close()).await.unwrap();
     let mut again = open(App::Local);
     again.start("bot/甲", None).await.unwrap();
     assert!(matches!(soon(again.next()).await, Some(Event::Guide(_))));
     assert!(matches!(soon(again.next()).await, Some(Event::Ready(_))));
+    assert!(matches!(soon(again.next()).await, Some(Event::Owner(_))));
+    again.post("/switch 2").await.unwrap();
+    let Some(Event::Switch(request)) = soon(again.next()).await else {
+        panic!("missing command");
+    };
+    assert_eq!(request.target(), None);
+    // Closing must interrupt a request even if its product has not replied.
     soon(again.close()).await.unwrap();
 }
