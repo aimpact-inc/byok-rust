@@ -82,10 +82,108 @@ async fn local_chat_round_trip() {
     assert!(
         matches!(soon(chat.next()).await,Some(Event::Answer(message)) if message["text"]=="world" && message["chat"]["platformId"]=="owner")
     );
+    let main = ("bot/甲".to_owned(), "Main Bot".to_owned());
+    let second = ("other".to_owned(), "Research".to_owned());
+    let third = ("third".to_owned(), "Notes".to_owned());
+    for (command, target, current, roster, expected) in [
+        (
+            "/switch",
+            None,
+            "bot/甲",
+            vec![main.clone(), second.clone()],
+            "2. Research",
+        ),
+        // A changed order cannot redirect the number the user just saw.
+        (
+            "/switch 2",
+            Some("other"),
+            "other",
+            vec![main.clone(), third.clone(), second.clone()],
+            "已切换到 Research",
+        ),
+        // The same displayed list remains valid for switching back.
+        (
+            "/switch 1",
+            Some("bot/甲"),
+            "bot/甲",
+            vec![main.clone(), second.clone()],
+            "已切换到 Main Bot",
+        ),
+        (
+            "/switch 0",
+            None,
+            "bot/甲",
+            vec![main.clone(), second.clone()],
+            "未切换",
+        ),
+        // The product rejected a stale binding and kept the previous Bot.
+        (
+            "/switch 2",
+            Some("other"),
+            "bot/甲",
+            vec![main.clone(), third.clone()],
+            "未切换",
+        ),
+    ] {
+        chat.post(command).await.unwrap();
+        let Some(Event::Switch(request)) = soon(chat.next()).await else {
+            panic!("the command must be handled before the model");
+        };
+        assert_eq!(request.target(), target);
+        request.respond(current, roster);
+        let Some(Event::Answer(answer)) = soon(chat.next()).await else {
+            panic!("missing reply");
+        };
+        assert!(answer["text"].as_str().unwrap().contains(expected));
+    }
+    assert!(heard.try_recv().is_err());
     soon(chat.close()).await.unwrap();
     let mut again = open(App::Local);
     again.start("bot/甲", None).await.unwrap();
     assert!(matches!(soon(again.next()).await, Some(Event::Guide(_))));
     assert!(matches!(soon(again.next()).await, Some(Event::Ready(_))));
+    assert!(matches!(soon(again.next()).await, Some(Event::Owner(_))));
+    again.post("/switch 2").await.unwrap();
+    let Some(Event::Switch(request)) = soon(again.next()).await else {
+        panic!("missing command");
+    };
+    assert_eq!(request.target(), None);
+    // Closing must interrupt a request even if its product has not replied.
     soon(again.close()).await.unwrap();
+
+    // A provider rejects the list and then the owner tries a number. Do not
+    // authorize a Bot from the unseen list, even when the transport stays open.
+    let dir = tempfile::tempdir().unwrap();
+    let refused = dir.path().join("refused.mjs");
+    std::fs::write(
+        &refused,
+        r#"
+import {createInterface} from 'node:readline';
+const emit=(kind,data)=>console.log(JSON.stringify({kind,data}));
+const post=(id,text)=>emit("message",{id,chat:{kind:"dm",platformId:"owner"},
+    user:"owner",name:"",forwarded:false,text});
+emit("ready",{bot:{id:"bot"},capabilities:{maxTextLength:1000}});
+post("first","/switch");
+for await (const line of createInterface({input:process.stdin})) {
+  if (JSON.parse(line).kind==="send") {
+    emit("sent",{kind:"failed",code:"rate_limited"});
+    post("second","/switch 2");
+  }
+}
+"#,
+    )
+    .unwrap();
+    let mut denied = channels
+        .open(&node, &refused, App::Local, stage::tenant(), inbox)
+        .unwrap();
+    assert!(matches!(soon(denied.next()).await, Some(Event::Ready(_))));
+    let Some(Event::Switch(list)) = soon(denied.next()).await else {
+        panic!("missing menu request");
+    };
+    list.respond("bot/甲", vec![main, second]);
+    let Some(Event::Switch(choice)) = soon(denied.next()).await else {
+        panic!("missing choice");
+    };
+    assert_eq!(choice.target(), None);
+    soon(denied.close()).await.unwrap();
 }
