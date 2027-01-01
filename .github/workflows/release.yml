@@ -30,18 +30,7 @@ jobs:
       - name: Install the toolchain that rust-toolchain.toml pins
         run: rustup toolchain install && rustup target add ${{ matrix.target }}
         shell: bash
-      - name: Fetch NSH Setup for the Windows installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $zip = "$env:RUNNER_TEMP/nsh-setup.zip"
-          Invoke-WebRequest https://github.com/huacnlee/nsh-setup/releases/download/v0.1.2/nsh-setup-windows-x86_64.zip -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'd1a3927b307cf85121dd42e883489afc6df56aaabc709069f11e05694c745b4d') {
-            throw 'NSH Setup checksum mismatch'
-          }
-          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
-          "NSH_SETUP_DIR=$env:RUNNER_TEMP/nsh-setup" >> $env:GITHUB_ENV
-      - run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/package.py build --target ${{ matrix.target }} --out target/dist ${{ runner.os == 'Windows' && '--check-installer' || '' }}
+      - run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/package.py build --target ${{ matrix.target }} --out target/dist
         shell: bash
         env:
           # A fresh Windows does not have the C runtime of Visual Studio.
@@ -49,7 +38,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
-          path: target/dist/*
+          path: target/dist/*.zip
           if-no-files-found: error
 
   draft:
