@@ -36,7 +36,20 @@ cargo xtask arch
 ## 发布
 
 1. 改 `Cargo.toml` 的 `version`，合进 `main`。
-2. 在 `main` 上手动触发 `Release draft` 工作流。它给四个平台各打一个 zip，装着 `byok`、`byok-worker` 和许可证，再建一个带 `SHA256SUMS` 的草稿。设备只从自己所在的目录启动 `byok-worker`，两个程序要放在一起。
+2. 在 `main` 上手动触发 `Release draft` 工作流。它给四个平台各打一个 zip，装着 `byok`、`byok-worker` 和许可证，并给 Windows x64 生成 `byok-<版本>-x86_64-pc-windows-msvc-setup.exe`。`SHA256SUMS` 列出草稿里这五个文件的校验值。设备只从自己所在的目录启动 `byok-worker`，两个程序要放在一起。
 3. 核对草稿，写好说明再公开。公开时才建标签。
 
-程序没有签名。内置 Pi 用的 `pi-runtime` 不在 zip 里，要从[它的发布页](https://github.com/aimpact-inc/pi-runtime/releases)下载 [manifest.json](crates/byok-worker/src/pi/manifest.json) 固定的那个版本。
+程序和安装包都没有签名。内置 Pi 用的 `pi-runtime` 不随 zip 或安装包分发，要从[它的发布页](https://github.com/aimpact-inc/pi-runtime/releases)下载 [manifest.json](crates/byok-worker/src/pi/manifest.json) 固定的那个版本。
+
+### Windows 安装包
+
+[NSH Setup v0.1.2](https://github.com/huacnlee/nsh-setup/releases/tag/v0.1.2) 从 Windows zip 解出的文件生成安装包。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\byok`，不修改 PATH。在 PowerShell 中运行 `& "$env:LOCALAPPDATA\Programs\byok\byok.exe" --version` 查看版本。
+
+在 Windows 上本地打包时，把 `NSH_SETUP_DIR` 设为解压后含 `ISCC.exe` 的目录，在干净的工作树中运行：
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+python scripts/package.py build --target x86_64-pc-windows-msvc --out target/dist
+```
+
+发布工作流会校验编译器的 SHA256，并在干净的 Windows runner 上加 `--check-installer`。它会实际安装、逐文件比对、启动两个程序并卸载。已有 byok 安装的机器上请勿加这个选项。
