@@ -8,7 +8,7 @@
 
 设备和 worker 必须同时升级，私有握手使用 `/brain-1`。Host 和设备只说 wire v10。SDK 的 runtime 字段、类型和原因码改为 brain，例如 `usage.brain`、`brainUnavailable`、`brainLaunchMs`、`ruledBrain`、`brain_exited`。加密内容保持 v2。旧客户端、仍有 v9 消息的队列、存有旧字段的 Bot 数据不支持原地混用。发布前需协调 TS 和下游，排空旧任务并在隔离的新 store 验证，保留旧 store 供回退。禁止用双读来处理迁移。
 
-本次 v10 样本从历史 v9 语料整体转换，见 [来源](../../crates/byok-wire/tests/golden/README.md)。它们验证 Rust 端一致性。真实 TS v10 对端的双向验证仍是发布条件。
+v10 语料以 TypeScript 的 wire 包为准。Rust 端整份复制，使用同一提交的解码器生成预期输出，见[来源](../../crates/byok-wire/tests/golden/README.md)。两端的实际收发由[互通测试](../../interop/README.md)验证。
 
 ## 聊天
 

@@ -1,4 +1,4 @@
-//! The published TypeScript device against this application, over a real socket on this machine.
+//! The staged TypeScript device against this application, over a real socket on this machine.
 #![allow(clippy::unwrap_used)]
 
 mod support;

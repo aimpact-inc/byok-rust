@@ -89,7 +89,7 @@ fn a_typed_golden_payload_has_the_bytes_of_the_typescript_codec() {
     }
     assert_eq!(
         (checked.len(), retired, golden.len(), unchanged),
-        (562, 210, 772, 233)
+        (565, 210, 775, 235)
     );
 }
 
@@ -121,7 +121,7 @@ fn a_golden_http_body_has_the_bytes_of_the_typescript_codec() {
     }
     assert_eq!(
         (HTTP_OUTPUTS.lines().count(), golden.len(), unchanged),
-        (119, 119, 103)
+        (120, 120, 104)
     );
     assert_eq!(surfaces.len(), GOLDEN_SURFACES);
 }

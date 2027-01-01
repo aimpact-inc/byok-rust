@@ -1,14 +1,14 @@
-// The device of the published `@byok-sdk/client` with an agent that answers at once. All its state
+// The device of the staged `@byok-sdk/device` with an agent that answers at once. All its state
 // is below one folder, its credential is a file there, and it may start no process but the scripts of
 // its own package: so it reaches neither a keychain nor the CLI of a real agent.
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as pause } from 'node:timers/promises';
 
-const ownScripts = join(import.meta.dirname, 'node_modules', '@byok-sdk', 'client', 'dist');
+const ownScripts = realpathSync(join(import.meta.dirname, 'node_modules', '@byok-sdk', 'cli', 'dist')) + '/';
 const processes = createRequire(import.meta.url)('node:child_process');
 for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
   const start = processes[name];
@@ -19,8 +19,8 @@ for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execF
 }
 syncBuiltinESMExports();
 
-const { createDaemonWithAdapters } = await import('@byok-sdk/client');
-const { fakeRuntimeAdapter, setLoginShellSnapshotSource } = await import('@byok-sdk/client/testing');
+const { createDaemonWithAdapters, driverAdapterFromBrain } = await import('@byok-sdk/device/internal');
+const { fakeBrain, setLoginShellSnapshotSource } = await import('@byok-sdk/worker/testing');
 const { BYOK_SERVER: serverUrl, BYOK_CODE: code, BYOK_STATE: state } = process.env;
 
 const snapshot = { status: { source: 'login-shell', shell: 'test', durationMs: 0 }, env: {} };
@@ -113,7 +113,7 @@ async function* show(instruction, cwd) {
   yield { type: 'turn_end' };
 }
 
-const agent = fakeRuntimeAdapter('pi', {
+const agent = { ...driverAdapterFromBrain(fakeBrain('pi')),
   prepare: async () => ({
     kind: 'prepared',
     operation: {
@@ -137,7 +137,7 @@ const agent = fakeRuntimeAdapter('pi', {
       },
     },
   }),
-});
+};
 
 const transfers = { workspace: 'disabled', transcript: 'disabled', artifact: 'disabled' };
 const device = createDaemonWithAdapters(

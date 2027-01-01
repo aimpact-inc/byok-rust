@@ -1,4 +1,4 @@
-//! The published TypeScript server. `tests/ts/run.sh` installs it and starts this test.
+//! The staged TypeScript server. `tests/ts/run.sh` installs it and starts this test.
 
 use crate::connection::transport;
 use crate::device::{Device, Nothing, until_stopped};

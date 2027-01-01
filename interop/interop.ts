@@ -1,4 +1,4 @@
-// Proves that the Rust and the TypeScript implementation of wire v9 read each other. The
+// Proves that the Rust and the TypeScript cryptographic primitives read each other. The
 // base cases run against the published SDK. The Rust side is `crates/byok-wire/examples/interop.rs`,
 // one process per case. Every kind runs in both directions, and each direction also changes one
 // byte and expects the refusal of the check that guards that byte.
