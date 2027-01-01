@@ -867,6 +867,45 @@ async fn a_report_that_came_too_early_goes_out_again_beside_the_one_stop_of_its_
 // --- Without a proof ----------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
+async fn a_completed_attempt_reports_cleanup_only_after_a_proven_stop() {
+    use byok_device::executions::WorkerCleanup::{Pending, Reclaimed, Unknown};
+    let mut device = Device::open(
+        None,
+        Plan {
+            unproven: 1,
+            ..Plan::default()
+        },
+    )
+    .await;
+    device.run().await;
+    let mut cleanup = device.executions.worker_cleanup(&attempt());
+    assert_eq!(*cleanup.borrow(), Unknown);
+    device.complete().await;
+    let (message, report) = device.next_with_report().await;
+    assert!(matches!(
+        message,
+        Message::Settle {
+            report: Report::Completed,
+            ..
+        }
+    ));
+    assert!(report.unwrap().contains("scripted"));
+    device.executions.report_answered(&attempt());
+    device.script.until("unproven").await;
+    assert_eq!(*cleanup.borrow_and_update(), Pending);
+    assert_eq!(device.script.count("released"), 0);
+    cleanup.changed().await.unwrap();
+    assert_eq!(*cleanup.borrow(), Reclaimed);
+    assert_eq!(device.script.count("released"), 1);
+    assert_eq!(
+        *device.executions.worker_cleanup(&attempt()).borrow(),
+        Reclaimed
+    );
+    let next = AttemptId::new("attempt-2").unwrap();
+    assert_eq!(*device.executions.worker_cleanup(&next).borrow(), Unknown);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_worker_that_does_not_close_keeps_its_workspace() {
     let plan = Plan {
         unproven: 3,
@@ -893,6 +932,10 @@ async fn a_start_that_may_have_left_something_behind_keeps_its_workspace() {
     assert_eq!(why, Stuck::StartNotProven(StillRunning("scripted".into())));
     sleep(Duration::from_secs(10)).await;
     assert_eq!(device.script.log(), ["not started", "failed"]);
+    assert_eq!(
+        *device.executions.worker_cleanup(&attempt()).borrow(),
+        byok_device::executions::WorkerCleanup::Unknown
+    );
 }
 
 #[tokio::test(start_paused = true)]

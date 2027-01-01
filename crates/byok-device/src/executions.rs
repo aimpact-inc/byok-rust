@@ -37,7 +37,7 @@ use byok_wire::v10::http::EventsPollQuery;
 use byok_wire::v10::terminal::{BrainFailure, MemoryChange, ResultDocument, TaskFailure};
 pub(crate) use message::SendMessage;
 use servers::Servers;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -362,6 +362,17 @@ pub struct Steer {
 #[error("the message is not acknowledged")]
 pub struct Unacknowledged;
 
+/// Local evidence about the worker of a particular attempt, independent of its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerCleanup {
+    /// No stop has been requested, the evidence expired, or a restart is needed.
+    Unknown,
+    /// The kernel revoked the tools. The worker or its workspace may still be held.
+    Pending,
+    /// The kernel accepted the stop proof and the workspace has been returned.
+    Reclaimed,
+}
+
 /// The executions of one installation. The methods take what the coordinator says.
 ///
 /// [`Self::offer`], [`Self::cancel`], [`Self::steer`], [`Self::host_decided`] and
@@ -389,6 +400,25 @@ async fn authorize_gateway_tool(at: &At, call: &ToolCall) -> Verdict {
 }
 
 impl Executions {
+    /// Observe one attempt on this installation. Subscribe after it starts or when its report
+    /// arrives. Read the initial value before waiting for changes. A closed channel retains its
+    /// last value. No result, session reference or thread action can establish reclamation.
+    ///
+    /// Fresh lookups after a restart or eviction return Unknown. A remote Host has no such
+    /// evidence. Never carry a subscription across attempts of the same thread.
+    pub fn worker_cleanup(&self, attempt: &AttemptId) -> watch::Receiver<WorkerCleanup> {
+        let parts = lock(&self.0.parts);
+        if let Some(sender) = parts.cleanup.get(attempt) {
+            return sender.subscribe();
+        }
+        let status = if parts.reclaimed.contains(attempt) {
+            WorkerCleanup::Reclaimed
+        } else {
+            WorkerCleanup::Unknown
+        };
+        watch::channel(status).1
+    }
+
     /// Reads this installation's toolset results for a live attempt. The index starts
     /// when the worker is requested and is removed on revocation. Nothing is journaled.
     pub fn mcp_observations(&self, attempt: &AttemptId) -> Option<McpObservations> {
@@ -666,6 +696,8 @@ async fn until(is_true: &mut watch::Receiver<bool>) {
 #[derive(Default)]
 struct Parts {
     active: BTreeMap<AttemptId, Active>,
+    cleanup: BTreeMap<AttemptId, watch::Sender<WorkerCleanup>>,
+    reclaimed: VecDeque<AttemptId>,
     /// At most one for an execution. It removes itself under the lock, when nothing waits.
     tasks: BTreeMap<AttemptId, mpsc::UnboundedSender<Given>>,
     /// How many admissions go on. The task of an execution does not wait for its own.
@@ -828,6 +860,10 @@ impl At {
     /// The execution stays as it is until the device restarts. Nothing is tried again, acknowledged
     /// or released in its place.
     fn stuck(&self, why: Stuck) {
+        let observer = lock(&self.shared.parts).cleanup.remove(&self.attempt);
+        if let Some(sender) = observer {
+            sender.send_replace(WorkerCleanup::Unknown);
+        }
         self.shared.workspaces.expect_release(&self.attempt, false);
         let attempt = self.attempt.clone();
         let cause = RestartNeeded::ExecutionStuck { attempt, why };
@@ -1126,13 +1162,19 @@ impl Task {
                         own: servers.own_tools(),
                         calls: Mutex::default(),
                     });
-                    lock(&shared.parts).active.insert(
+                    let mut parts = lock(&shared.parts);
+                    parts.cleanup.insert(
+                        at.attempt.clone(),
+                        watch::Sender::new(WorkerCleanup::Unknown),
+                    );
+                    parts.active.insert(
                         at.attempt.clone(),
                         Active {
                             observations: servers.index.clone(),
                             tools: Arc::downgrade(&tools),
                         },
                     );
+                    drop(parts);
                     let (sender, started) = watch::channel(None);
                     let (steers, queue) = mpsc::unbounded_channel();
                     let (ended, end) = watch::channel(false);
@@ -1161,7 +1203,14 @@ impl Task {
                     });
                 }
                 Effect::RevokeTools => {
-                    lock(&shared.parts).active.remove(&at.attempt);
+                    let observer = {
+                        let mut parts = lock(&shared.parts);
+                        parts.active.remove(&at.attempt);
+                        parts.cleanup.get(&at.attempt).cloned()
+                    };
+                    if let Some(sender) = observer {
+                        sender.send_replace(WorkerCleanup::Pending);
+                    }
                     shared.workspaces.expect_release(&at.attempt, true);
                     if let Some(worker) = &mut self.worker {
                         worker.right = None;
@@ -1189,6 +1238,17 @@ impl Task {
                     self.worker = None;
                     let offer = self.stored().execution.offer();
                     shared.workspaces.release(offer).await;
+                    let mut parts = lock(&shared.parts);
+                    // Declines and recovered reports may release a workspace without a worker
+                    // in this process. They do not establish a new observation.
+                    if let Some(sender) = parts.cleanup.remove(&at.attempt) {
+                        if parts.reclaimed.len() >= REMEMBERED {
+                            parts.reclaimed.pop_front();
+                        }
+                        parts.reclaimed.push_back(at.attempt.clone());
+                        drop(parts);
+                        sender.send_replace(WorkerCleanup::Reclaimed);
+                    }
                 }
                 Effect::AskHost { approval, .. } => {
                     let call = self.worker.as_ref().and_then(|w| w.tools.call(&approval));
