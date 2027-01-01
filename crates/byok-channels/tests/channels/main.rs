@@ -21,7 +21,7 @@ async fn local_chat_round_trip() {
         chat::{App, Event},
     };
     use fake::{Plain, Product, soon};
-    use std::{path::Path, sync::Arc};
+    use std::{path::PathBuf, sync::Arc};
     let channels = Arc::new(Channels::new(Arc::new(Plain)));
     let mut stage = stage::Stage::with(channels.clone(), world::NOW).await;
     let (desk, mut heard) = Product::new();
@@ -32,15 +32,39 @@ async fn local_chat_round_trip() {
         desk,
         environment: Arc::new(stage.clock.clone()),
     };
-    let mut chat = channels
-        .open(
-            Path::new("node"),
-            Path::new("bridge/main.mjs"),
-            App::Local,
-            stage::tenant(),
-            inbox,
+    let (node, bridge) = if let Some(root) = std::env::var_os("BYOK_TEST_CHANNEL_BUNDLE") {
+        let root = PathBuf::from(root);
+        (
+            root.join(if cfg!(windows) { "node.exe" } else { "node" }),
+            root.join("main.mjs"),
         )
-        .unwrap();
+    } else {
+        let output = std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        (
+            PathBuf::from(String::from_utf8(output.stdout).unwrap().trim()),
+            PathBuf::from("bridge/main.mjs"),
+        )
+    };
+    let open = |app| {
+        channels
+            .open(&node, &bridge, app, stage::tenant(), inbox.clone())
+            .unwrap()
+    };
+    for app in App::ALL {
+        let mut connection = open(app);
+        let guide = soon(connection.next()).await;
+        if app.supported() {
+            assert!(matches!(guide, Some(Event::Guide(_))), "{app:?}");
+        } else {
+            assert!(matches!(guide, Some(Event::Failed(reason)) if reason == "unsupported"));
+        }
+        soon(connection.close()).await.unwrap();
+    }
+    let mut chat = open(App::Local);
     assert!(matches!(soon(chat.next()).await, Some(Event::Guide(_))));
     chat.start("bot/甲", None).await.unwrap();
     assert!(matches!(soon(chat.next()).await, Some(Event::Ready(_))));
@@ -58,4 +82,10 @@ async fn local_chat_round_trip() {
     assert!(
         matches!(soon(chat.next()).await,Some(Event::Answer(message)) if message["text"]=="world" && message["chat"]["platformId"]=="owner")
     );
+    soon(chat.close()).await.unwrap();
+    let mut again = open(App::Local);
+    again.start("bot/甲", None).await.unwrap();
+    assert!(matches!(soon(again.next()).await, Some(Event::Guide(_))));
+    assert!(matches!(soon(again.next()).await, Some(Event::Ready(_))));
+    soon(again.close()).await.unwrap();
 }

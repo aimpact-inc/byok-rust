@@ -1,0 +1,115 @@
+--- a/src/channels/qq/qq.ts
++++ b/src/channels/qq/qq.ts
+@@ -1,6 +1,5 @@
+ import { writeFile } from "node:fs/promises";
+ import { basename } from "node:path";
+-import { startQrConnect } from "@tencent-connect/qqbot-connector";
+ import { QQBot } from "@tencent-connect/qqbot-nodejs";
+ import type {
+   Capabilities,
+@@ -18,7 +17,7 @@
+ } from "../channel.ts";
+
+ /**
+- * QQ bots through Tencent's official SDKs: QR binding with qqbot-connector, then the
++ * QQ bots through Tencent's official SDK using appId and appSecret, then the
+  * WebSocket gateway with qqbot-nodejs. Direct chats and groups (when @-mentioned).
+  *
+  * No live reply: QQ's stream_messages showed only its first frame in practice, so the
+@@ -26,7 +25,6 @@
+  * "typing…" while the agent works instead, and the answer is sent as a normal reply.
+  */
+
+-const QR_TTL_MS = 5 * 60_000;
+ /** QQ shows "typing…" for at most this long per notice. */
+ const TYPING_SECONDS = 60;
+ const TYPING_RENEW_MS = 50_000;
+@@ -78,16 +76,12 @@
+   api: { getToken(): Promise<string> };
+ }
+
+-type QrStart = typeof startQrConnect;
+-
+ export interface QqOptions {
+-  readonly startQr?: QrStart;
+   readonly createBot?: (credentials: { appId: string; appSecret: string }) => QqBotLike;
+   readonly readyTimeoutMs?: number;
+ }
+
+ export function qqChannel(options: QqOptions = {}): Channel {
+-  const startQr = options.startQr ?? startQrConnect;
+   const create =
+     options.createBot ??
+     ((c) =>
+@@ -101,14 +95,12 @@
+
+   return {
+     platform: "qq",
+-    onboarding: { kind: "qr" },
+-    manualSetupUrl: "https://q.qq.com/qqbot/",
+-    manualFields: [
++    onboarding: { kind: "credentials", setupUrl: "https://q.qq.com/qqbot/", fields: [
+       { key: "appId", labelKey: "qq.appId", secret: false },
+       { key: "appSecret", labelKey: "qq.appSecret", secret: true },
+-    ],
+-
+-    async *onboard(input, signal, context): AsyncIterable<OnboardingEvent> {
++    ] },
++
++    async *onboard(input, _signal, context): AsyncIterable<OnboardingEvent> {
+       const name = context?.agentName ?? "QQ bot";
+       if (input?.appId && input.appSecret) {
+         try {
+@@ -124,51 +116,7 @@
+         return;
+       }
+
+-      // The connector reports through callbacks; turn them into the event stream.
+-      const queue: OnboardingEvent[] = [];
+-      let wake: (() => void) | undefined;
+-      const push = (event: OnboardingEvent) => {
+-        queue.push(event);
+-        wake?.();
+-      };
+-      const dispose = startQr(
+-        {
+-          onQrDisplayed: (url) => push({ kind: "qr_ready", qrContent: url, expiresAt: Date.now() + QR_TTL_MS }),
+-          // The connector issues a fresh code by itself; the next onQrDisplayed carries it.
+-          onQrExpired: () => {},
+-          onSuccess: (credentials) => {
+-            const first = credentials[0];
+-            if (!first?.appId || !first.appSecret) {
+-              push({ kind: "failed", code: "unknown" });
+-              return;
+-            }
+-            push({
+-              kind: "succeeded",
+-              credentials: { appId: first.appId, appSecret: first.appSecret, name },
+-              bot: { id: first.appId, name },
+-              ...(first.userOpenid ? { ownerId: first.userOpenid } : {}),
+-            });
+-          },
+-          onFailure: () => push({ kind: "failed", code: signal.aborted ? "cancelled" : "network" }),
+-        },
+-        { displayQrCodeToConsole: false, source: "mingle", signal },
+-      );
+-      signal.addEventListener("abort", () => push({ kind: "failed", code: "cancelled" }), { once: true });
+-      try {
+-        for (;;) {
+-          while (queue.length > 0) {
+-            const event = queue.shift() as OnboardingEvent;
+-            yield event;
+-            if (event.kind === "succeeded" || event.kind === "failed") return;
+-          }
+-          await new Promise<void>((resolve) => {
+-            wake = resolve;
+-          });
+-          wake = undefined;
+-        }
+-      } finally {
+-        dispose();
+-      }
++      yield { kind: "failed", code: "invalid_credentials" };
+     },
+
+     async connect(credentials: Credentials, events: ChannelEvents): Promise<ChannelConnection> {

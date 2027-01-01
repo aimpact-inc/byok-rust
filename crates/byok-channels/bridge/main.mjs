@@ -1,5 +1,6 @@
 // One trusted process per tenant connection. Platform SDK logs must never become protocol frames.
 import { createInterface } from "node:readline";
+import { supported } from "./platforms.mjs";
 import { session } from "./session.mjs";
 import { once } from "node:events";
 const emit = (kind, data) =>
@@ -7,19 +8,7 @@ const emit = (kind, data) =>
 for (const key of ["log", "info", "debug", "warn", "error"])
   console[key] = () => {};
 const platform = process.argv[2];
-const supported = [
-  "wechat",
-  "wecom",
-  "feishu",
-  "dingtalk",
-  "qq",
-  "slack",
-  "discord",
-  "telegram",
-  "local",
-];
-if (process.platform === "darwin") supported.push("imessage");
-if (!supported.includes(platform)) {
+if (!supported(platform)) {
   emit("failed", "unsupported");
   process.exit(1);
 }
